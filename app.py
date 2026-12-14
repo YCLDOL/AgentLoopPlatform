@@ -2292,45 +2292,52 @@ class MainWindow(QMainWindow):
         status = item.data(Qt.UserRole + 1) or {}
         task_id = item.data(Qt.UserRole)
         menu = FMenu(self)
+        # RoundMenu.exec_ 不返回所选动作，必须走 triggered 信号
         act_pin = menu.addAction("取消置顶" if status.get("pinned") else "置顶")
         act_rename = menu.addAction("重命名")
         act_archive = menu.addAction("取消归档" if status.get("archived") else "归档")
         menu.addSeparator()
         act_delete = menu.addAction("删除")
-        chosen = menu.exec_(self.task_list.viewport().mapToGlobal(pos))
-        if chosen is None:
-            return
-        if chosen is act_pin:
-            engine.update_task_meta(self.cfg, task_id, pinned=not status.get("pinned"))
+        act_pin.triggered.connect(lambda: self._ctx_pin(task_id, status))
+        act_rename.triggered.connect(lambda: self._ctx_rename(task_id, status))
+        act_archive.triggered.connect(lambda: self._ctx_archive(task_id, status))
+        act_delete.triggered.connect(lambda: self._ctx_delete(task_id, status))
+        menu.exec_(self.task_list.viewport().mapToGlobal(pos))
+
+    def _ctx_pin(self, task_id, status):
+        engine.update_task_meta(self.cfg, task_id, pinned=not status.get("pinned"))
+        self.refresh_tasks(select_id=task_id)
+
+    def _ctx_archive(self, task_id, status):
+        engine.update_task_meta(self.cfg, task_id, archived=not status.get("archived"))
+        self._remove_task_item(task_id)
+        if self.current_task_id == task_id:
+            self.on_new_task()
+        self._tasks_sig = self._tasks_signature()
+
+    def _ctx_rename(self, task_id, status):
+        name, ok = QInputDialog.getText(
+            self, "重命名任务", "新名称：", text=status.get("title") or "")
+        if ok and name.strip():
+            engine.update_task_meta(self.cfg, task_id, title=name.strip())
+            if self.current_task_id == task_id:
+                self.task_title.setText(name.strip())
             self.refresh_tasks(select_id=task_id)
-        elif chosen is act_archive:
-            engine.update_task_meta(self.cfg, task_id, archived=not status.get("archived"))
+
+    def _ctx_delete(self, task_id, status):
+        if self._running and self.current_task_id == task_id:
+            QMessageBox.warning(self, "正在运行", "这个任务正在运行，先等它跑完再删。")
+            return
+        ret = QMessageBox.question(
+            self, "删除任务",
+            f"确定删除「{status.get('title') or task_id}」吗？\n任务文件夹（派活单/验收单/日志/产出）会一并删除，不可恢复。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ret == QMessageBox.Yes:
+            engine.delete_task(self.cfg, task_id)
             self._remove_task_item(task_id)
             if self.current_task_id == task_id:
                 self.on_new_task()
             self._tasks_sig = self._tasks_signature()
-        elif chosen is act_rename:
-            name, ok = QInputDialog.getText(
-                self, "重命名任务", "新名称：", text=status.get("title") or "")
-            if ok and name.strip():
-                engine.update_task_meta(self.cfg, task_id, title=name.strip())
-                if self.current_task_id == task_id:
-                    self.task_title.setText(name.strip())
-                self.refresh_tasks(select_id=task_id)
-        elif chosen is act_delete:
-            if self._running and self.current_task_id == task_id:
-                QMessageBox.warning(self, "正在运行", "这个任务正在运行，先等它跑完再删。")
-                return
-            ret = QMessageBox.question(
-                self, "删除任务",
-                f"确定删除「{status.get('title') or task_id}」吗？\n任务文件夹（派活单/验收单/日志/产出）会一并删除，不可恢复。",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if ret == QMessageBox.Yes:
-                engine.delete_task(self.cfg, task_id)
-                self._remove_task_item(task_id)
-                if self.current_task_id == task_id:
-                    self.on_new_task()
-                self._tasks_sig = self._tasks_signature()
 
     def show_task(self, task_id):
         try:
