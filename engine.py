@@ -428,6 +428,7 @@ def create_task(cfg, title, brief, acceptance, config_path=None):
         "createdAt": _now_iso(), "updatedAt": _now_iso(),
         "supervisorEmployeeId": None, "executorEmployeeId": None,
         "attempts": [], "swaps": [], "report": "",
+        "pinned": False, "archived": False,
     }
     write_status(d, status)
     (d / "log.txt").write_text(f"[{status['createdAt']}] 任务创建: {status['title']}\n",
@@ -474,8 +475,30 @@ def list_tasks(cfg, config_path=None):
             out.append(json.loads((child / "status.json").read_text(encoding="utf-8")))
         except (OSError, ValueError):
             continue
-    out.sort(key=lambda s: str(s.get("createdAt")), reverse=True)
+    out.sort(key=lambda s: (bool(s.get("pinned")), str(s.get("createdAt"))),
+             reverse=True)
     return out
+
+
+def update_task_meta(cfg, task_id, config_path=None, **fields):
+    """更新任务元数据：title（重命名）/ pinned（置顶）/ archived（归档）。"""
+    d = task_dir(cfg, task_id, config_path)
+    status = json.loads((d / "status.json").read_text(encoding="utf-8"))
+    for key in ("title", "pinned", "archived"):
+        if key in fields:
+            status[key] = fields[key]
+    write_status(d, status)
+    return status
+
+
+def delete_task(cfg, task_id, config_path=None):
+    """删除任务文件夹（只允许删 tasks 根目录下的单层任务目录）。"""
+    import shutil
+    root = tasks_root(cfg, config_path).resolve()
+    d = task_dir(cfg, task_id, config_path).resolve()
+    if d.parent != root:
+        raise ValueError(f"拒绝删除任务目录之外的路径: {d}")
+    shutil.rmtree(d)
 
 
 def build_supervisor_prompt(task_dir_path, executor, max_rounds):

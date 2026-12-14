@@ -10,7 +10,8 @@ from PyQt5.QtCore import QObject, Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+    QInputDialog, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+    QMenu, QMessageBox,
     QPushButton, QScrollArea, QSizePolicy, QTabWidget, QTextEdit, QVBoxLayout,
     QWidget,
 )
@@ -269,11 +270,20 @@ class MainWindow(QMainWindow):
         new_btn.clicked.connect(self.on_new_task)
         lay.addWidget(new_btn)
 
+        hist_row = QHBoxLayout()
         hist = QLabel("任务历史")
         hist.setObjectName("dim")
-        lay.addWidget(hist)
+        hist_row.addWidget(hist)
+        hist_row.addStretch(1)
+        self.show_archived = QCheckBox("已归档")
+        self.show_archived.setStyleSheet(f"color: {TEXT_DIM}; font-size: 11px;")
+        self.show_archived.stateChanged.connect(lambda _s: self.refresh_tasks())
+        hist_row.addWidget(self.show_archived)
+        lay.addLayout(hist_row)
         self.task_list = QListWidget()
         self.task_list.currentItemChanged.connect(self.on_task_selected)
+        self.task_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.task_list.customContextMenuRequested.connect(self.on_task_context_menu)
         lay.addWidget(self.task_list, 1)
 
         lay.addWidget(QLabel("员工健康"))
@@ -470,15 +480,20 @@ class MainWindow(QMainWindow):
         try:
             self.task_list.clear()
             for status in engine.list_tasks(self.cfg):
+                if status.get("archived") and not self.show_archived.isChecked():
+                    continue
                 item = QListWidgetItem()
                 item.setData(Qt.UserRole, status["id"])
+                item.setData(Qt.UserRole + 1, status)
                 row = QWidget()
                 row.setStyleSheet("background: transparent;")
                 lay = QHBoxLayout(row)
                 lay.setContentsMargins(2, 2, 2, 2)
                 lay.setSpacing(6)
                 lay.addWidget(dot_label(STATUS_COLORS.get(status["status"], GRAY)))
-                title = QLabel(status.get("title") or status["id"])
+                prefix = "★ " if status.get("pinned") else ""
+                suffix = "（已归档）" if status.get("archived") else ""
+                title = QLabel(prefix + (status.get("title") or status["id"]) + suffix)
                 title.setStyleSheet("background: transparent;")
                 lay.addWidget(title, 1)
                 state = QLabel(STATUS_LABELS.get(status["status"], status["status"]))
@@ -496,6 +511,55 @@ class MainWindow(QMainWindow):
         if self._refreshing or current is None or self._running:
             return
         self.show_task(current.data(Qt.UserRole))
+
+    def on_task_context_menu(self, pos):
+        item = self.task_list.itemAt(pos)
+        if item is None:
+            return
+        self.task_list.setCurrentItem(item)
+        status = item.data(Qt.UserRole + 1) or {}
+        task_id = item.data(Qt.UserRole)
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            f"QMenu {{ background: {BG_CARD}; color: {TEXT}; border: 1px solid {BORDER};"
+            f" border-radius: 8px; padding: 4px; }}"
+            f"QMenu::item {{ padding: 6px 22px; border-radius: 6px; }}"
+            f"QMenu::item:selected {{ background: {BG_HOVER}; }}")
+        act_pin = menu.addAction("取消置顶" if status.get("pinned") else "置顶")
+        act_rename = menu.addAction("重命名")
+        act_archive = menu.addAction("取消归档" if status.get("archived") else "归档")
+        menu.addSeparator()
+        act_delete = menu.addAction("删除")
+        chosen = menu.exec_(self.task_list.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        if chosen is act_pin:
+            engine.update_task_meta(self.cfg, task_id, pinned=not status.get("pinned"))
+            self.refresh_tasks(select_id=task_id)
+        elif chosen is act_archive:
+            engine.update_task_meta(self.cfg, task_id, archived=not status.get("archived"))
+            self.refresh_tasks()
+        elif chosen is act_rename:
+            name, ok = QInputDialog.getText(
+                self, "重命名任务", "新名称：", text=status.get("title") or "")
+            if ok and name.strip():
+                engine.update_task_meta(self.cfg, task_id, title=name.strip())
+                if self.current_task_id == task_id:
+                    self.task_title.setText(name.strip())
+                self.refresh_tasks(select_id=task_id)
+        elif chosen is act_delete:
+            if self._running and self.current_task_id == task_id:
+                QMessageBox.warning(self, "正在运行", "这个任务正在运行，先等它跑完再删。")
+                return
+            ret = QMessageBox.question(
+                self, "删除任务",
+                f"确定删除「{status.get('title') or task_id}」吗？\n任务文件夹（派活单/验收单/日志/产出）会一并删除，不可恢复。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ret == QMessageBox.Yes:
+                engine.delete_task(self.cfg, task_id)
+                if self.current_task_id == task_id:
+                    self.on_new_task()
+                self.refresh_tasks()
 
     def show_task(self, task_id):
         try:
