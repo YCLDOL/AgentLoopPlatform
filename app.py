@@ -1,4 +1,4 @@
-"""三 Agent 闭环平台 - 原生桌面界面（PyQt5）
+"""三 Agent 闭环平台 - 原生桌面界面（PyQt5 + PyQt-Fluent-Widgets）
 
 调度台布局：左侧深色边栏（三工位流水线 + 任务列表 + 设置），
 右侧主区（顶部工位 pill 下拉一键换人、中间对话式日志流、底部圆角输入框）。
@@ -7,15 +7,126 @@
 import os
 import sys
 
-from PyQt5.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtCore import (QEasingCurve, QObject, QPropertyAnimation, Qt,
+                          QThread, QTimer, pyqtSignal)
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
-    QGridLayout, QHBoxLayout, QLabel, QInputDialog, QLineEdit, QListWidget,
-    QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressBar,
-    QPushButton, QScrollArea, QSizePolicy,
+    QAction, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
+    QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QInputDialog,
+    QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
+    QProgressBar, QPushButton, QScrollArea, QSizePolicy,
     QSpinBox, QStackedWidget, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
+
+# ---- PyQt-Fluent-Widgets（可选依赖）----
+# 装了就用 Fluent 组件（悬停/按压动画、平滑滚动、动画进度条）；
+# 没装或导入失败时全部回退原生 Qt 控件，界面照常启动，绝不因 UI 库砖掉。
+try:
+    from qfluentwidgets import (CardWidget, ComboBox, LineEdit, ListWidget,
+                                PrimaryPushButton, ProgressBar, PushButton,
+                                RoundMenu, ScrollArea, SegmentedWidget,
+                                SwitchButton, TextEdit, Theme, setTheme,
+                                setThemeColor)
+    FLUENT = True
+except Exception:  # noqa: BLE001 - UI 库缺失/损坏都回退原生控件
+    FLUENT = False
+
+
+class FButton(PushButton if FLUENT else QPushButton):
+    """普通按钮：Fluent PushButton / 原生 QPushButton，构造签名一致。"""
+
+
+class FPrimaryButton(PrimaryPushButton if FLUENT else QPushButton):
+    """主操作按钮（新建任务/派活运行/保存类）：Fluent 主色按钮。"""
+
+
+class FComboBox(ComboBox if FLUENT else QComboBox):
+    """下拉框。Fluent 版 addItem 第二参是 icon，这里统一成 (text, userData)。"""
+
+    def addItem(self, text, user_data=None):
+        if FLUENT:
+            super().addItem(text, userData=user_data)
+        else:
+            super().addItem(text, user_data)
+
+    def currentData(self):
+        try:
+            return super().currentData()
+        except Exception:  # noqa: BLE001
+            return self.itemData(self.currentIndex())
+
+
+class FLineEdit(LineEdit if FLUENT else QLineEdit):
+    """单行输入。Fluent 版构造只收 parent，文本走 setText。"""
+
+    def __init__(self, text="", parent=None):
+        super().__init__(parent)
+        if text:
+            self.setText(text)
+
+
+class FTextEdit(TextEdit if FLUENT else QTextEdit):
+    """多行输入（派活单/验收单/备注）。"""
+
+
+class FSwitch(SwitchButton if FLUENT else QCheckBox):
+    """开关：Fluent SwitchButton / 原生 QCheckBox，isChecked 语义一致。"""
+
+    if FLUENT:
+        # 让旧代码的 stateChanged 连接也能用（Fluent 信号名是 checkedChanged）
+        stateChanged = SwitchButton.checkedChanged
+
+
+class FListWidget(ListWidget if FLUENT else QListWidget):
+    """列表：Fluent 版带平滑滚动，API 与 QListWidget 一致。"""
+
+
+class FScrollArea(ScrollArea if FLUENT else QScrollArea):
+    """滚动区：Fluent 版带平滑滚动。"""
+
+
+class FProgressBar(ProgressBar if FLUENT else QProgressBar):
+    """进度条：Fluent 版自带动画填充。"""
+
+
+class FMenu(RoundMenu if FLUENT else QMenu):
+    """右键菜单：Fluent RoundMenu / 原生 QMenu，统一 addAction(text)。"""
+
+    def __init__(self, parent=None):
+        if FLUENT:
+            super().__init__("", parent)
+        else:
+            super().__init__(parent)
+
+    def addAction(self, text):
+        action = QAction(text, self)
+        super().addAction(action)
+        return action
+
+
+def make_card(object_name=None):
+    """卡片容器：Fluent CardWidget（自带圆角/悬停）/ 原生 QFrame + QSS。"""
+    if FLUENT:
+        return CardWidget()
+    card = QFrame()
+    if object_name:
+        card.setObjectName(object_name)
+    return card
+
+
+def fade_in(widget, duration=180, start=0.0):
+    """淡入动画（150-250ms 克制档）：消息追加、页签切换用。"""
+    effect = QGraphicsOpacityEffect(widget)
+    effect.setOpacity(start)
+    widget.setGraphicsEffect(effect)
+    anim = QPropertyAnimation(effect, b"opacity", widget)
+    anim.setDuration(duration)
+    anim.setStartValue(start)
+    anim.setEndValue(1.0)
+    anim.setEasingCurve(QEasingCurve.OutCubic)
+    anim.finished.connect(lambda: widget.setGraphicsEffect(None))
+    anim.start(QPropertyAnimation.DeleteWhenStopped)
+    return anim
 
 import engine
 
@@ -79,90 +190,90 @@ def build_style(glass=True):
         dialog_bg = BG_MAIN
         popup_bg = BG_CARD
     return f"""
-QMainWindow, QWidget {{ background: {main_bg}; color: {TEXT};
+QMainWindow, .QWidget {{ background: {main_bg}; color: {TEXT};
     font-family: {FONT}; font-size: 13px; }}
 QFrame#sidebar {{ background: {sidebar_bg}; border: none;
     border-right: 1px solid {border}; }}
-QFrame#sidebar QLabel, QFrame#sidebar QListWidget {{ background: transparent; }}
+QFrame#sidebar QLabel, QFrame#sidebar .QListWidget {{ background: transparent; }}
 QLabel#appTitle {{ font-size: 16px; font-weight: bold; background: transparent; }}
 QLabel#sectionLabel {{ color: {TEXT_DIM}; font-size: 11px; background: transparent; }}
 QLabel#pageTitle {{ font-size: 15px; font-weight: bold; background: transparent; }}
 QLabel#roleName {{ color: {TEXT_DIM}; font-size: 11px; font-weight: bold; background: transparent; }}
 QLabel#dim {{ color: {TEXT_DIM}; font-size: 12px; background: transparent; }}
 QLabel {{ background: transparent; }}
-QPushButton {{ background: {card}; color: {TEXT}; border: 1px solid {border};
+.QPushButton {{ background: {card}; color: {TEXT}; border: 1px solid {border};
     border-top: 1px solid {highlight}; border-radius: 10px; padding: 7px 14px; }}
-QPushButton:hover {{ background: {hover}; }}
-QPushButton:focus {{ border: 1px solid {ACCENT}; outline: none; }}
-QPushButton:disabled {{ color: {GRAY}; }}
-QPushButton#newTask {{ background: {ACCENT}; color: #ffffff; font-weight: bold;
+.QPushButton:hover {{ background: {hover}; }}
+.QPushButton:focus {{ border: 1px solid {ACCENT}; outline: none; }}
+.QPushButton:disabled {{ color: {GRAY}; }}
+.QPushButton#newTask {{ background: {ACCENT}; color: #ffffff; font-weight: bold;
     border: none; border-top: 1px solid rgba(255, 255, 255, 90);
     border-radius: 10px; padding: 10px 12px; text-align: left; }}
-QPushButton#newTask:hover {{ background: {ACCENT_HOVER}; }}
-QPushButton#runBtn {{ background: {ACCENT}; color: #ffffff; font-weight: bold;
+.QPushButton#newTask:hover {{ background: {ACCENT_HOVER}; }}
+.QPushButton#runBtn {{ background: {ACCENT}; color: #ffffff; font-weight: bold;
     border: none; border-top: 1px solid rgba(255, 255, 255, 90);
     border-radius: 10px; padding: 8px 20px; }}
-QPushButton#runBtn:hover {{ background: {ACCENT_HOVER}; }}
-QPushButton#runBtn:disabled {{ background: #4a4a4a; color: {TEXT_DIM}; }}
-QPushButton#settingsBtn {{ text-align: left; padding: 9px 12px; border-radius: 12px; }}
-QListWidget {{ border: none; outline: none; background: transparent; }}
-QListWidget::item {{ border-radius: 10px; padding: 4px 6px; }}
-QListWidget::item:hover {{ background: {hover}; }}
-QListWidget::item:selected {{ background: {ACCENT_SOFT};
+.QPushButton#runBtn:hover {{ background: {ACCENT_HOVER}; }}
+.QPushButton#runBtn:disabled {{ background: #4a4a4a; color: {TEXT_DIM}; }}
+.QPushButton#settingsBtn {{ text-align: left; padding: 9px 12px; border-radius: 12px; }}
+.QListWidget {{ border: none; outline: none; background: transparent; }}
+.QListWidget::item {{ border-radius: 10px; padding: 4px 6px; }}
+.QListWidget::item:hover {{ background: {hover}; }}
+.QListWidget::item:selected {{ background: {ACCENT_SOFT};
     border: 1px solid {border}; border-top: 1px solid {highlight}; }}
-QListWidget#settingsNav {{ background: {sidebar_bg}; border-radius: 12px;
+.QListWidget#settingsNav {{ background: {sidebar_bg}; border-radius: 12px;
     border: 1px solid {border}; padding: 6px; }}
-QListWidget#settingsNav::item {{ padding: 8px 10px; }}
-QComboBox {{ background: {card}; color: {TEXT}; border: 1px solid {border};
+.QListWidget#settingsNav::item {{ padding: 8px 10px; }}
+.QComboBox {{ background: {card}; color: {TEXT}; border: 1px solid {border};
     border-top: 1px solid {highlight};
     border-radius: 15px; padding: 5px 12px; min-height: 20px; }}
-QComboBox:hover {{ background: {hover}; }}
-QComboBox:focus {{ border: 1px solid {ACCENT}; }}
-QComboBox::drop-down {{ border: none; width: 18px; }}
-QComboBox QAbstractItemView {{ background: {popup_bg}; color: {TEXT};
+.QComboBox:hover {{ background: {hover}; }}
+.QComboBox:focus {{ border: 1px solid {ACCENT}; }}
+.QComboBox::drop-down {{ border: none; width: 18px; }}
+.QComboBox QAbstractItemView {{ background: {popup_bg}; color: {TEXT};
     border: 1px solid {border}; border-radius: 10px; outline: none;
     selection-background-color: {ACCENT_SOFT}; }}
-QLineEdit, QTextEdit {{ background: transparent; color: {TEXT}; border: none; }}
+.QLineEdit, .QTextEdit {{ background: transparent; color: {TEXT}; border: none; }}
 QFrame#composer {{ background: {composer_bg}; border: 1px solid {border};
     border-top: 1px solid {highlight}; border-radius: 14px; }}
 QFrame#card {{ background: {card}; border: 1px solid {border};
     border-top: 1px solid {highlight}; border-radius: 12px; }}
-QTabWidget::pane {{ border: none; background: transparent; }}
-QTabBar::tab {{ background: transparent; color: {TEXT_DIM}; padding: 4px 12px;
+.QTabWidget::pane {{ border: none; background: transparent; }}
+.QTabBar::tab {{ background: transparent; color: {TEXT_DIM}; padding: 4px 12px;
     border: none; border-radius: 8px; }}
-QTabBar::tab:selected {{ background: {hover}; color: {TEXT}; }}
+.QTabBar::tab:selected {{ background: {hover}; color: {TEXT}; }}
 QFrame#msg {{ background: transparent; border: none; }}
-QScrollArea {{ border: none; background: transparent; }}
+.QScrollArea {{ border: none; background: transparent; }}
 QScrollBar:vertical {{ background: transparent; width: 8px; }}
 QScrollBar::handle:vertical {{ background: rgba(255, 255, 255, 55); border-radius: 4px; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 QDialog {{ background: {dialog_bg}; }}
-QDialog QLineEdit, QDialog QSpinBox {{ background: {card};
+QDialog .QLineEdit, QDialog QSpinBox {{ background: {card};
     border: 1px solid {border}; border-top: 1px solid {highlight};
     border-radius: 8px; padding: 5px 8px; }}
-QDialog QLineEdit:focus, QDialog QSpinBox:focus, QDialog QTextEdit:focus {{
+QDialog .QLineEdit:focus, QDialog QSpinBox:focus, QDialog .QTextEdit:focus {{
     border: 1px solid {ACCENT}; }}
-QCheckBox:focus {{ color: {TEXT}; }}
-QDialog QTextEdit {{ background: {card}; border: 1px solid {border};
+.QCheckBox:focus {{ color: {TEXT}; }}
+QDialog .QTextEdit {{ background: {card}; border: 1px solid {border};
     border-top: 1px solid {highlight}; border-radius: 8px; }}
-QCheckBox {{ spacing: 6px; background: transparent; }}
-QMenu {{ background: {popup_bg}; color: {TEXT}; border: 1px solid {border};
+.QCheckBox {{ spacing: 6px; background: transparent; }}
+.QMenu {{ background: {popup_bg}; color: {TEXT}; border: 1px solid {border};
     border-radius: 10px; padding: 4px; }}
-QMenu::item {{ padding: 6px 22px; border-radius: 6px; }}
-QMenu::item:selected {{ background: {hover}; }}
+.QMenu::item {{ padding: 6px 22px; border-radius: 6px; }}
+.QMenu::item:selected {{ background: {hover}; }}
 QFrame#quotaPanel {{ background: {card}; border: 1px solid {border};
     border-top: 1px solid {highlight}; border-radius: 14px; }}
 QFrame#quotaCard {{ background: {sidebar_bg}; border: 1px solid {border};
     border-radius: 12px; }}
-QPushButton#quotaTitle {{ background: transparent; border: none; color: {TEXT};
+.QPushButton#quotaTitle {{ background: transparent; border: none; color: {TEXT};
     font-size: 14px; font-weight: bold; padding: 4px 2px; text-align: left; }}
-QPushButton#quotaTitle:hover {{ background: transparent; color: #ffffff; }}
-QPushButton#quotaTab {{ background: transparent; border: none; color: {TEXT_DIM};
+.QPushButton#quotaTitle:hover {{ background: transparent; color: #ffffff; }}
+.QPushButton#quotaTab {{ background: transparent; border: none; color: {TEXT_DIM};
     border-radius: 999px; padding: 5px 14px; }}
-QPushButton#quotaTab:hover {{ background: {hover}; color: {TEXT}; }}
-QPushButton#quotaTab:checked {{ background: {ACCENT_SOFT}; color: {TEXT};
+.QPushButton#quotaTab:hover {{ background: {hover}; color: {TEXT}; }}
+.QPushButton#quotaTab:checked {{ background: {ACCENT_SOFT}; color: {TEXT};
     border: 1px solid {border}; }}
-QPushButton#quotaSmallBtn {{ border-radius: 999px; padding: 5px 14px; font-size: 12px; }}
+.QPushButton#quotaSmallBtn {{ border-radius: 999px; padding: 5px 14px; font-size: 12px; }}
 """
 
 
@@ -208,7 +319,7 @@ class EmployeesPanel(QWidget):
         self._current_id = None
 
         layout = QHBoxLayout(self)
-        self.list = QListWidget()
+        self.list = FListWidget()
         self.list.setFixedWidth(220)
         for emp in self.cfg["employees"]:
             self.list.addItem(QListWidgetItem(f"{emp['name']}\n{emp['id']} · {emp['type']}"))
@@ -224,32 +335,32 @@ class EmployeesPanel(QWidget):
             lab = QLabel(label)
             lab.setObjectName("sectionLabel")
             form.addWidget(lab)
-            edit = QLineEdit()
+            edit = FLineEdit()
             form.addWidget(edit)
             return edit
 
         self.f_name = field("名称")
-        self.f_enabled = QCheckBox("启用")
+        self.f_enabled = FSwitch("启用")
         form.addWidget(self.f_enabled)
         self.f_expiry = field("会员到期日（自己填，如 2027-01-31）")
         self.f_command = field("命令模板（{prompt}/{model}/{effort} 占位符）")
         row = QHBoxLayout()
-        self.f_model = QLineEdit(); self.f_model.setPlaceholderText("模型")
-        self.f_effort = QLineEdit(); self.f_effort.setPlaceholderText("思考档")
+        self.f_model = FLineEdit(); self.f_model.setPlaceholderText("模型")
+        self.f_effort = FLineEdit(); self.f_effort.setPlaceholderText("思考档")
         row.addWidget(self.f_model); row.addWidget(self.f_effort)
         form.addLayout(row)
         self.f_health = field("健康检查命令")
         self.f_base_url = field("API baseUrl（仅 API 型）")
         self.f_key_env = field("API Key 环境变量名（仅 API 型，Key 本身绝不填这里）")
         form.addWidget(QLabel("备注"))
-        self.f_notes = QTextEdit()
+        self.f_notes = FTextEdit()
         self.f_notes.setFixedHeight(70)
         form.addWidget(self.f_notes)
 
         btn_row = QHBoxLayout()
-        save_btn = QPushButton("保存")
+        save_btn = FPrimaryButton("保存")
         save_btn.clicked.connect(self._save)
-        health_btn = QPushButton("健康检查全部")
+        health_btn = FButton("健康检查全部")
         health_btn.clicked.connect(lambda: self.window.refresh_health())
         btn_row.addWidget(save_btn); btn_row.addWidget(health_btn)
         btn_row.addStretch(1)
@@ -314,7 +425,7 @@ class EmployeesDialog(QDialog):
         self.resize(760, 560)
         layout = QVBoxLayout(self)
         layout.addWidget(EmployeesPanel(window, self))
-        close_btn = QPushButton("关闭")
+        close_btn = FButton("关闭")
         close_btn.clicked.connect(self.accept)
         layout.addWidget(close_btn)
 
@@ -322,9 +433,11 @@ class EmployeesDialog(QDialog):
 # ---------- 设置 ----------
 
 def _page_scroll(widget):
-    area = QScrollArea()
+    area = FScrollArea()
     area.setWidgetResizable(True)
     area.setWidget(widget)
+    area.setStyleSheet("background: transparent; border: none;")
+    area.viewport().setStyleSheet("background: transparent;")
     return area
 
 
@@ -356,30 +469,30 @@ class _DictEditDialog(QDialog):
                 lay.addWidget(QLabel(label))
             value = values.get(key, "")
             if kind == "check":
-                edit = QCheckBox(label)
+                edit = FSwitch(label)
                 edit.setChecked(value is not False)
                 lay.addWidget(edit)
             elif kind == "area":
-                edit = QTextEdit()
+                edit = FTextEdit()
                 edit.setPlainText(str(value or ""))
                 edit.setFixedHeight(84)
                 lay.addWidget(edit)
             elif kind == "combo":
-                edit = QComboBox()
+                edit = FComboBox()
                 for opt_value, opt_label in options:
                     edit.addItem(opt_label, opt_value)
                     if opt_value == value:
                         edit.setCurrentIndex(edit.count() - 1)
                 lay.addWidget(edit)
             else:
-                edit = QLineEdit(str(value or ""))
+                edit = FLineEdit(str(value or ""))
                 lay.addWidget(edit)
             self._edits[key] = (kind, edit)
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
-        cancel = QPushButton("取消")
+        cancel = FButton("取消")
         cancel.clicked.connect(self.reject)
-        ok = QPushButton("保存")
+        ok = FPrimaryButton("保存")
         ok.setObjectName("runBtn")
         ok.clicked.connect(self.accept)
         btn_row.addWidget(cancel)
@@ -422,7 +535,7 @@ class SettingsDialog(QDialog):
         root = QHBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(16)
-        self.nav = QListWidget()
+        self.nav = FListWidget()
         self.nav.setObjectName("settingsNav")
         self.nav.setFixedWidth(168)
         for name in self.PAGES:
@@ -446,9 +559,13 @@ class SettingsDialog(QDialog):
                 inner.layout().setContentsMargins(8, 4, 8, 4)
                 inner.layout().setSpacing(12)
         root.addWidget(self.stack, 1)
-        self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
+        self.nav.currentRowChanged.connect(self._on_nav_changed)
         start = self.PAGES.index(start_page) if start_page in self.PAGES else 0
         self.nav.setCurrentRow(start)
+
+    def _on_nav_changed(self, index):
+        self.stack.setCurrentIndex(index)
+        fade_in(self.stack.currentWidget(), duration=160, start=0.4)
 
     # ---- 通用 ----
     def _page_general(self):
@@ -459,7 +576,7 @@ class SettingsDialog(QDialog):
         lay.addWidget(_dim_label("运行节奏与外观。改完点保存，下一轮任务生效。"))
         settings = self.cfg["settings"]
 
-        self.g_glass = QCheckBox("液态玻璃效果（半透明层叠 + 高光描边）")
+        self.g_glass = FSwitch("液态玻璃效果（半透明层叠 + 高光描边）")
         self.g_glass.setChecked(settings.get("glassEffect") is True)
         self.g_glass.stateChanged.connect(self._on_glass_toggled)
         lay.addWidget(self.g_glass)
@@ -491,7 +608,7 @@ class SettingsDialog(QDialog):
         self.g_exec_effort = self._effort_combo("executor")
         lay.addWidget(self.g_exec_effort)
 
-        save = QPushButton("保存通用设置")
+        save = FPrimaryButton("保存通用设置")
         save.setObjectName("runBtn")
         save.clicked.connect(self._save_general)
         lay.addWidget(save)
@@ -499,7 +616,7 @@ class SettingsDialog(QDialog):
         return page
 
     def _effort_combo(self, role):
-        combo = QComboBox()
+        combo = FComboBox()
         emp = engine.get_employee(
             self.cfg, (self.cfg["roles"].get(role) or {}).get("employeeId")) or {}
         for value, label in [("", "不指定"), ("low", "low（省额度）"),
@@ -541,12 +658,11 @@ class SettingsDialog(QDialog):
         self._role_combos = {}
         self._fallback_labels = {}
         for role in ("planner", "supervisor", "executor"):
-            card = QFrame()
-            card.setObjectName("card")
+            card = make_card("card")
             clay = QVBoxLayout(card)
             label = (self.cfg["roles"].get(role) or {}).get("label", role)
             clay.addWidget(QLabel(f"{label}工位（{role}）"))
-            combo = QComboBox()
+            combo = FComboBox()
             combo.currentIndexChanged.connect(
                 lambda _i, r=role: self._on_role_swap(r))
             clay.addWidget(combo)
@@ -597,14 +713,14 @@ class SettingsDialog(QDialog):
         lay.setSpacing(10)
         lay.addWidget(_section_title("已归档会话"))
         lay.addWidget(_dim_label("归档的会话不在左侧列表显示，可在这里恢复、打开查看或删除。"))
-        self.archived_list = QListWidget()
+        self.archived_list = FListWidget()
         lay.addWidget(self.archived_list, 1)
         row = QHBoxLayout()
         for text, fn in [("打开", self._archived_open),
                          ("恢复", self._archived_restore),
                          ("删除", self._archived_delete),
                          ("刷新", self._refresh_archived)]:
-            btn = QPushButton(text)
+            btn = FButton(text)
             btn.clicked.connect(fn)
             row.addWidget(btn)
         row.addStretch(1)
@@ -665,14 +781,14 @@ class SettingsDialog(QDialog):
             "登记 MCP 服务器后，任务运行时平台会把启用的服务器写进任务目录的 mcp.json，"
             "并在监工提示词里说明。注意：环境变量的值会明文存进 config.json"
             "（该文件已被 .gitignore 排除、不会上传），敏感 Key 建议只填变量引用或用完即删。"))
-        self.mcp_list = QListWidget()
+        self.mcp_list = FListWidget()
         lay.addWidget(self.mcp_list, 1)
         row = QHBoxLayout()
         for text, fn in [("添加", lambda: self._mcp_edit(None)),
                          ("编辑", lambda: self._mcp_edit(self.mcp_list.currentRow())),
                          ("启用/停用", self._mcp_toggle),
                          ("删除", self._mcp_delete)]:
-            btn = QPushButton(text)
+            btn = FButton(text)
             btn.clicked.connect(fn)
             row.addWidget(btn)
         row.addStretch(1)
@@ -749,7 +865,7 @@ class SettingsDialog(QDialog):
             "本地连接器登记表：记录外部工具/服务的检查命令并可一键测试。"
             "平台不做 OAuth、不保存账号凭证，登录由各工具自己管理；"
             "启用的连接器会写进监工提示词的环境说明。"))
-        self.conn_list = QListWidget()
+        self.conn_list = FListWidget()
         lay.addWidget(self.conn_list, 1)
         self.conn_result = _dim_label("")
         lay.addWidget(self.conn_result)
@@ -759,7 +875,7 @@ class SettingsDialog(QDialog):
                          ("测试", self._conn_test),
                          ("启用/停用", self._conn_toggle),
                          ("删除", self._conn_delete)]:
-            btn = QPushButton(text)
+            btn = FButton(text)
             btn.clicked.connect(fn)
             row.addWidget(btn)
         row.addStretch(1)
@@ -852,7 +968,7 @@ class SettingsDialog(QDialog):
                                  "员工需要打开网页时按这个来。"))
         browser = self.cfg.get("browser") or {}
         lay.addWidget(QLabel("浏览器选择"))
-        self.b_choice = QComboBox()
+        self.b_choice = FComboBox()
         for value, label in [("system", "系统默认"), ("chrome", "Google Chrome"),
                              ("edge", "Microsoft Edge"), ("custom", "自定义路径")]:
             self.b_choice.addItem(label, value)
@@ -861,24 +977,24 @@ class SettingsDialog(QDialog):
         lay.addWidget(self.b_choice)
         lay.addWidget(QLabel("浏览器可执行文件路径（自定义时填）"))
         path_row = QHBoxLayout()
-        self.b_path = QLineEdit(browser.get("executablePath", ""))
-        browse = QPushButton("浏览…")
+        self.b_path = FLineEdit(browser.get("executablePath", ""))
+        browse = FButton("浏览…")
         browse.clicked.connect(lambda: self._browse_file(self.b_path))
         path_row.addWidget(self.b_path, 1)
         path_row.addWidget(browse)
         lay.addLayout(path_row)
-        self.b_headless = QCheckBox("无头模式（headless，不显示浏览器窗口）")
+        self.b_headless = FSwitch("无头模式（headless，不显示浏览器窗口）")
         self.b_headless.setChecked(bool(browser.get("headless")))
         lay.addWidget(self.b_headless)
         lay.addWidget(QLabel("用户数据目录 user-data-dir（可选，留空用默认）"))
         dir_row = QHBoxLayout()
-        self.b_user_dir = QLineEdit(browser.get("userDataDir", ""))
-        browse_dir = QPushButton("浏览…")
+        self.b_user_dir = FLineEdit(browser.get("userDataDir", ""))
+        browse_dir = FButton("浏览…")
         browse_dir.clicked.connect(lambda: self._browse_dir(self.b_user_dir))
         dir_row.addWidget(self.b_user_dir, 1)
         dir_row.addWidget(browse_dir)
         lay.addLayout(dir_row)
-        save = QPushButton("保存浏览器设置")
+        save = FPrimaryButton("保存浏览器设置")
         save.setObjectName("runBtn")
         save.clicked.connect(self._save_browser)
         lay.addWidget(save)
@@ -922,7 +1038,7 @@ class SettingsDialog(QDialog):
             ("刷新统计", self._refresh_data_stats),
         ]
         for text, fn in buttons:
-            btn = QPushButton(text)
+            btn = FButton(text)
             btn.clicked.connect(fn)
             lay.addWidget(btn)
         lay.addWidget(_dim_label("配置导出包含员工/MCP/连接器/浏览器等全部设置；"
@@ -1009,17 +1125,17 @@ class SettingsDialog(QDialog):
         lay.setSpacing(10)
         lay.addWidget(_section_title("安全与权限"))
         safety = self.cfg.get("safety") or {}
-        self.s_forbid_delete = QCheckBox("禁止员工删除文件（写进监工提示词安全规则）")
+        self.s_forbid_delete = FSwitch("禁止员工删除文件（写进监工提示词安全规则）")
         self.s_forbid_delete.setChecked(safety.get("forbidDelete", True) is not False)
         lay.addWidget(self.s_forbid_delete)
-        self.s_confirm = QCheckBox("运行任务前先确认")
+        self.s_confirm = FSwitch("运行任务前先确认")
         self.s_confirm.setChecked(bool(safety.get("confirmBeforeRun")))
         lay.addWidget(self.s_confirm)
         lay.addWidget(_dim_label(
             "固定规则（不可关闭）：任务只能在自己的任务文件夹内工作；"
             "所有子进程都有超时；API Key 只从环境变量读取、绝不写入配置或日志；"
             "删除会话需弹窗确认，正在运行的任务不可删除。"))
-        save = QPushButton("保存安全设置")
+        save = FPrimaryButton("保存安全设置")
         save.setObjectName("runBtn")
         save.clicked.connect(self._save_safety)
         lay.addWidget(save)
@@ -1058,17 +1174,40 @@ class SettingsDialog(QDialog):
         return page
 
 
-def _quota_bar(fraction, height=8):
-    """额度条：accent 正常、<25% 琥珀、<10% 红。"""
-    bar = QProgressBar()
+def _quota_bar(fraction, height=8, start_fraction=None):
+    """额度条：accent 正常、<25% 琥珀、<10% 红；数值带过渡动画。
+
+    Fluent 版用 ProgressBar（自带动画填充，状态色走 setCustomBarColor，
+    没有该 API 就退回主题色）；回退版用原生 QProgressBar + QSS，
+    动画统一用 QPropertyAnimation 驱动 value，从上次值滑到新值。
+    """
+    fraction = max(0.0, min(1.0, fraction))
+    bar = FProgressBar()
     bar.setRange(0, 1000)
-    bar.setValue(int(max(0.0, min(1.0, fraction)) * 1000))
-    bar.setTextVisible(False)
+    if hasattr(bar, "setTextVisible"):
+        bar.setTextVisible(False)
     bar.setFixedHeight(height)
     color = RED if fraction < 0.10 else (AMBER if fraction < 0.25 else ACCENT)
-    bar.setStyleSheet(
-        f"QProgressBar {{ background: #34373d; border: none; border-radius: {height // 2}px; }}"
-        f"QProgressBar::chunk {{ background: {color}; border-radius: {height // 2}px; }}")
+    if FLUENT:
+        if hasattr(bar, "setCustomBarColor"):
+            from PyQt5.QtGui import QColor
+            try:
+                bar.setCustomBarColor(QColor(color), QColor(color))
+            except Exception:  # noqa: BLE001 - 颜色 API 差异不影响显示
+                pass
+    else:
+        bar.setStyleSheet(
+            f".QProgressBar {{ background: #34373d; border: none; border-radius: {height // 2}px; }}"
+            f".QProgressBar::chunk {{ background: {color}; border-radius: {height // 2}px; }}")
+    start = 0.0 if start_fraction is None else max(0.0, min(1.0, start_fraction))
+    bar.setValue(int(start * 1000))
+    if start != fraction:
+        anim = QPropertyAnimation(bar, b"value", bar)
+        anim.setDuration(450)
+        anim.setStartValue(int(start * 1000))
+        anim.setEndValue(int(fraction * 1000))
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+        anim.start(QPropertyAnimation.DeleteWhenStopped)
     return bar
 
 
@@ -1120,6 +1259,8 @@ class QuotaPanel(QFrame):
         self._overview = None
         self._error = ""
         self._updated_at = ""
+        self._bar_prev = {}      # 额度条上次值，刷新时从旧值滑到新值
+        self._collapse_anim = None
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 10, 16, 12)
@@ -1127,30 +1268,40 @@ class QuotaPanel(QFrame):
 
         header = QHBoxLayout()
         header.setSpacing(8)
-        self.title_btn = QPushButton("员工额度")
+        self.title_btn = FButton("员工额度")
         self.title_btn.setObjectName("quotaTitle")
         self.title_btn.setToolTip("点击收起 / 展开")
         self.title_btn.clicked.connect(self.toggle_collapsed)
         header.addWidget(self.title_btn)
 
         self.tab_btns = []
-        for idx, label in enumerate(("概览", "模型配额")):
-            btn = QPushButton(label)
-            btn.setObjectName("quotaTab")
-            btn.setCheckable(True)
-            btn.clicked.connect(lambda _checked, i=idx: self.select_tab(i))
-            self.tab_btns.append(btn)
-            header.addWidget(btn)
+        self.segmented = None
+        if FLUENT:
+            # Fluent 分段页签（自带滑动指示动画）
+            self.segmented = SegmentedWidget()
+            self.segmented.addItem("overview", "概览",
+                                   lambda: self.select_tab(0))
+            self.segmented.addItem("quota", "模型配额",
+                                   lambda: self.select_tab(1))
+            header.addWidget(self.segmented)
+        else:
+            for idx, label in enumerate(("概览", "模型配额")):
+                btn = FButton(label)
+                btn.setObjectName("quotaTab")
+                btn.setCheckable(True)
+                btn.clicked.connect(lambda _checked, i=idx: self.select_tab(i))
+                self.tab_btns.append(btn)
+                header.addWidget(btn)
 
         self.status_label = QLabel("")
         self.status_label.setObjectName("dim")
         header.addWidget(self.status_label)
         header.addStretch(1)
-        self.refresh_btn = QPushButton("刷新")
+        self.refresh_btn = FButton("刷新")
         self.refresh_btn.setObjectName("quotaSmallBtn")
         self.refresh_btn.clicked.connect(lambda: self.window.refresh_quota())
         header.addWidget(self.refresh_btn)
-        self.collapse_btn = QPushButton("收起")
+        self.collapse_btn = FButton("收起")
         self.collapse_btn.setObjectName("quotaSmallBtn")
         self.collapse_btn.clicked.connect(self.toggle_collapsed)
         header.addWidget(self.collapse_btn)
@@ -1176,13 +1327,39 @@ class QuotaPanel(QFrame):
         self._render_overview()
 
     # ---------- 折叠 / 页签 ----------
-    def _apply_collapsed(self, collapsed):
-        self.body.setVisible(not collapsed)
+    def _apply_collapsed(self, collapsed, animate=False):
         self.collapse_btn.setText("展开" if collapsed else "收起")
+        if not animate:
+            self.body.setMaximumHeight(16777215)
+            self.body.setVisible(not collapsed)
+            return
+        if self._collapse_anim is not None:
+            self._collapse_anim.stop()
+        if collapsed:
+            start = self.body.height()
+            anim = QPropertyAnimation(self.body, b"maximumHeight", self)
+            anim.setDuration(220)
+            anim.setStartValue(start)
+            anim.setEndValue(0)
+            anim.setEasingCurve(QEasingCurve.OutCubic)
+            anim.finished.connect(lambda: self.body.setVisible(False))
+        else:
+            self.body.setVisible(True)
+            self.body.setMaximumHeight(0)
+            target = self.body.sizeHint().height()
+            anim = QPropertyAnimation(self.body, b"maximumHeight", self)
+            anim.setDuration(220)
+            anim.setStartValue(0)
+            anim.setEndValue(target)
+            anim.setEasingCurve(QEasingCurve.OutCubic)
+            anim.finished.connect(
+                lambda: self.body.setMaximumHeight(16777215))
+        self._collapse_anim = anim
+        anim.start(QPropertyAnimation.DeleteWhenStopped)
 
     def toggle_collapsed(self):
         collapsed = self.body.isVisible()
-        self._apply_collapsed(collapsed)
+        self._apply_collapsed(collapsed, animate=True)
         cfg = self.window.cfg
         cfg.setdefault("settings", {})["quotaPanelCollapsed"] = collapsed
         try:
@@ -1200,6 +1377,14 @@ class QuotaPanel(QFrame):
         self.body.adjustSize()
         for i, btn in enumerate(self.tab_btns):
             btn.setChecked(i == index)
+        if self.segmented is not None:
+            try:
+                self.segmented.setCurrentItem(
+                    "overview" if index == 0 else "quota")
+            except Exception:  # noqa: BLE001
+                pass
+        if self.body.isVisible():
+            fade_in(self.body, duration=180, start=0.35)
 
     # ---------- 数据入口 ----------
     def set_loading(self, loading):
@@ -1238,8 +1423,7 @@ class QuotaPanel(QFrame):
         color = GREEN if ok else (RED if ok is False else GRAY)
         health_text = "健康" if ok else ("异常" if ok is False else "未检查")
 
-        card = QFrame()
-        card.setObjectName("quotaCard")
+        card = make_card("quotaCard")
         lay = QVBoxLayout(card)
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(8)
@@ -1264,8 +1448,7 @@ class QuotaPanel(QFrame):
         return card
 
     def _group_card(self, group):
-        card = QFrame()
-        card.setObjectName("quotaCard")
+        card = make_card("quotaCard")
         lay = QVBoxLayout(card)
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(8)
@@ -1291,7 +1474,10 @@ class QuotaPanel(QFrame):
                 cd.setObjectName("dim")
                 row.addWidget(cd)
             lay.addLayout(row)
-            lay.addWidget(_quota_bar(fraction))
+            key = f"{group.get('name')}:{bucket.get('window')}"
+            lay.addWidget(_quota_bar(fraction,
+                                     start_fraction=self._bar_prev.get(key)))
+            self._bar_prev[key] = fraction
         lay.addStretch(1)
         return card
 
@@ -1318,8 +1504,7 @@ class QuotaPanel(QFrame):
 
     # ---------- 概览页 ----------
     def _stat_card(self, label, value, sub=""):
-        card = QFrame()
-        card.setObjectName("quotaCard")
+        card = make_card("quotaCard")
         lay = QVBoxLayout(card)
         lay.setContentsMargins(14, 10, 14, 10)
         lay.setSpacing(2)
@@ -1382,7 +1567,11 @@ class QuotaPanel(QFrame):
             share.setStyleSheet(f"color: {TEXT}; font-size: 12px; font-weight: bold; background: transparent;")
             row.addWidget(share)
             self.overview_layout.addLayout(row)
-            self.overview_layout.addWidget(_quota_bar(row_data["share"], height=6))
+            key = f"model:{row_data['name']}"
+            self.overview_layout.addWidget(_quota_bar(
+                row_data["share"], height=6,
+                start_fraction=self._bar_prev.get(key)))
+            self._bar_prev[key] = row_data["share"]
 
 
 class MainWindow(QMainWindow):
@@ -1399,6 +1588,9 @@ class MainWindow(QMainWindow):
         self._quota_thread = None
         self._quota_worker = None
         self._quota_refreshing = False
+        self._bulk_messages = 0   # >0 时批量加载消息，不逐条淡入
+        self._pipeline_dots = []  # 流水线健康点，运行时脉冲
+        self._pulse_on = False
 
         self.setWindowTitle("三 Agent 闭环平台")
         self.resize(1180, 760)
@@ -1420,6 +1612,9 @@ class MainWindow(QMainWindow):
         self._quota_timer = QTimer(self)
         self._quota_timer.timeout.connect(self.refresh_quota)
         self._quota_timer.start(10 * 60 * 1000)  # 每 10 分钟自动刷新额度
+        self._pulse_timer = QTimer(self)
+        self._pulse_timer.timeout.connect(self._pulse_dots)
+        self._pulse_timer.start(650)  # 健康点脉冲（仅运行中变淡）
 
     # ---------- 布局 ----------
     def _build_sidebar(self):
@@ -1440,21 +1635,21 @@ class MainWindow(QMainWindow):
         self.pipeline_box.setSpacing(2)
         lay.addLayout(self.pipeline_box)
 
-        new_btn = QPushButton("＋  新建任务")
-        new_btn.setObjectName("newTask")
+        new_btn = FPrimaryButton("＋  新建任务")
+        new_btn.setObjectName("runBtn")
         new_btn.clicked.connect(self.on_new_task)
         lay.addWidget(new_btn)
 
         hist = QLabel("任务")
         hist.setObjectName("sectionLabel")
         lay.addWidget(hist)
-        self.task_list = QListWidget()
+        self.task_list = FListWidget()
         self.task_list.currentItemChanged.connect(self.on_task_selected)
         self.task_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.task_list.customContextMenuRequested.connect(self.on_task_context_menu)
         lay.addWidget(self.task_list, 1)
 
-        settings_btn = QPushButton("⚙  设置")
+        settings_btn = FButton("⚙  设置")
         settings_btn.setObjectName("settingsBtn")
         settings_btn.clicked.connect(lambda: self.open_settings())
         lay.addWidget(settings_btn)
@@ -1473,17 +1668,17 @@ class MainWindow(QMainWindow):
         top.addStretch(1)
         sup_lab = QLabel("监工"); sup_lab.setObjectName("sectionLabel")
         top.addWidget(sup_lab)
-        self.sup_combo = QComboBox()
+        self.sup_combo = FComboBox()
         self.sup_combo.currentIndexChanged.connect(
             lambda _i: self.on_swap("supervisor", self.sup_combo))
         top.addWidget(self.sup_combo)
         exec_lab = QLabel("执行"); exec_lab.setObjectName("sectionLabel")
         top.addWidget(exec_lab)
-        self.exec_combo = QComboBox()
+        self.exec_combo = FComboBox()
         self.exec_combo.currentIndexChanged.connect(
             lambda _i: self.on_swap("executor", self.exec_combo))
         top.addWidget(self.exec_combo)
-        health_btn = QPushButton("检查员工健康")
+        health_btn = FButton("检查员工健康")
         health_btn.clicked.connect(self.refresh_health)
         top.addWidget(health_btn)
         lay.addLayout(top)
@@ -1493,8 +1688,10 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.quota_panel)
 
         # 对话式日志流
-        self.scroll = QScrollArea()
+        self.scroll = FScrollArea()
         self.scroll.setWidgetResizable(True)
+        self.scroll.setStyleSheet("background: transparent; border: none;")
+        self.scroll.viewport().setStyleSheet("background: transparent;")
         holder = QWidget()
         self.msg_layout = QVBoxLayout(holder)
         self.msg_layout.setContentsMargins(0, 4, 0, 4)
@@ -1504,37 +1701,54 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.scroll, 1)
 
         # 底部圆角输入框（仿 Codex composer）
-        composer = QFrame()
-        composer.setObjectName("composer")
+        composer = make_card("composer")
         clay = QVBoxLayout(composer)
         clay.setContentsMargins(16, 12, 16, 12)
         clay.setSpacing(8)
-        self.title_edit = QLineEdit()
+        self.title_edit = FLineEdit()
         self.title_edit.setPlaceholderText("给这个任务起个名字")
         clay.addWidget(self.title_edit)
-        self.tabs = QTabWidget()
-        self.brief_edit = QTextEdit()
+        self.brief_edit = FTextEdit()
         self.brief_edit.setPlaceholderText("要做什么、产出什么、哪些不能碰。范围写清，监工就按这个范围派活。")
         self.brief_edit.setFixedHeight(84)
-        self.accept_edit = QTextEdit()
+        self.accept_edit = FTextEdit()
         self.accept_edit.setPlaceholderText("一条一行，写能直接检查的标准。监工逐条验，不合格打回重干。")
         self.accept_edit.setFixedHeight(84)
-        self.tabs.addTab(self.brief_edit, "派活单")
-        self.tabs.addTab(self.accept_edit, "验收单")
-        clay.addWidget(self.tabs)
+        if FLUENT:
+            # Fluent 分段页签 + 堆叠页，切换带淡入
+            self.tabs = QStackedWidget()
+            self.tabs.addWidget(self.brief_edit)
+            self.tabs.addWidget(self.accept_edit)
+            seg = SegmentedWidget()
+            seg.addItem("brief", "派活单",
+                        lambda: self._composer_tab(0))
+            seg.addItem("accept", "验收单",
+                        lambda: self._composer_tab(1))
+            seg.setCurrentItem("brief")
+            clay.addWidget(seg)
+            clay.addWidget(self.tabs)
+        else:
+            self.tabs = QTabWidget()
+            self.tabs.addTab(self.brief_edit, "派活单")
+            self.tabs.addTab(self.accept_edit, "验收单")
+            clay.addWidget(self.tabs)
         btn_row = QHBoxLayout()
         self.hint_label = QLabel()
         hint = self.hint_label
         hint.setObjectName("dim")
         btn_row.addWidget(hint)
         btn_row.addStretch(1)
-        self.run_btn = QPushButton("派活运行")
+        self.run_btn = FPrimaryButton("派活运行")
         self.run_btn.setObjectName("runBtn")
         self.run_btn.clicked.connect(self.on_run_composer)
         btn_row.addWidget(self.run_btn)
         clay.addLayout(btn_row)
         lay.addWidget(composer)
         return main
+
+    def _composer_tab(self, index):
+        self.tabs.setCurrentIndex(index)
+        fade_in(self.tabs.currentWidget(), duration=160, start=0.4)
 
     # ---------- 消息流 ----------
     def clear_messages(self):
@@ -1567,6 +1781,8 @@ class MainWindow(QMainWindow):
         lay.addLayout(head_row)
         lay.addWidget(body)
         self.msg_layout.insertWidget(self.msg_layout.count() - 1, frame)
+        if not self._bulk_messages:
+            fade_in(frame, duration=180)
         bar = self.scroll.verticalScrollBar()
         bar.setValue(bar.maximum())
 
@@ -1628,6 +1844,7 @@ class MainWindow(QMainWindow):
                     sub = item.layout().takeAt(0)
                     if sub.widget():
                         sub.widget().deleteLater()
+        self._pipeline_dots = []
         employees = {e["id"]: e for e in self.cfg["employees"]}
         stations = [("planner", "规划"), ("supervisor", "监工"), ("executor", "执行")]
         for idx, (role, label) in enumerate(stations):
@@ -1637,7 +1854,10 @@ class MainWindow(QMainWindow):
             color = GREEN if ok else (RED if ok is False else GRAY)
             row = QHBoxLayout()
             row.setSpacing(8)
-            row.addWidget(dot_label(color))
+            dot = dot_label(color)
+            dot.setProperty("dotColor", color)
+            self._pipeline_dots.append(dot)
+            row.addWidget(dot)
             role_lab = QLabel(label)
             role_lab.setObjectName("roleName")
             role_lab.setFixedWidth(28)
@@ -1659,6 +1879,15 @@ class MainWindow(QMainWindow):
                 link.setFixedWidth(14)
                 link.setAlignment(Qt.AlignCenter)
                 self.pipeline_box.addWidget(link)
+
+    def _pulse_dots(self):
+        """任务运行中健康点呼吸脉冲；停跑恢复常亮。"""
+        self._pulse_on = not self._pulse_on
+        for dot in self._pipeline_dots:
+            color = dot.property("dotColor") or GRAY
+            alpha = "55" if (self._running and self._pulse_on) else ""
+            dot.setStyleSheet(
+                f"color: {color}{alpha}; font-size: 10px; background: transparent;")
 
     def refresh_health(self):
         if self._thread is not None:
@@ -1720,12 +1949,7 @@ class MainWindow(QMainWindow):
         self.task_list.setCurrentItem(item)
         status = item.data(Qt.UserRole + 1) or {}
         task_id = item.data(Qt.UserRole)
-        menu = QMenu(self)
-        menu.setStyleSheet(
-            f"QMenu {{ background: {BG_CARD}; color: {TEXT}; border: 1px solid {BORDER};"
-            f" border-radius: 8px; padding: 4px; }}"
-            f"QMenu::item {{ padding: 6px 22px; border-radius: 6px; }}"
-            f"QMenu::item:selected {{ background: {BG_HOVER}; }}")
+        menu = FMenu(self)
         act_pin = menu.addAction("取消置顶" if status.get("pinned") else "置顶")
         act_rename = menu.addAction("重命名")
         act_archive = menu.addAction("取消归档" if status.get("archived") else "归档")
@@ -1769,6 +1993,13 @@ class MainWindow(QMainWindow):
             self.append_message("系统", f"读取任务失败: {err}")
             return
         self.current_task_id = task_id
+        self._bulk_messages += 1
+        try:
+            self._show_task_body(task_id, task)
+        finally:
+            self._bulk_messages -= 1
+
+    def _show_task_body(self, task_id, task):
         status = task["status"]
         self.task_title.setText(status.get("title") or task_id)
         self.clear_messages()
@@ -1983,6 +2214,13 @@ def apply_glass_backdrop(window, glass=True):
 
 def main():
     app = QApplication(sys.argv)
+    if FLUENT:
+        # Fluent 深色主题 + 低饱和蓝灰主色（与原 accent 一致，不刺眼）
+        try:
+            setTheme(Theme.DARK)
+            setThemeColor(ACCENT)
+        except Exception:  # noqa: BLE001 - 主题设置失败不挡启动
+            pass
     app.setStyleSheet(STYLE)
     app.setFont(QFont("Microsoft YaHei UI", 10))
     window = MainWindow()

@@ -2,7 +2,7 @@
 
 你当老板，三个工位干活：**规划**写派活单+验收单，**监工**派活给**执行**、验收、不合格打回重干（默认最多 2 轮），最后汇报 PASS/FAIL。
 
-这是原生 Windows 桌面软件：PyQt5 原生控件 + PyInstaller 打包成单个 `AgentLoopPlatform.exe`，双击直接启动，不开网页、不套壳。界面仿 Codex 桌面端布局：左侧深色边栏（新任务 + 任务历史 + 员工健康），右侧顶部工位下拉、中间对话式日志流、底部圆角输入框。
+这是原生 Windows 桌面软件：PyQt5 + PyQt-Fluent-Widgets（Win11 Fluent 设计组件，带悬停/按压动画与平滑滚动）+ PyInstaller 打包成单个 `AgentLoopPlatform.exe`，双击直接启动，不开网页、不套壳。若运行环境没装 PyQt-Fluent-Widgets，界面会自动回退原生 Qt 控件，功能不变。界面仿 Codex 桌面端布局：左侧深色边栏（新任务 + 任务历史 + 员工健康），右侧顶部工位下拉、中间对话式日志流、底部圆角输入框。
 
 核心设计：**工位固定，员工可换**。反重力会员到期、额度耗尽时，不用改流程——顶部「监工」下拉选另一个员工一键换上；监工运行中出现登录/额度类错误时，平台还会自动切到替补队列里的下一位重试。
 
@@ -20,7 +20,11 @@
 
 ## 打包成 exe（在 Windows 上）
 
-前提：Python 3.14 + PyQt5 + PyInstaller（本机已装），`agy`、`codebuddy` 已安装并登录。
+前提：Python 3.13+ + PyQt5 + PyQt-Fluent-Widgets + PyInstaller（本机已装），`agy`、`codebuddy` 已安装并登录。装依赖（清华源）：
+
+```bat
+py -m pip install PyQt5 PyQt-Fluent-Widgets PyInstaller -i https://pypi.tuna.tsinghua.edu.cn/simple
+```
 
 双击 `build.bat`，或手动：
 
@@ -95,3 +99,8 @@ API 型员工：`type: "api"`，填 `baseUrl`（OpenAI 兼容，如 `https://api
 - API 型员工纯文本进出，不能自己派活/改文件：顶替监工时只能做文本审查，真正的派活闭环需要 CLI 型员工。
 - 替补队列顺序、新增员工目前要编辑 `config.json`（界面可改已有员工字段和换主员工）。
 - 文件构成：`app.py` 界面、`engine.py` 引擎（纯标准库、无 Qt 依赖）、`config.default.json` 默认配置参考（首次运行自动生成 `config.json`）、`build.bat` 打包、`test_engine.py` 引擎自测。
+
+## 第三方组件与许可证
+
+- **PyQt-Fluent-Widgets**（qfluentwidgets，界面组件库）：GPLv3 许可证，仅限非商用。本项目引用它做 UI 层，公开分发时请遵守 GPLv3（保留许可证声明、源码开放）。项目地址：https://github.com/zhiyiYo/PyQt-Fluent-Widgets
+- **PyQt5**：GPLv3 / 商业双授权，本项目按 GPLv3 使用。
