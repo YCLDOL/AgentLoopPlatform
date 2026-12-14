@@ -7,8 +7,8 @@
 import os
 import sys
 
-from PyQt5.QtCore import (QEasingCurve, QObject, QPropertyAnimation, Qt,
-                          QThread, QTimer, pyqtSignal)
+from PyQt5.QtCore import (QEasingCurve, QEvent, QObject, QPropertyAnimation,
+                          Qt, QThread, QTimer, pyqtSignal)
 from PyQt5.QtGui import QColor, QFont, QPainter
 from PyQt5.QtWidgets import (
     QAction, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
@@ -1769,6 +1769,8 @@ class MainWindow(QMainWindow):
         self._quota_worker = None
         self._quota_refreshing = False
         self._bulk_messages = 0   # >0 时批量加载消息，不逐条淡入
+        self._tasks_sig = None    # tasks 目录签名，外部变更轮询用
+        self._viewed_task_sig = None  # 当前查看任务 status/log 签名
         self._pipeline_dots = []  # 流水线健康点，运行时脉冲
         self._pulse_on = False
 
@@ -1821,6 +1823,17 @@ class MainWindow(QMainWindow):
         self._pulse_timer = QTimer(self)
         self._pulse_timer.timeout.connect(self._pulse_dots)
         self._pulse_timer.start(650)  # 健康点脉冲（仅运行中变淡）
+        # 外部（SSH/引擎/另一进程）新建或运行任务时，侧栏自动跟上，
+        # 不用重启 GUI。签名不变不重建，避免闪烁。
+        self._tasks_poll_timer = QTimer(self)
+        self._tasks_poll_timer.timeout.connect(self._poll_external_tasks)
+        self._tasks_poll_timer.start(3000)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        # 窗口重新激活时立刻同步一次，不等下一个 3 秒轮询。
+        if event.type() == QEvent.ActivationChange and self.isActiveWindow():
+            self._poll_external_tasks()
 
     # ---------- 布局 ----------
     def _build_sidebar(self):
@@ -2143,6 +2156,79 @@ class MainWindow(QMainWindow):
             self.quota_panel.refresh_workbuddy()
 
     # ---------- 任务 ----------
+    def _tasks_signature(self):
+        """tasks 目录签名：每个任务的 status/log 修改时间与大小。
+
+        外部进程新建任务、改状态、写日志都会改变签名；签名不变时
+        轮询直接返回，不重建列表、不闪烁。
+        """
+        try:
+            root = engine.tasks_root(self.cfg)
+            if not root.exists():
+                return ()
+            sig = []
+            for child in sorted(root.iterdir(), key=lambda p: p.name):
+                if not child.is_dir():
+                    continue
+                entry = [child.name]
+                for name in ("status.json", "log.txt"):
+                    try:
+                        st = (child / name).stat()
+                        entry.append((st.st_mtime_ns, st.st_size))
+                    except OSError:
+                        entry.append(None)
+                sig.append(tuple(entry))
+            return tuple(sig)
+        except OSError:
+            return None
+
+    def _poll_external_tasks(self):
+        """同步外部创建/运行的任务到侧栏与当前查看的任务。
+
+        保留选中项、列表滚动位置、composer 输入与焦点；
+        本地正在运行的任务走 on_log 实时流，不重复刷新消息。
+        """
+        if not hasattr(self, "task_list"):
+            return
+        sig = self._tasks_signature()
+        if sig is None or sig == self._tasks_sig:
+            return
+        current_item = self.task_list.currentItem()
+        selected_id = (current_item.data(Qt.UserRole)
+                       if current_item is not None else self.current_task_id)
+        list_bar = self.task_list.verticalScrollBar()
+        list_scroll = list_bar.value()
+        focus_widget = QApplication.focusWidget()
+        # refresh_tasks 会更新 _tasks_sig；先记下当前任务是否被外部改动。
+        viewed_changed = (
+            self.current_task_id is not None and not self._running
+            and self._task_signature(sig, self.current_task_id)
+            != self._viewed_task_sig)
+        self.refresh_tasks(select_id=selected_id)
+        list_bar.setValue(list_scroll)
+        if viewed_changed and self._task_signature(sig, self.current_task_id) is None:
+            # 当前任务被外部删除：只提示一次，不反复刷错误、不动 composer。
+            self._viewed_task_sig = None
+            self.append_message("系统", "当前任务已被外部删除。")
+        elif viewed_changed:
+            bar = self.scroll.verticalScrollBar()
+            at_bottom = bar.value() >= bar.maximum() - 4
+            msg_scroll = bar.value()
+            self.show_task(self.current_task_id)
+            if at_bottom:
+                bar.setValue(bar.maximum())
+            else:
+                bar.setValue(msg_scroll)
+        if focus_widget is not None and focus_widget is not QApplication.focusWidget():
+            focus_widget.setFocus()
+
+    @staticmethod
+    def _task_signature(sig, task_id):
+        for entry in sig or ():
+            if entry and entry[0] == task_id:
+                return entry
+        return None
+
     def refresh_tasks(self, select_id=None):
         self._refreshing = True
         try:
@@ -2179,6 +2265,7 @@ class MainWindow(QMainWindow):
                     self.task_list.setCurrentItem(item)
         finally:
             self._refreshing = False
+            self._tasks_sig = self._tasks_signature()
 
     def on_task_selected(self, current, _previous):
         if self._refreshing or current is None or self._running:
@@ -2236,6 +2323,8 @@ class MainWindow(QMainWindow):
             self.append_message("系统", f"读取任务失败: {err}")
             return
         self.current_task_id = task_id
+        self._viewed_task_sig = self._task_signature(
+            self._tasks_signature(), task_id)
         self._bulk_messages += 1
         try:
             self._show_task_body(task_id, task)
