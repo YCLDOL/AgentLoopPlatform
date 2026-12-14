@@ -39,7 +39,7 @@ DEFAULT_CONFIG = {
         "maxRounds": 2,
         "taskTimeoutMs": 1800000,
         "tasksDir": "tasks",
-        "glassEffect": True,
+        "glassEffect": False,
     },
     "mcpServers": [],
     "connectors": [

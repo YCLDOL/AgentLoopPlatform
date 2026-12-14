@@ -5,7 +5,7 @@
     "maxRounds": 2,
     "taskTimeoutMs": 1800000,
     "tasksDir": "tasks",
-    "glassEffect": true
+    "glassEffect": false
   },
   "mcpServers": [],
   "connectors": [

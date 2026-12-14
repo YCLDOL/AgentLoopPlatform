@@ -157,7 +157,7 @@ def main():
         old_cfg = engine.load_config(old_path)
         check("旧 config 合并新段不覆盖用户值",
               old_cfg["settings"]["maxRounds"] == 5
-              and old_cfg["settings"]["glassEffect"] is True
+              and old_cfg["settings"]["glassEffect"] is False
               and old_cfg["browser"]["choice"] == "system"
               and old_cfg["safety"]["forbidDelete"] is True
               and any(c["name"] == "GitHub" and not c["enabled"]

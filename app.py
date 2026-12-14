@@ -420,7 +420,7 @@ class SettingsDialog(QDialog):
         settings = self.cfg["settings"]
 
         self.g_glass = QCheckBox("液态玻璃效果（半透明层叠 + 高光描边）")
-        self.g_glass.setChecked(settings.get("glassEffect") is not False)
+        self.g_glass.setChecked(settings.get("glassEffect") is True)
         self.g_glass.stateChanged.connect(self._on_glass_toggled)
         lay.addWidget(self.g_glass)
         lay.addWidget(_dim_label("切换即时生效。窗口保持不透明深色以保证文字可读，"
@@ -1480,7 +1480,7 @@ class MainWindow(QMainWindow):
         self.apply_glass_effect()
 
     def glass_enabled(self):
-        return (self.cfg.get("settings") or {}).get("glassEffect") is not False
+        return (self.cfg.get("settings") or {}).get("glassEffect") is True
 
     def apply_glass_effect(self):
         """按 settings.glassEffect 重刷全局样式表 + DWM 背景，切换即时生效。"""
