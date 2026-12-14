@@ -40,6 +40,7 @@ DEFAULT_CONFIG = {
         "taskTimeoutMs": 1800000,
         "tasksDir": "tasks",
         "glassEffect": False,
+        "quotaPanelCollapsed": False,
     },
     "mcpServers": [],
     "connectors": [
@@ -485,6 +486,171 @@ def health_check_employee(cfg, employee):
 def health_all(cfg):
     return [health_check_employee(cfg, e) for e in cfg["employees"]]
 
+
+
+# ---------- 员工额度监看 ----------
+
+def _as_number(value, default=0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_agy_quota(data):
+    """把 `agy usage --json` 的输出规整成 UI 可直接渲染的分组列表。
+
+    兼容 command.data.groups / data.groups / groups 三种外层包装；
+    每组 buckets 按 5h -> weekly 排序，remaining_fraction 钳制到 0..1。
+    解析不到分组时返回空列表（调用方据此判定失败）。
+    """
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            return []
+    if not isinstance(data, dict):
+        return []
+    node = data
+    for key in ("command", "data"):
+        if isinstance(node.get(key), dict) and isinstance(node[key].get("groups"), list):
+            node = node[key]
+            break
+        if isinstance(node.get(key), dict):
+            node = node[key]
+    groups = node.get("groups")
+    if not isinstance(groups, list):
+        return []
+    order = {"5h": 0, "weekly": 1}
+    out = []
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        buckets = []
+        for bucket in group.get("buckets") or []:
+            if not isinstance(bucket, dict):
+                continue
+            fraction = _as_number(bucket.get("remaining_fraction"), 0)
+            buckets.append({
+                "id": str(bucket.get("id") or ""),
+                "window": str(bucket.get("window") or ""),
+                "remainingFraction": min(1.0, max(0.0, fraction)),
+                "resetTime": str(bucket.get("reset_time") or ""),
+            })
+        buckets.sort(key=lambda b: order.get(b["window"], 99))
+        out.append({"name": str(group.get("name") or "未命名分组"),
+                    "buckets": buckets})
+    return out
+
+
+def fetch_agy_quota(timeout_ms=30000):
+    """跑 `agy usage --json` 取模型配额。失败返回结构化错误，绝不抛异常。
+
+    agy usage 历史上可能挂起，所以走 spawn_with_timeout（超时杀整棵进程树）。
+    """
+    r = spawn_with_timeout("agy usage --json", timeout_ms=timeout_ms)
+    if r.get("timedOut"):
+        return {"ok": False, "groups": [],
+                "error": f"agy usage 超时（>{timeout_ms // 1000} 秒）"}
+    groups = parse_agy_quota(r.get("stdout") or "")
+    if groups:
+        return {"ok": True, "groups": groups, "error": ""}
+    detail = (r.get("stderr") or r.get("stdout") or "").strip().splitlines()
+    msg = detail[0] if detail else f"exit={r.get('code')}"
+    return {"ok": False, "groups": [], "error": f"agy usage 失败: {msg}"}
+
+
+def default_usage_rollup_path():
+    return Path.home() / ".gemini" / "config" / "obsidian-prism-usage-rollup-cache.json"
+
+
+def parse_usage_rollup(path=None):
+    """聚合 Antigravity 本地 usage rollup 缓存（只读统计文件，不碰任何凭证）。
+
+    文件不存在/损坏时返回 available=False 与零值，UI 据此优雅隐藏概览统计。
+    """
+    result = {
+        "available": False, "sessions": 0, "calls": 0, "totalTokens": 0,
+        "inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0,
+        "cacheHitRate": 0.0, "activeDays": 0, "topModel": "", "models": [],
+    }
+    p = Path(path) if path else default_usage_rollup_path()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return result
+    scopes = data.get("scopes") if isinstance(data, dict) else None
+    local = (scopes or {}).get("local") if isinstance(scopes, dict) else None
+    if not isinstance(local, dict):
+        return result
+
+    days_seen = set()
+    models = {}
+    for entry in local.values():
+        record = (entry or {}).get("record") if isinstance(entry, dict) else None
+        if not isinstance(record, dict):
+            continue
+        result["sessions"] += 1
+        days = record.get("days") if isinstance(record.get("days"), dict) else {}
+        day_calls = 0
+        for day_key, day in days.items():
+            if not isinstance(day, dict):
+                continue
+            days_seen.add(str(day_key))
+            day_calls += int(_as_number(day.get("calls")))
+            inp = _as_number(day.get("input"))
+            out = _as_number(day.get("output"))
+            cache = _as_number(day.get("cacheRead"))
+            total = _as_number(day.get("total")) or (inp + out)
+            result["inputTokens"] += inp
+            result["outputTokens"] += out
+            result["cacheReadTokens"] += cache
+            result["totalTokens"] += total
+            for name, m in (day.get("models") or {}).items():
+                if not isinstance(m, dict):
+                    continue
+                agg = models.setdefault(str(name), {
+                    "name": str(name), "inputTokens": 0, "outputTokens": 0,
+                    "cacheReadTokens": 0, "totalTokens": 0})
+                agg["inputTokens"] += _as_number(m.get("input"))
+                agg["outputTokens"] += _as_number(m.get("output"))
+                agg["cacheReadTokens"] += _as_number(m.get("cacheRead"))
+                agg["totalTokens"] += (_as_number(m.get("total"))
+                                        or _as_number(m.get("input"))
+                                        + _as_number(m.get("output")))
+        result["calls"] += day_calls or int(_as_number(record.get("calls")))
+
+    total = result["totalTokens"]
+    model_rows = sorted(models.values(),
+                        key=lambda m: m["totalTokens"], reverse=True)
+    for row in model_rows:
+        denom = row["inputTokens"] + row["cacheReadTokens"]
+        row["cacheHitRate"] = (row["cacheReadTokens"] / denom) if denom else 0.0
+        row["share"] = (row["totalTokens"] / total) if total else 0.0
+    denom = result["inputTokens"] + result["cacheReadTokens"]
+    result["cacheHitRate"] = (result["cacheReadTokens"] / denom) if denom else 0.0
+    result["activeDays"] = len(days_seen)
+    result["models"] = model_rows
+    result["topModel"] = model_rows[0]["name"] if model_rows else ""
+    for key in ("totalTokens", "inputTokens", "outputTokens", "cacheReadTokens"):
+        result[key] = int(result[key])
+    for row in model_rows:
+        for key in ("inputTokens", "outputTokens", "cacheReadTokens", "totalTokens"):
+            row[key] = int(row[key])
+    result["available"] = result["sessions"] > 0
+    return result
+
+
+def format_token_count(value):
+    """37M / 208.3k / 950 风格的紧凑 token 数。"""
+    n = _as_number(value)
+    if abs(n) >= 1_000_000:
+        text = f"{n / 1_000_000:.1f}".rstrip("0").rstrip(".")
+        return f"{text}M"
+    if abs(n) >= 1_000:
+        text = f"{n / 1_000:.1f}".rstrip("0").rstrip(".")
+        return f"{text}k"
+    return str(int(n))
 
 
 # ---------- MCP / 连接器 / 浏览器 / 数据管理 ----------

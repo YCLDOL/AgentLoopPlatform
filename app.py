@@ -7,12 +7,13 @@
 import os
 import sys
 
-from PyQt5.QtCore import QObject, Qt, QThread, pyqtSignal
+from PyQt5.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
-    QHBoxLayout, QLabel, QInputDialog, QLineEdit, QListWidget, QListWidgetItem,
-    QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
+    QGridLayout, QHBoxLayout, QLabel, QInputDialog, QLineEdit, QListWidget,
+    QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressBar,
+    QPushButton, QScrollArea, QSizePolicy,
     QSpinBox, QStackedWidget, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
@@ -149,6 +150,19 @@ QMenu {{ background: {popup_bg}; color: {TEXT}; border: 1px solid {border};
     border-radius: 10px; padding: 4px; }}
 QMenu::item {{ padding: 6px 22px; border-radius: 6px; }}
 QMenu::item:selected {{ background: {hover}; }}
+QFrame#quotaPanel {{ background: {card}; border: 1px solid {border};
+    border-top: 1px solid {highlight}; border-radius: 14px; }}
+QFrame#quotaCard {{ background: {sidebar_bg}; border: 1px solid {border};
+    border-radius: 12px; }}
+QPushButton#quotaTitle {{ background: transparent; border: none; color: {TEXT};
+    font-size: 14px; font-weight: bold; padding: 4px 2px; text-align: left; }}
+QPushButton#quotaTitle:hover {{ background: transparent; color: #ffffff; }}
+QPushButton#quotaTab {{ background: transparent; border: none; color: {TEXT_DIM};
+    border-radius: 999px; padding: 5px 14px; }}
+QPushButton#quotaTab:hover {{ background: {hover}; color: {TEXT}; }}
+QPushButton#quotaTab:checked {{ background: {ACCENT_SOFT}; color: {TEXT};
+    border: 1px solid {border}; }}
+QPushButton#quotaSmallBtn {{ border-radius: 999px; padding: 5px 14px; font-size: 12px; }}
 """
 
 
@@ -1044,6 +1058,333 @@ class SettingsDialog(QDialog):
         return page
 
 
+def _quota_bar(fraction, height=8):
+    """额度条：accent 正常、<25% 琥珀、<10% 红。"""
+    bar = QProgressBar()
+    bar.setRange(0, 1000)
+    bar.setValue(int(max(0.0, min(1.0, fraction)) * 1000))
+    bar.setTextVisible(False)
+    bar.setFixedHeight(height)
+    color = RED if fraction < 0.10 else (AMBER if fraction < 0.25 else ACCENT)
+    bar.setStyleSheet(
+        f"QProgressBar {{ background: #34373d; border: none; border-radius: {height // 2}px; }}"
+        f"QProgressBar::chunk {{ background: {color}; border-radius: {height // 2}px; }}")
+    return bar
+
+
+def _reset_countdown(reset_time):
+    """ISO 时间 -> 「4小时59分后重置」式倒计时；解析不了返回空串。"""
+    if not reset_time:
+        return ""
+    try:
+        from datetime import datetime, timezone
+        target = datetime.fromisoformat(str(reset_time).replace("Z", "+00:00"))
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=timezone.utc)
+        seconds = int((target - datetime.now(timezone.utc)).total_seconds())
+    except (ValueError, OverflowError):
+        return ""
+    if seconds <= 0:
+        return "已到重置时间"
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+    if days:
+        return f"{days}天{hours}小时后重置"
+    if hours:
+        return f"{hours}小时{minutes}分后重置"
+    return f"{max(1, minutes)}分后重置"
+
+
+def _clear_layout(layout):
+    while layout.count():
+        item = layout.takeAt(0)
+        if item.widget():
+            item.widget().deleteLater()
+        elif item.layout():
+            _clear_layout(item.layout())
+
+
+class QuotaPanel(QFrame):
+    """员工额度监看卡片：主区顶部栏下方、消息流上方，可收起。
+
+    模型配额页：agy usage 的分组额度条 + WorkBuddy 卡（无额度 API，
+    只报模型与健康，不编数字）。概览页：本地 usage rollup 聚合统计。
+    """
+
+    def __init__(self, window, parent=None):
+        super().__init__(parent)
+        self.window = window
+        self.setObjectName("quotaPanel")
+        self._groups = []
+        self._overview = None
+        self._error = ""
+        self._updated_at = ""
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 10, 16, 12)
+        lay.setSpacing(10)
+
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        self.title_btn = QPushButton("员工额度")
+        self.title_btn.setObjectName("quotaTitle")
+        self.title_btn.setToolTip("点击收起 / 展开")
+        self.title_btn.clicked.connect(self.toggle_collapsed)
+        header.addWidget(self.title_btn)
+
+        self.tab_btns = []
+        for idx, label in enumerate(("概览", "模型配额")):
+            btn = QPushButton(label)
+            btn.setObjectName("quotaTab")
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _checked, i=idx: self.select_tab(i))
+            self.tab_btns.append(btn)
+            header.addWidget(btn)
+
+        self.status_label = QLabel("")
+        self.status_label.setObjectName("dim")
+        header.addWidget(self.status_label)
+        header.addStretch(1)
+        self.refresh_btn = QPushButton("刷新")
+        self.refresh_btn.setObjectName("quotaSmallBtn")
+        self.refresh_btn.clicked.connect(lambda: self.window.refresh_quota())
+        header.addWidget(self.refresh_btn)
+        self.collapse_btn = QPushButton("收起")
+        self.collapse_btn.setObjectName("quotaSmallBtn")
+        self.collapse_btn.clicked.connect(self.toggle_collapsed)
+        header.addWidget(self.collapse_btn)
+        lay.addLayout(header)
+
+        self.body = QStackedWidget()
+        self.overview_page = QWidget()
+        self.overview_layout = QVBoxLayout(self.overview_page)
+        self.overview_layout.setContentsMargins(0, 0, 0, 0)
+        self.overview_layout.setSpacing(10)
+        self.quota_page = QWidget()
+        self.quota_layout = QVBoxLayout(self.quota_page)
+        self.quota_layout.setContentsMargins(0, 0, 0, 0)
+        self.quota_layout.setSpacing(10)
+        self.body.addWidget(self.overview_page)
+        self.body.addWidget(self.quota_page)
+        lay.addWidget(self.body)
+
+        self.select_tab(1)  # 默认模型配额
+        collapsed = (window.cfg.get("settings") or {}).get("quotaPanelCollapsed") is True
+        self._apply_collapsed(collapsed)
+        self._render_quota()
+        self._render_overview()
+
+    # ---------- 折叠 / 页签 ----------
+    def _apply_collapsed(self, collapsed):
+        self.body.setVisible(not collapsed)
+        self.collapse_btn.setText("展开" if collapsed else "收起")
+
+    def toggle_collapsed(self):
+        collapsed = self.body.isVisible()
+        self._apply_collapsed(collapsed)
+        cfg = self.window.cfg
+        cfg.setdefault("settings", {})["quotaPanelCollapsed"] = collapsed
+        try:
+            engine.save_config(cfg)
+        except OSError:
+            pass
+
+    def select_tab(self, index):
+        self.body.setCurrentIndex(index)
+        # QStackedWidget 默认按最高页占高；让非当前页不参与高度计算，
+        # 免得模型配额页被概览页撑出一大块空白。
+        for i, page in enumerate((self.overview_page, self.quota_page)):
+            policy = QSizePolicy.Preferred if i == index else QSizePolicy.Ignored
+            page.setSizePolicy(QSizePolicy.Preferred, policy)
+        self.body.adjustSize()
+        for i, btn in enumerate(self.tab_btns):
+            btn.setChecked(i == index)
+
+    # ---------- 数据入口 ----------
+    def set_loading(self, loading):
+        self.refresh_btn.setEnabled(not loading)
+        self.refresh_btn.setText("刷新中…" if loading else "刷新")
+        if loading and not self._groups:
+            self.status_label.setText("正在读取额度…")
+
+    def set_data(self, quota, overview):
+        from datetime import datetime
+        self._overview = overview
+        if quota.get("ok"):
+            self._groups = quota.get("groups") or []
+            self._error = ""
+            self._updated_at = datetime.now().strftime("%H:%M")
+            self.status_label.setText(f"更新于 {self._updated_at}")
+        else:
+            self._error = quota.get("error") or "刷新失败"
+            if self._groups:
+                self.status_label.setText(
+                    f"刷新失败 · 显示 {self._updated_at or '上次'} 的数据")
+            else:
+                self.status_label.setText("刷新失败")
+        self._render_quota()
+        self._render_overview()
+
+    def refresh_workbuddy(self):
+        self._render_quota()
+
+    # ---------- 模型配额页 ----------
+    def _workbuddy_card(self):
+        cfg = self.window.cfg
+        emp_id = (cfg.get("roles", {}).get("executor") or {}).get("employeeId") or ""
+        emp = engine.get_employee(cfg, emp_id) or {}
+        ok = self.window.health_cache.get(emp_id, (None, ""))[0]
+        color = GREEN if ok else (RED if ok is False else GRAY)
+        health_text = "健康" if ok else ("异常" if ok is False else "未检查")
+
+        card = QFrame()
+        card.setObjectName("quotaCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        head.addWidget(dot_label(color))
+        title = QLabel(ROLE_SHORT.get(emp_id, emp.get("name") or "执行员工"))
+        title.setStyleSheet(f"color: {TEXT}; font-size: 13px; font-weight: bold; background: transparent;")
+        head.addWidget(title)
+        head.addStretch(1)
+        state = QLabel(health_text)
+        state.setObjectName("dim")
+        head.addWidget(state)
+        lay.addLayout(head)
+        model = QLabel(f"模型 {emp.get('model') or '未配置'}")
+        model.setObjectName("dim")
+        lay.addWidget(model)
+        note = QLabel("额度需在 WorkBuddy 内查看")
+        note.setStyleSheet(f"color: {TEXT_DIM}; font-size: 12px; background: transparent;")
+        lay.addWidget(note)
+        lay.addStretch(1)
+        return card
+
+    def _group_card(self, group):
+        card = QFrame()
+        card.setObjectName("quotaCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+        title = QLabel(group.get("name") or "模型配额")
+        title.setStyleSheet(f"color: {TEXT}; font-size: 13px; font-weight: bold; background: transparent;")
+        lay.addWidget(title)
+        labels = {"5h": "5 小时窗口", "weekly": "周配额"}
+        for bucket in group.get("buckets") or []:
+            fraction = bucket.get("remainingFraction") or 0
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            lab = QLabel(labels.get(bucket.get("window"), bucket.get("window") or "配额"))
+            lab.setObjectName("dim")
+            row.addWidget(lab)
+            row.addStretch(1)
+            pct = QLabel(f"{fraction * 100:.0f}%" if fraction >= 0.1
+                         else f"{fraction * 100:.1f}%")
+            pct.setStyleSheet(f"color: {TEXT}; font-size: 13px; font-weight: bold; background: transparent;")
+            row.addWidget(pct)
+            countdown = _reset_countdown(bucket.get("resetTime"))
+            if countdown:
+                cd = QLabel(countdown)
+                cd.setObjectName("dim")
+                row.addWidget(cd)
+            lay.addLayout(row)
+            lay.addWidget(_quota_bar(fraction))
+        lay.addStretch(1)
+        return card
+
+    def _render_quota(self):
+        _clear_layout(self.quota_layout)
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        cards = [self._group_card(g) for g in self._groups]
+        cards.append(self._workbuddy_card())
+        cols = min(3, max(1, len(cards)))
+        for i, card in enumerate(cards):
+            grid.addWidget(card, i // cols, i % cols)
+        for col in range(cols):
+            grid.setColumnStretch(col, 1)
+        self.quota_layout.addLayout(grid)
+        if not self._groups:
+            note = QLabel(
+                f"暂未读到反重力额度（{self._error}）。点「刷新」重试；"
+                "agy 未登录或网络不通时读不到。" if self._error
+                else "正在读取反重力额度…")
+            note.setObjectName("dim")
+            note.setWordWrap(True)
+            self.quota_layout.addWidget(note)
+
+    # ---------- 概览页 ----------
+    def _stat_card(self, label, value, sub=""):
+        card = QFrame()
+        card.setObjectName("quotaCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(2)
+        lab = QLabel(label)
+        lab.setObjectName("dim")
+        lay.addWidget(lab)
+        val = QLabel(str(value))
+        val.setStyleSheet(f"color: {TEXT}; font-size: 18px; font-weight: bold; background: transparent;")
+        val.setWordWrap(True)
+        lay.addWidget(val)
+        if sub:
+            sub_lab = QLabel(sub)
+            sub_lab.setObjectName("dim")
+            lay.addWidget(sub_lab)
+        return card
+
+    def _render_overview(self):
+        _clear_layout(self.overview_layout)
+        data = self._overview
+        if not data or not data.get("available"):
+            note = QLabel("暂无本地用量统计（未找到 Antigravity usage 缓存，"
+                          "用反重力跑过会话后这里会显示会话数与 Token 用量）。")
+            note.setObjectName("dim")
+            note.setWordWrap(True)
+            self.overview_layout.addWidget(note)
+            return
+        stats = [
+            ("会话数", data["sessions"], ""),
+            ("调用数", data["calls"], ""),
+            ("Token 总量", engine.format_token_count(data["totalTokens"]),
+             f"入 {engine.format_token_count(data['inputTokens'])} · "
+             f"出 {engine.format_token_count(data['outputTokens'])}"),
+            ("活跃天数", data["activeDays"], ""),
+            ("缓存命中率", f"{data['cacheHitRate'] * 100:.1f}%", "仅本地"),
+            ("最常用模型", data["topModel"] or "-", ""),
+        ]
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        for i, (label, value, sub) in enumerate(stats):
+            grid.addWidget(self._stat_card(label, value, sub), i // 3, i % 3)
+        for col in range(3):
+            grid.setColumnStretch(col, 1)
+        self.overview_layout.addLayout(grid)
+
+        for row_data in (data.get("models") or [])[:5]:
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            name = QLabel(row_data["name"])
+            name.setStyleSheet(f"color: {TEXT}; font-size: 12px; background: transparent;")
+            name.setFixedWidth(190)
+            row.addWidget(name)
+            detail = QLabel(
+                f"{engine.format_token_count(row_data['inputTokens'])} 入 · "
+                f"{engine.format_token_count(row_data['outputTokens'])} 出 · "
+                f"{row_data['cacheHitRate'] * 100:.0f}% 缓存")
+            detail.setObjectName("dim")
+            row.addWidget(detail)
+            row.addStretch(1)
+            share = QLabel(f"{row_data['share'] * 100:.1f}%")
+            share.setStyleSheet(f"color: {TEXT}; font-size: 12px; font-weight: bold; background: transparent;")
+            row.addWidget(share)
+            self.overview_layout.addLayout(row)
+            self.overview_layout.addWidget(_quota_bar(row_data["share"], height=6))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1055,6 +1396,9 @@ class MainWindow(QMainWindow):
         self._thread = None
         self._worker = None
         self._running = False
+        self._quota_thread = None
+        self._quota_worker = None
+        self._quota_refreshing = False
 
         self.setWindowTitle("三 Agent 闭环平台")
         self.resize(1180, 760)
@@ -1072,6 +1416,10 @@ class MainWindow(QMainWindow):
         self.refresh_health()
         self.apply_glass_effect()
         self.on_new_task()
+        self.refresh_quota()
+        self._quota_timer = QTimer(self)
+        self._quota_timer.timeout.connect(self.refresh_quota)
+        self._quota_timer.start(10 * 60 * 1000)  # 每 10 分钟自动刷新额度
 
     # ---------- 布局 ----------
     def _build_sidebar(self):
@@ -1139,6 +1487,10 @@ class MainWindow(QMainWindow):
         health_btn.clicked.connect(self.refresh_health)
         top.addWidget(health_btn)
         lay.addLayout(top)
+
+        # 员工额度监看（把消息流往下挤，可收起）
+        self.quota_panel = QuotaPanel(self)
+        lay.addWidget(self.quota_panel)
 
         # 对话式日志流
         self.scroll = QScrollArea()
@@ -1320,6 +1672,8 @@ class MainWindow(QMainWindow):
         for r in results:
             self.health_cache[r["id"]] = (r["ok"], r["detail"])
         self.refresh_health_dots()
+        if hasattr(self, "quota_panel"):
+            self.quota_panel.refresh_workbuddy()
 
     # ---------- 任务 ----------
     def refresh_tasks(self, select_id=None):
@@ -1502,6 +1856,44 @@ class MainWindow(QMainWindow):
         self.refresh_tasks(select_id=task_id)
         self.append_message("系统", f"运行出错: {err}")
 
+    # ---------- 员工额度 ----------
+    def refresh_quota(self):
+        """后台刷新额度（agy usage + 本地用量统计），不阻塞 UI、不占用任务线程。"""
+        if self._quota_refreshing:
+            return
+        self._quota_refreshing = True
+        if hasattr(self, "quota_panel"):
+            self.quota_panel.set_loading(True)
+        thread = QThread(self)
+        worker = Worker(lambda _log: (engine.fetch_agy_quota(),
+                                      engine.parse_usage_rollup()))
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.done.connect(self._quota_done)
+        worker.failed.connect(self._quota_failed)
+        worker.done.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        self._quota_thread = thread
+        self._quota_worker = worker
+        thread.start()
+
+    def _quota_done(self, result):
+        self._quota_refreshing = False
+        quota, overview = result
+        if hasattr(self, "quota_panel"):
+            self.quota_panel.set_loading(False)
+            self.quota_panel.set_data(quota, overview)
+
+    def _quota_failed(self, err):
+        self._quota_refreshing = False
+        if hasattr(self, "quota_panel"):
+            self.quota_panel.set_loading(False)
+            self.quota_panel.set_data(
+                {"ok": False, "groups": [], "error": str(err)},
+                engine.parse_usage_rollup())
+
     # ---------- 通用 ----------
     def _start_worker(self, fn, on_done, on_fail, on_log=None):
         thread = QThread(self)
@@ -1533,6 +1925,8 @@ class MainWindow(QMainWindow):
         self.refresh_tasks()
         self.refresh_health_dots()
         self.apply_glass_effect()
+        if hasattr(self, "quota_panel"):
+            self.quota_panel.refresh_workbuddy()
 
     def glass_enabled(self):
         return (self.cfg.get("settings") or {}).get("glassEffect") is True

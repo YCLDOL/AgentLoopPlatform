@@ -251,6 +251,79 @@ def main():
         except ValueError:
             check("非法配置导入被拒绝", True)
 
+
+        # 10. 员工额度：agy usage 解析 / 本地用量聚合
+        quota_sample = {"command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"id": "g-week", "window": "weekly", "remaining_fraction": 0.371,
+                 "reset_time": "2026-12-16T16:11:03Z"},
+                {"id": "g-5h", "window": "5h", "remaining_fraction": 1.0,
+                 "reset_time": "2026-12-14T23:00:00Z"}]},
+            {"name": "Claude and GPT models", "buckets": [
+                {"id": "c-week", "window": "weekly", "remaining_fraction": 0.171,
+                 "reset_time": "2026-12-17T10:00:00Z"},
+                {"id": "c-5h", "window": "5h", "remaining_fraction": 1.4,
+                 "reset_time": "2026-12-14T23:00:00Z"}]},
+        ]}}}
+        groups = engine.parse_agy_quota(quota_sample)
+        check("agy 配额解析分组与窗口排序",
+              [g["name"] for g in groups] == ["Gemini Models", "Claude and GPT models"]
+              and [b["window"] for b in groups[0]["buckets"]] == ["5h", "weekly"]
+              and groups[0]["buckets"][1]["remainingFraction"] == 0.371
+              and groups[0]["buckets"][1]["resetTime"] == "2026-12-16T16:11:03Z")
+        check("agy 配额剩余比例钳制到 0..1",
+              groups[1]["buckets"][0]["remainingFraction"] == 1.0)
+        check("agy 配额解析兼容 JSON 字符串",
+              engine.parse_agy_quota(json.dumps(quota_sample)) == groups)
+        check("agy 配额坏数据返回空列表",
+              engine.parse_agy_quota("not json") == []
+              and engine.parse_agy_quota({"command": {"data": {}}}) == []
+              and engine.parse_agy_quota(None) == [])
+
+        rollup_path = Path(tmp) / "rollup.json"
+        rollup_path.write_text(json.dumps({"version": 1, "scopes": {"local": {
+            "cascade-1": {"record": {"calls": 99, "days": {
+                "2026-12-10": {"input": 1000, "output": 100, "cacheRead": 9000,
+                               "total": 1100, "calls": 3, "models": {
+                                   "gemini-4-neon": {"input": 800, "output": 80,
+                                                     "cacheRead": 7200, "total": 880},
+                                   "claude-sonnet-5-5-medium": {
+                                       "input": 200, "output": 20,
+                                       "cacheRead": 1800, "total": 220}}},
+                "2026-12-11": {"input": 500, "output": 50, "cacheRead": 500,
+                               "total": 550, "calls": 2, "models": {
+                                   "gemini-4-neon": {"input": 500, "output": 50,
+                                                     "cacheRead": 500, "total": 550}}}}}},
+            "cascade-2": {"record": {"calls": 4, "days": {
+                "2026-12-11": {"input": 100, "output": 10, "cacheRead": 0,
+                               "total": 110, "calls": 1, "models": {
+                                   "gemini-4-hydrogen": {"input": 100, "output": 10,
+                                                         "cacheRead": 0, "total": 110}}}}}},
+        }}}), encoding="utf-8")
+        usage = engine.parse_usage_rollup(rollup_path)
+        check("用量聚合会话/调用/总量/活跃天数",
+              usage["available"] is True and usage["sessions"] == 2
+              and usage["calls"] == 6 and usage["totalTokens"] == 1760
+              and usage["activeDays"] == 2)
+        check("用量聚合缓存命中率与最常用模型",
+              abs(usage["cacheHitRate"] - 9500 / 11100) < 1e-9
+              and usage["topModel"] == "gemini-4-neon")
+        check("用量模型占比排序与份额",
+              [m["name"] for m in usage["models"]] == [
+                  "gemini-4-neon", "claude-sonnet-5-5-medium", "gemini-4-hydrogen"]
+              and abs(usage["models"][0]["share"] - 1430 / 1760) < 1e-9
+              and abs(usage["models"][0]["cacheHitRate"] - 7700 / 9000) < 1e-9)
+        missing = engine.parse_usage_rollup(Path(tmp) / "nope.json")
+        check("用量文件缺失优雅返回不可用",
+              missing["available"] is False and missing["sessions"] == 0
+              and missing["models"] == [])
+        check("token 数紧凑格式化",
+              engine.format_token_count(37_000_000) == "37M"
+              and engine.format_token_count(208_300) == "208.3k"
+              and engine.format_token_count(950) == "950")
+        check("额度面板收起状态默认展开",
+              engine.merge_config_defaults({})["settings"]["quotaPanelCollapsed"] is False)
+
     failed = [n for n, ok in PASSED if not ok]
     print(f"\n{len(PASSED) - len(failed)}/{len(PASSED)} 通过")
     sys.exit(1 if failed else 0)
