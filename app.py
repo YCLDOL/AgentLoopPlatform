@@ -4,16 +4,16 @@ Codex 桌面端风格布局：左侧深色边栏（新任务 + 任务历史 + �
 右侧主区（顶部工位 pill 下拉一键换人、中间对话式日志流、底部圆角输入框）。
 纯原生控件，无网页/HTML。打包：build.bat（PyInstaller --onefile --windowed）。
 """
+import os
 import sys
 
 from PyQt5.QtCore import QObject, Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel,
-    QInputDialog, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
-    QMenu, QMessageBox,
-    QPushButton, QScrollArea, QSizePolicy, QTabWidget, QTextEdit, QVBoxLayout,
-    QWidget,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
+    QHBoxLayout, QLabel, QInputDialog, QLineEdit, QListWidget, QListWidgetItem,
+    QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
+    QSpinBox, QStackedWidget, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
 import engine
@@ -41,54 +41,102 @@ STATUS_LABELS = {"pass": "PASS", "fail": "FAIL", "error": "出错",
 ROLE_COLORS = {"系统": TEXT_DIM, "规划": "#8ab4f8", "监工": "#c39bd3",
                "执行": "#7fc8a9", "老板": "#e0a83c"}
 
-STYLE = f"""
-QMainWindow, QWidget {{ background: {BG_MAIN}; color: {TEXT};
+def build_style(glass=True):
+    """深色样式表。glass=True 时为液态玻璃风：半透明层叠 + 顶部高光描边。
+
+    窗口本身保持不透明（避免全透明导致文字/控件问题），玻璃感来自
+    rgba 半透明面板叠在深色渐变底上；Windows 上另尝试 DWM 亚克力背景。
+    """
+    if glass:
+        main_bg = ("qlineargradient(x1:0, y1:0, x2:1, y2:1, "
+                   "stop:0 #232830, stop:0.55 #1d2026, stop:1 #191c21)")
+        sidebar_bg = "rgba(18, 20, 26, 185)"
+        card = "rgba(255, 255, 255, 22)"
+        hover = "rgba(255, 255, 255, 36)"
+        composer_bg = "rgba(255, 255, 255, 26)"
+        border = "rgba(255, 255, 255, 38)"
+        highlight = "rgba(255, 255, 255, 78)"
+        dialog_bg = "#20242c"
+        popup_bg = "rgba(38, 42, 52, 245)"
+    else:
+        main_bg = BG_MAIN
+        sidebar_bg = BG_SIDEBAR
+        card = BG_CARD
+        hover = BG_HOVER
+        composer_bg = BG_COMPOSER
+        border = BORDER
+        highlight = BORDER
+        dialog_bg = BG_MAIN
+        popup_bg = BG_CARD
+    return f"""
+QMainWindow, QWidget {{ background: {main_bg}; color: {TEXT};
     font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; font-size: 13px; }}
-QFrame#sidebar {{ background: {BG_SIDEBAR}; border: none; }}
+QFrame#sidebar {{ background: {sidebar_bg}; border: none;
+    border-right: 1px solid {border}; }}
 QFrame#sidebar QLabel, QFrame#sidebar QListWidget {{ background: transparent; }}
-QLabel#appTitle {{ font-size: 16px; font-weight: bold; }}
-QLabel#dim {{ color: {TEXT_DIM}; font-size: 12px; }}
-QPushButton {{ background: {BG_CARD}; color: {TEXT}; border: 1px solid {BORDER};
-    border-radius: 10px; padding: 7px 14px; }}
-QPushButton:hover {{ background: {BG_HOVER}; }}
+QLabel#appTitle {{ font-size: 16px; font-weight: bold; background: transparent; }}
+QLabel#dim {{ color: {TEXT_DIM}; font-size: 12px; background: transparent; }}
+QLabel {{ background: transparent; }}
+QPushButton {{ background: {card}; color: {TEXT}; border: 1px solid {border};
+    border-top: 1px solid {highlight}; border-radius: 10px; padding: 7px 14px; }}
+QPushButton:hover {{ background: {hover}; }}
 QPushButton:disabled {{ color: {GRAY}; }}
 QPushButton#newTask {{ background: {ACCENT}; color: #ffffff; font-weight: bold;
-    border: none; border-radius: 12px; padding: 10px; text-align: left; }}
+    border: none; border-top: 1px solid rgba(255, 255, 255, 90);
+    border-radius: 12px; padding: 10px; text-align: left; }}
 QPushButton#newTask:hover {{ background: {ACCENT_HOVER}; }}
 QPushButton#runBtn {{ background: {ACCENT}; color: #ffffff; font-weight: bold;
-    border: none; border-radius: 16px; padding: 8px 22px; }}
+    border: none; border-top: 1px solid rgba(255, 255, 255, 90);
+    border-radius: 16px; padding: 8px 22px; }}
 QPushButton#runBtn:hover {{ background: {ACCENT_HOVER}; }}
 QPushButton#runBtn:disabled {{ background: #4a4a4a; color: {TEXT_DIM}; }}
-QListWidget {{ border: none; outline: none; }}
+QPushButton#settingsBtn {{ text-align: left; padding: 9px 12px; border-radius: 12px; }}
+QListWidget {{ border: none; outline: none; background: transparent; }}
 QListWidget::item {{ border-radius: 10px; padding: 4px 6px; }}
-QListWidget::item:hover {{ background: {BG_HOVER}; }}
-QListWidget::item:selected {{ background: {BG_CARD}; }}
-QComboBox {{ background: {BG_CARD}; color: {TEXT}; border: 1px solid {BORDER};
+QListWidget::item:hover {{ background: {hover}; }}
+QListWidget::item:selected {{ background: {card};
+    border: 1px solid {border}; border-top: 1px solid {highlight}; }}
+QListWidget#settingsNav {{ background: {sidebar_bg}; border-radius: 12px;
+    border: 1px solid {border}; padding: 6px; }}
+QListWidget#settingsNav::item {{ padding: 8px 10px; }}
+QComboBox {{ background: {card}; color: {TEXT}; border: 1px solid {border};
+    border-top: 1px solid {highlight};
     border-radius: 15px; padding: 5px 12px; min-height: 20px; }}
-QComboBox:hover {{ background: {BG_HOVER}; }}
+QComboBox:hover {{ background: {hover}; }}
 QComboBox::drop-down {{ border: none; width: 18px; }}
-QComboBox QAbstractItemView {{ background: {BG_CARD}; color: {TEXT};
-    border: 1px solid {BORDER}; border-radius: 10px; outline: none;
-    selection-background-color: {BG_HOVER}; }}
+QComboBox QAbstractItemView {{ background: {popup_bg}; color: {TEXT};
+    border: 1px solid {border}; border-radius: 10px; outline: none;
+    selection-background-color: {hover}; }}
 QLineEdit, QTextEdit {{ background: transparent; color: {TEXT}; border: none; }}
-QFrame#composer {{ background: {BG_COMPOSER}; border: 1px solid {BORDER};
-    border-radius: 18px; }}
-QTabWidget::pane {{ border: none; }}
+QFrame#composer {{ background: {composer_bg}; border: 1px solid {border};
+    border-top: 1px solid {highlight}; border-radius: 18px; }}
+QFrame#card {{ background: {card}; border: 1px solid {border};
+    border-top: 1px solid {highlight}; border-radius: 14px; }}
+QTabWidget::pane {{ border: none; background: transparent; }}
 QTabBar::tab {{ background: transparent; color: {TEXT_DIM}; padding: 4px 12px;
     border: none; border-radius: 8px; }}
-QTabBar::tab:selected {{ background: {BG_HOVER}; color: {TEXT}; }}
+QTabBar::tab:selected {{ background: {hover}; color: {TEXT}; }}
 QFrame#msg {{ background: transparent; border: none; }}
 QScrollArea {{ border: none; background: transparent; }}
 QScrollBar:vertical {{ background: transparent; width: 8px; }}
-QScrollBar::handle:vertical {{ background: #4a4a4a; border-radius: 4px; }}
+QScrollBar::handle:vertical {{ background: rgba(255, 255, 255, 55); border-radius: 4px; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
-QDialog {{ background: {BG_MAIN}; }}
-QDialog QLineEdit {{ background: {BG_CARD}; border: 1px solid {BORDER};
+QDialog {{ background: {dialog_bg}; }}
+QDialog QLineEdit, QDialog QSpinBox {{ background: {card};
+    border: 1px solid {border}; border-top: 1px solid {highlight};
     border-radius: 8px; padding: 5px 8px; }}
-QDialog QTextEdit {{ background: {BG_CARD}; border: 1px solid {BORDER};
-    border-radius: 8px; }}
-QCheckBox {{ spacing: 6px; }}
+QDialog QTextEdit {{ background: {card}; border: 1px solid {border};
+    border-top: 1px solid {highlight}; border-radius: 8px; }}
+QCheckBox {{ spacing: 6px; background: transparent; }}
+QMenu {{ background: {popup_bg}; color: {TEXT}; border: 1px solid {border};
+    border-radius: 10px; padding: 4px; }}
+QMenu::item {{ padding: 6px 22px; border-radius: 6px; }}
+QMenu::item:selected {{ background: {hover}; }}
 """
+
+
+STYLE = build_style(True)
+
 
 
 class Worker(QObject):
@@ -116,15 +164,16 @@ def dot_label(color):
     return lab
 
 
-class EmployeesDialog(QDialog):
-    """员工库：健康状态、到期日、命令/模型/思考档编辑、启用开关。"""
+class EmployeesPanel(QWidget):
+    """员工库面板：健康状态、到期日、命令/模型/思考档编辑、启用开关。
 
-    def __init__(self, window):
-        super().__init__(window)
+    嵌入设置「工位与员工」页使用；EmployeesDialog 是它的弹窗包装（兼容旧入口）。
+    """
+
+    def __init__(self, window, parent=None):
+        super().__init__(parent)
         self.window = window
         self.cfg = window.cfg
-        self.setWindowTitle("工位与员工")
-        self.resize(720, 520)
         self._current_id = None
 
         layout = QHBoxLayout(self)
@@ -169,10 +218,8 @@ class EmployeesDialog(QDialog):
         save_btn.clicked.connect(self._save)
         health_btn = QPushButton("健康检查全部")
         health_btn.clicked.connect(lambda: self.window.refresh_health())
-        close_btn = QPushButton("关闭")
-        close_btn.clicked.connect(self.accept)
         btn_row.addWidget(save_btn); btn_row.addWidget(health_btn)
-        btn_row.addStretch(1); btn_row.addWidget(close_btn)
+        btn_row.addStretch(1)
         form.addLayout(btn_row)
         layout.addLayout(form, 1)
         if self.cfg["employees"]:
@@ -217,9 +264,758 @@ class EmployeesDialog(QDialog):
             emp["apiKeyEnv"] = self.f_key_env.text().strip()
         emp["notes"] = self.f_notes.toPlainText().strip()
         engine.save_config(self.cfg)
+        row = self.list.currentRow()
+        if 0 <= row < self.list.count():
+            self.list.item(row).setText(f"{emp['name']}\n{emp['id']} · {emp['type']}")
         self.window.refresh_role_combos()
         self.window.refresh_health_dots()
         QMessageBox.information(self, "已保存", f"员工 {emp['id']} 的设置已保存到 config.json")
+
+
+class EmployeesDialog(QDialog):
+    """员工库弹窗（兼容包装，设置里用的是 EmployeesPanel）。"""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.setWindowTitle("工位与员工")
+        self.resize(760, 560)
+        layout = QVBoxLayout(self)
+        layout.addWidget(EmployeesPanel(window, self))
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.accept)
+        layout.addWidget(close_btn)
+
+
+# ---------- 设置 ----------
+
+def _page_scroll(widget):
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setWidget(widget)
+    return area
+
+
+def _section_title(text):
+    lab = QLabel(text)
+    lab.setFont(QFont("Microsoft YaHei UI", 14, QFont.Bold))
+    return lab
+
+
+def _dim_label(text):
+    lab = QLabel(text)
+    lab.setObjectName("dim")
+    lab.setWordWrap(True)
+    return lab
+
+
+class _DictEditDialog(QDialog):
+    """通用条目编辑弹窗：fields=[(key,label,kind,options)]，kind: text/area/check/combo。"""
+
+    def __init__(self, parent, title, fields, values):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(520, 420)
+        self._fields = fields
+        self._edits = {}
+        lay = QVBoxLayout(self)
+        for key, label, kind, options in fields:
+            if kind != "check":
+                lay.addWidget(QLabel(label))
+            value = values.get(key, "")
+            if kind == "check":
+                edit = QCheckBox(label)
+                edit.setChecked(value is not False)
+                lay.addWidget(edit)
+            elif kind == "area":
+                edit = QTextEdit()
+                edit.setPlainText(str(value or ""))
+                edit.setFixedHeight(84)
+                lay.addWidget(edit)
+            elif kind == "combo":
+                edit = QComboBox()
+                for opt_value, opt_label in options:
+                    edit.addItem(opt_label, opt_value)
+                    if opt_value == value:
+                        edit.setCurrentIndex(edit.count() - 1)
+                lay.addWidget(edit)
+            else:
+                edit = QLineEdit(str(value or ""))
+                lay.addWidget(edit)
+            self._edits[key] = (kind, edit)
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(self.reject)
+        ok = QPushButton("保存")
+        ok.setObjectName("runBtn")
+        ok.clicked.connect(self.accept)
+        btn_row.addWidget(cancel)
+        btn_row.addWidget(ok)
+        lay.addLayout(btn_row)
+
+    def values(self):
+        out = {}
+        for key, (kind, edit) in self._edits.items():
+            if kind == "check":
+                out[key] = edit.isChecked()
+            elif kind == "area":
+                out[key] = edit.toPlainText().strip()
+            elif kind == "combo":
+                out[key] = edit.currentData()
+            else:
+                out[key] = edit.text().strip()
+        return out
+
+
+class SettingsDialog(QDialog):
+    """设置：左导航 + 右内容页（仿 Codex/Claude 设置）。
+
+    页面：通用 / 工位与员工 / 已归档会话 / MCP 服务器 / 连接器 /
+    浏览器 / 数据管理 / 安全与权限 / 关于。所有修改持久化到 config.json。
+    """
+
+    PAGES = ["通用", "工位与员工", "已归档会话", "MCP 服务器", "连接器",
+             "浏览器", "数据管理", "安全与权限", "关于"]
+
+    def __init__(self, window, start_page=None):
+        super().__init__(window)
+        self.window = window
+        self.cfg = window.cfg
+        self._thread = None
+        self._worker = None
+        self.setWindowTitle("设置")
+        self.resize(900, 620)
+
+        root = QHBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(12)
+        self.nav = QListWidget()
+        self.nav.setObjectName("settingsNav")
+        self.nav.setFixedWidth(176)
+        for name in self.PAGES:
+            self.nav.addItem(QListWidgetItem(name))
+        root.addWidget(self.nav)
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(_page_scroll(self._page_general()))
+        self.stack.addWidget(_page_scroll(self._page_roles()))
+        self.stack.addWidget(self._page_archived())
+        self.stack.addWidget(self._page_mcp())
+        self.stack.addWidget(self._page_connectors())
+        self.stack.addWidget(_page_scroll(self._page_browser()))
+        self.stack.addWidget(_page_scroll(self._page_data()))
+        self.stack.addWidget(_page_scroll(self._page_safety()))
+        self.stack.addWidget(_page_scroll(self._page_about()))
+        root.addWidget(self.stack, 1)
+        self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
+        start = self.PAGES.index(start_page) if start_page in self.PAGES else 0
+        self.nav.setCurrentRow(start)
+
+    # ---- 通用 ----
+    def _page_general(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setSpacing(10)
+        lay.addWidget(_section_title("通用"))
+        settings = self.cfg["settings"]
+
+        self.g_glass = QCheckBox("液态玻璃效果（半透明层叠 + 高光描边）")
+        self.g_glass.setChecked(settings.get("glassEffect") is not False)
+        self.g_glass.stateChanged.connect(self._on_glass_toggled)
+        lay.addWidget(self.g_glass)
+        lay.addWidget(_dim_label("切换即时生效。窗口保持不透明深色以保证文字可读，"
+                                 "Windows 上同时尝试亚克力/云母背景。"))
+
+        def spin(label, value, lo, hi, suffix):
+            lay.addWidget(QLabel(label))
+            box = QSpinBox()
+            box.setRange(lo, hi)
+            box.setValue(value)
+            box.setSuffix(suffix)
+            lay.addWidget(box)
+            return box
+
+        self.g_rounds = spin("最大返工轮数（监工派活给执行的最大次数）",
+                             int(settings.get("maxRounds") or 2), 1, 10, " 轮")
+        self.g_task_timeout = spin("单次任务超时",
+                                   max(1, int((settings.get("taskTimeoutMs") or 1800000) / 60000)),
+                                   1, 240, " 分钟")
+        self.g_health_timeout = spin("健康检查超时",
+                                     max(1, int((settings.get("healthTimeoutMs") or 15000) / 1000)),
+                                     1, 120, " 秒")
+
+        lay.addWidget(QLabel("监工默认思考档（写入当前监工员工）"))
+        self.g_sup_effort = self._effort_combo("supervisor")
+        lay.addWidget(self.g_sup_effort)
+        lay.addWidget(QLabel("执行默认思考档（写入当前执行员工）"))
+        self.g_exec_effort = self._effort_combo("executor")
+        lay.addWidget(self.g_exec_effort)
+
+        save = QPushButton("保存通用设置")
+        save.setObjectName("runBtn")
+        save.clicked.connect(self._save_general)
+        lay.addWidget(save)
+        lay.addStretch(1)
+        return page
+
+    def _effort_combo(self, role):
+        combo = QComboBox()
+        emp = engine.get_employee(
+            self.cfg, (self.cfg["roles"].get(role) or {}).get("employeeId")) or {}
+        for value, label in [("", "不指定"), ("low", "low（省额度）"),
+                             ("medium", "medium"), ("high", "high")]:
+            combo.addItem(label, value)
+            if value == (emp.get("effort") or ""):
+                combo.setCurrentIndex(combo.count() - 1)
+        return combo
+
+    def _on_glass_toggled(self, _state):
+        self.cfg["settings"]["glassEffect"] = self.g_glass.isChecked()
+        engine.save_config(self.cfg)
+        self.window.apply_glass_effect()
+
+    def _save_general(self):
+        settings = self.cfg["settings"]
+        settings["maxRounds"] = self.g_rounds.value()
+        settings["taskTimeoutMs"] = self.g_task_timeout.value() * 60000
+        settings["healthTimeoutMs"] = self.g_health_timeout.value() * 1000
+        settings["glassEffect"] = self.g_glass.isChecked()
+        for role, combo in (("supervisor", self.g_sup_effort),
+                            ("executor", self.g_exec_effort)):
+            emp = engine.get_employee(
+                self.cfg, (self.cfg["roles"].get(role) or {}).get("employeeId"))
+            if emp is not None:
+                emp["effort"] = combo.currentData()
+        engine.save_config(self.cfg)
+        self.window.apply_glass_effect()
+        QMessageBox.information(self, "已保存", "通用设置已保存，立即生效。")
+
+    # ---- 工位与员工 ----
+    def _page_roles(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setSpacing(10)
+        lay.addWidget(_section_title("工位与员工"))
+        lay.addWidget(_dim_label("工位固定、员工可换：下拉即一键换人，旧员工自动进替补队列头部；"
+                                 "监工登录/额度出错时自动切替补。顶部药丸下拉是监工/执行的快捷入口。"))
+        self._role_combos = {}
+        self._fallback_labels = {}
+        for role in ("planner", "supervisor", "executor"):
+            card = QFrame()
+            card.setObjectName("card")
+            clay = QVBoxLayout(card)
+            label = (self.cfg["roles"].get(role) or {}).get("label", role)
+            clay.addWidget(QLabel(f"{label}工位（{role}）"))
+            combo = QComboBox()
+            combo.currentIndexChanged.connect(
+                lambda _i, r=role: self._on_role_swap(r))
+            clay.addWidget(combo)
+            fb = _dim_label("")
+            clay.addWidget(fb)
+            self._role_combos[role] = combo
+            self._fallback_labels[role] = fb
+            lay.addWidget(card)
+        self._refresh_role_page()
+        lay.addWidget(QLabel("员工库（健康 / 到期日 / 命令 / 模型 / 思考档）"))
+        lay.addWidget(EmployeesPanel(self.window, page))
+        lay.addStretch(1)
+        return page
+
+    def _refresh_role_page(self):
+        for role, combo in self._role_combos.items():
+            combo.blockSignals(True)
+            combo.clear()
+            current = (self.cfg["roles"].get(role) or {}).get("employeeId")
+            for emp in self.cfg["employees"]:
+                if role != "planner" and emp.get("type") == "manual":
+                    continue
+                label = emp["name"] + ("" if emp.get("enabled") is not False else "（未启用）")
+                combo.addItem(label, emp["id"])
+                if emp["id"] == current:
+                    combo.setCurrentIndex(combo.count() - 1)
+            combo.blockSignals(False)
+            fallback = (self.cfg["roles"].get(role) or {}).get("fallback") or []
+            self._fallback_labels[role].setText(
+                "替补队列：" + (" -> ".join(fallback) if fallback else "无"))
+
+    def _on_role_swap(self, role):
+        combo = self._role_combos[role]
+        employee_id = combo.currentData()
+        current = (self.cfg["roles"].get(role) or {}).get("employeeId")
+        if not employee_id or employee_id == current:
+            return
+        engine.swap_role(self.cfg, role, employee_id)
+        engine.save_config(self.cfg)
+        self._refresh_role_page()
+        self.window.refresh_role_combos()
+        self.window.refresh_health_dots()
+
+    # ---- 已归档会话 ----
+    def _page_archived(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setSpacing(10)
+        lay.addWidget(_section_title("已归档会话"))
+        lay.addWidget(_dim_label("归档的会话不在左侧列表显示，可在这里恢复、打开查看或删除。"))
+        self.archived_list = QListWidget()
+        lay.addWidget(self.archived_list, 1)
+        row = QHBoxLayout()
+        for text, fn in [("打开", self._archived_open),
+                         ("恢复", self._archived_restore),
+                         ("删除", self._archived_delete),
+                         ("刷新", self._refresh_archived)]:
+            btn = QPushButton(text)
+            btn.clicked.connect(fn)
+            row.addWidget(btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self._refresh_archived()
+        return page
+
+    def _refresh_archived(self):
+        self.archived_list.clear()
+        for status in engine.list_tasks(self.cfg):
+            if not status.get("archived"):
+                continue
+            item = QListWidgetItem(
+                f"{status.get('title') or status['id']}  ·  "
+                f"{STATUS_LABELS.get(status['status'], status['status'])}  ·  {status['id']}")
+            item.setData(Qt.UserRole, status["id"])
+            self.archived_list.addItem(item)
+        if self.archived_list.count() == 0:
+            self.archived_list.addItem(QListWidgetItem("（没有已归档会话）"))
+
+    def _archived_selected_id(self):
+        item = self.archived_list.currentItem()
+        return item.data(Qt.UserRole) if item else None
+
+    def _archived_open(self):
+        task_id = self._archived_selected_id()
+        if task_id:
+            self.accept()
+            self.window.show_task(task_id)
+
+    def _archived_restore(self):
+        task_id = self._archived_selected_id()
+        if task_id:
+            engine.update_task_meta(self.cfg, task_id, archived=False)
+            self._refresh_archived()
+            self.window.refresh_tasks()
+
+    def _archived_delete(self):
+        task_id = self._archived_selected_id()
+        if not task_id:
+            return
+        ret = QMessageBox.question(
+            self, "删除已归档会话",
+            "确定删除这个已归档会话吗？任务文件夹会一并删除，不可恢复。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ret == QMessageBox.Yes:
+            engine.delete_task(self.cfg, task_id)
+            self._refresh_archived()
+            self.window.refresh_tasks()
+
+    # ---- MCP 服务器 ----
+    def _page_mcp(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setSpacing(10)
+        lay.addWidget(_section_title("MCP 服务器"))
+        lay.addWidget(_dim_label(
+            "登记 MCP 服务器后，任务运行时平台会把启用的服务器写进任务目录的 mcp.json，"
+            "并在监工提示词里说明。注意：环境变量的值会明文存进 config.json"
+            "（该文件已被 .gitignore 排除、不会上传），敏感 Key 建议只填变量引用或用完即删。"))
+        self.mcp_list = QListWidget()
+        lay.addWidget(self.mcp_list, 1)
+        row = QHBoxLayout()
+        for text, fn in [("添加", lambda: self._mcp_edit(None)),
+                         ("编辑", lambda: self._mcp_edit(self.mcp_list.currentRow())),
+                         ("启用/停用", self._mcp_toggle),
+                         ("删除", self._mcp_delete)]:
+            btn = QPushButton(text)
+            btn.clicked.connect(fn)
+            row.addWidget(btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self._refresh_mcp()
+        return page
+
+    def _refresh_mcp(self):
+        self.mcp_list.clear()
+        for server in self.cfg.get("mcpServers") or []:
+            mark = "启用" if server.get("enabled") is not False else "停用"
+            self.mcp_list.addItem(QListWidgetItem(
+                f"[{mark}] {server.get('name', '')}  ·  {server.get('command', '')}"))
+        if self.mcp_list.count() == 0:
+            self.mcp_list.addItem(QListWidgetItem("（还没有 MCP 服务器，点「添加」登记）"))
+
+    def _mcp_edit(self, row):
+        servers = self.cfg.setdefault("mcpServers", [])
+        existing = servers[row] if row is not None and 0 <= row < len(servers) else {}
+        values = dict(existing)
+        args = values.get("args") or []
+        values["args"] = " ".join(args) if isinstance(args, list) else str(args)
+        env = values.get("env")
+        values["env"] = engine.format_env_lines(env) if isinstance(env, dict) else str(env or "")
+        dialog = _DictEditDialog(self, "MCP 服务器", [
+            ("name", "名称", "text", None),
+            ("command", "启动命令（如 npx / uvx / 完整路径）", "text", None),
+            ("args", "参数（空格分隔）", "text", None),
+            ("env", "环境变量（KEY=VALUE，每行一条）", "area", None),
+            ("enabled", "启用", "check", None),
+        ], values)
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        data = dialog.values()
+        if not data["name"] or not data["command"]:
+            QMessageBox.warning(self, "还差一点", "名称和启动命令都要填。")
+            return
+        import shlex
+        try:
+            data["args"] = shlex.split(data["args"])
+        except ValueError:
+            data["args"] = data["args"].split()
+        data["env"] = engine.parse_env_lines(data["env"])
+        if existing:
+            servers[row] = data
+        else:
+            servers.append(data)
+        engine.save_config(self.cfg)
+        self._refresh_mcp()
+
+    def _mcp_toggle(self):
+        row = self.mcp_list.currentRow()
+        servers = self.cfg.get("mcpServers") or []
+        if 0 <= row < len(servers):
+            servers[row]["enabled"] = servers[row].get("enabled") is False
+            engine.save_config(self.cfg)
+            self._refresh_mcp()
+
+    def _mcp_delete(self):
+        row = self.mcp_list.currentRow()
+        servers = self.cfg.get("mcpServers") or []
+        if 0 <= row < len(servers):
+            del servers[row]
+            engine.save_config(self.cfg)
+            self._refresh_mcp()
+
+    # ---- 连接器 ----
+    def _page_connectors(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setSpacing(10)
+        lay.addWidget(_section_title("连接器"))
+        lay.addWidget(_dim_label(
+            "本地连接器登记表：记录外部工具/服务的检查命令并可一键测试。"
+            "平台不做 OAuth、不保存账号凭证，登录由各工具自己管理；"
+            "启用的连接器会写进监工提示词的环境说明。"))
+        self.conn_list = QListWidget()
+        lay.addWidget(self.conn_list, 1)
+        self.conn_result = _dim_label("")
+        lay.addWidget(self.conn_result)
+        row = QHBoxLayout()
+        for text, fn in [("添加", lambda: self._conn_edit(None)),
+                         ("编辑", lambda: self._conn_edit(self.conn_list.currentRow())),
+                         ("测试", self._conn_test),
+                         ("启用/停用", self._conn_toggle),
+                         ("删除", self._conn_delete)]:
+            btn = QPushButton(text)
+            btn.clicked.connect(fn)
+            row.addWidget(btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self._refresh_connectors()
+        return page
+
+    def _refresh_connectors(self):
+        self.conn_list.clear()
+        for conn in self.cfg.get("connectors") or []:
+            mark = "启用" if conn.get("enabled") else "停用"
+            self.conn_list.addItem(QListWidgetItem(
+                f"[{mark}] {conn.get('name', '')}  ·  {conn.get('type', 'cli')}  ·  "
+                f"{conn.get('checkCommand') or '未配置检查命令'}"))
+        if self.conn_list.count() == 0:
+            self.conn_list.addItem(QListWidgetItem("（还没有连接器，点「添加」登记）"))
+
+    def _conn_edit(self, row):
+        conns = self.cfg.setdefault("connectors", [])
+        existing = conns[row] if row is not None and 0 <= row < len(conns) else {}
+        dialog = _DictEditDialog(self, "连接器", [
+            ("name", "名称", "text", None),
+            ("type", "类型", "combo", [("cli", "CLI 工具"), ("api", "API 服务")]),
+            ("checkCommand", "健康检查命令（如 gh auth status）", "text", None),
+            ("notes", "备注（不要填 Key/密码）", "area", None),
+            ("enabled", "启用", "check", None),
+        ], dict(existing))
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        data = dialog.values()
+        if not data["name"]:
+            QMessageBox.warning(self, "还差一点", "名称要填。")
+            return
+        if existing:
+            conns[row] = data
+        else:
+            conns.append(data)
+        engine.save_config(self.cfg)
+        self._refresh_connectors()
+
+    def _conn_toggle(self):
+        row = self.conn_list.currentRow()
+        conns = self.cfg.get("connectors") or []
+        if 0 <= row < len(conns):
+            conns[row]["enabled"] = not conns[row].get("enabled")
+            engine.save_config(self.cfg)
+            self._refresh_connectors()
+
+    def _conn_delete(self):
+        row = self.conn_list.currentRow()
+        conns = self.cfg.get("connectors") or []
+        if 0 <= row < len(conns):
+            del conns[row]
+            engine.save_config(self.cfg)
+            self._refresh_connectors()
+
+    def _conn_test(self):
+        row = self.conn_list.currentRow()
+        conns = self.cfg.get("connectors") or []
+        if not (0 <= row < len(conns)):
+            return
+        conn = conns[row]
+        self.conn_result.setText(f"正在测试 {conn.get('name')} …")
+        thread = QThread(self)
+        worker = Worker(lambda _log: engine.run_connector_check(conn))
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+
+        def done(result):
+            mark = "正常" if result["ok"] else ("未知" if result["ok"] is None else "异常")
+            self.conn_result.setText(f"{conn.get('name')}：{mark}（{result['detail']}）")
+
+        worker.done.connect(done)
+        worker.failed.connect(lambda e: self.conn_result.setText(f"测试出错: {e}"))
+        worker.done.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        self._thread = thread
+        self._worker = worker
+        thread.start()
+
+    # ---- 浏览器 ----
+    def _page_browser(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setSpacing(10)
+        lay.addWidget(_section_title("浏览器"))
+        lay.addWidget(_dim_label("浏览器偏好会写进每次任务的监工提示词环境说明，"
+                                 "员工需要打开网页时按这个来。"))
+        browser = self.cfg.get("browser") or {}
+        lay.addWidget(QLabel("浏览器选择"))
+        self.b_choice = QComboBox()
+        for value, label in [("system", "系统默认"), ("chrome", "Google Chrome"),
+                             ("edge", "Microsoft Edge"), ("custom", "自定义路径")]:
+            self.b_choice.addItem(label, value)
+            if value == (browser.get("choice") or "system"):
+                self.b_choice.setCurrentIndex(self.b_choice.count() - 1)
+        lay.addWidget(self.b_choice)
+        lay.addWidget(QLabel("浏览器可执行文件路径（自定义时填）"))
+        path_row = QHBoxLayout()
+        self.b_path = QLineEdit(browser.get("executablePath", ""))
+        browse = QPushButton("浏览…")
+        browse.clicked.connect(lambda: self._browse_file(self.b_path))
+        path_row.addWidget(self.b_path, 1)
+        path_row.addWidget(browse)
+        lay.addLayout(path_row)
+        self.b_headless = QCheckBox("无头模式（headless，不显示浏览器窗口）")
+        self.b_headless.setChecked(bool(browser.get("headless")))
+        lay.addWidget(self.b_headless)
+        lay.addWidget(QLabel("用户数据目录 user-data-dir（可选，留空用默认）"))
+        dir_row = QHBoxLayout()
+        self.b_user_dir = QLineEdit(browser.get("userDataDir", ""))
+        browse_dir = QPushButton("浏览…")
+        browse_dir.clicked.connect(lambda: self._browse_dir(self.b_user_dir))
+        dir_row.addWidget(self.b_user_dir, 1)
+        dir_row.addWidget(browse_dir)
+        lay.addLayout(dir_row)
+        save = QPushButton("保存浏览器设置")
+        save.setObjectName("runBtn")
+        save.clicked.connect(self._save_browser)
+        lay.addWidget(save)
+        lay.addStretch(1)
+        return page
+
+    def _browse_file(self, edit):
+        path, _ = QFileDialog.getOpenFileName(self, "选择浏览器可执行文件")
+        if path:
+            edit.setText(path)
+
+    def _browse_dir(self, edit):
+        path = QFileDialog.getExistingDirectory(self, "选择目录")
+        if path:
+            edit.setText(path)
+
+    def _save_browser(self):
+        self.cfg["browser"] = {
+            "choice": self.b_choice.currentData(),
+            "executablePath": self.b_path.text().strip(),
+            "headless": self.b_headless.isChecked(),
+            "userDataDir": self.b_user_dir.text().strip(),
+        }
+        engine.save_config(self.cfg)
+        QMessageBox.information(self, "已保存", "浏览器设置已保存，下次任务生效。")
+
+    # ---- 数据管理 ----
+    def _page_data(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setSpacing(10)
+        lay.addWidget(_section_title("数据管理"))
+        self.data_stats_label = _dim_label("")
+        lay.addWidget(self.data_stats_label)
+        buttons = [
+            ("打开任务文件夹", self._data_open_folder),
+            ("导出全部任务（zip）", self._data_export_tasks),
+            ("清空已归档会话", self._data_clear_archived),
+            ("导出配置", self._data_export_config),
+            ("导入配置", self._data_import_config),
+            ("刷新统计", self._refresh_data_stats),
+        ]
+        for text, fn in buttons:
+            btn = QPushButton(text)
+            btn.clicked.connect(fn)
+            lay.addWidget(btn)
+        lay.addWidget(_dim_label("配置导出包含员工/MCP/连接器/浏览器等全部设置；"
+                                 "API Key 不在配置里（只存环境变量名），可放心备份。"))
+        lay.addStretch(1)
+        self._refresh_data_stats()
+        return page
+
+    def _refresh_data_stats(self):
+        stats = engine.data_stats(self.cfg)
+        self.data_stats_label.setText(
+            f"任务目录：{stats['tasksDir']}\n"
+            f"会话总数 {stats['total']}（活跃 {stats['active']} · 已归档 {stats['archived']}）"
+            f" · 占用 {stats['sizeMB']} MB")
+
+    def _data_open_folder(self):
+        root = engine.tasks_root(self.cfg)
+        root.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(str(root))  # noqa: S606 - 打开本地任务文件夹
+        else:
+            QMessageBox.information(self, "任务文件夹", str(root))
+
+    def _data_export_tasks(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出全部任务", "agent-loop-tasks.zip", "Zip 文件 (*.zip)")
+        if not path:
+            return
+        count = engine.export_tasks_zip(self.cfg, path)
+        QMessageBox.information(self, "导出完成", f"已导出 {count} 个文件到 {path}")
+
+    def _data_clear_archived(self):
+        stats = engine.data_stats(self.cfg)
+        if stats["archived"] == 0:
+            QMessageBox.information(self, "清空已归档", "没有已归档会话。")
+            return
+        ret = QMessageBox.question(
+            self, "清空已归档会话",
+            f"确定删除全部 {stats['archived']} 个已归档会话吗？不可恢复。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ret == QMessageBox.Yes:
+            n = engine.clear_archived(self.cfg)
+            self._refresh_data_stats()
+            self._refresh_archived()
+            self.window.refresh_tasks()
+            QMessageBox.information(self, "已清空", f"已删除 {n} 个已归档会话。")
+
+    def _data_export_config(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出配置", "agent-loop-config.json", "JSON 文件 (*.json)")
+        if path:
+            engine.export_config(self.cfg, path)
+            QMessageBox.information(self, "导出完成", f"配置已导出到 {path}")
+
+    def _data_import_config(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入配置", "", "JSON 文件 (*.json)")
+        if not path:
+            return
+        try:
+            cfg = engine.import_config(path)
+        except Exception as err:  # noqa: BLE001
+            QMessageBox.warning(self, "导入失败", f"配置文件不合法：{err}")
+            return
+        ret = QMessageBox.question(
+            self, "导入配置", "导入会覆盖当前全部设置（员工/工位/MCP/连接器等），确定吗？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ret != QMessageBox.Yes:
+            return
+        self.window.cfg = cfg
+        self.cfg = cfg
+        engine.save_config(cfg)
+        self.window.refresh_role_combos()
+        self.window.refresh_tasks()
+        self.window.refresh_health_dots()
+        self.window.apply_glass_effect()
+        QMessageBox.information(self, "导入完成", "配置已导入并生效，设置窗口将关闭。")
+        self.accept()
+
+    # ---- 安全与权限 ----
+    def _page_safety(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setSpacing(10)
+        lay.addWidget(_section_title("安全与权限"))
+        safety = self.cfg.get("safety") or {}
+        self.s_forbid_delete = QCheckBox("禁止员工删除文件（写进监工提示词安全规则）")
+        self.s_forbid_delete.setChecked(safety.get("forbidDelete", True) is not False)
+        lay.addWidget(self.s_forbid_delete)
+        self.s_confirm = QCheckBox("运行任务前先确认")
+        self.s_confirm.setChecked(bool(safety.get("confirmBeforeRun")))
+        lay.addWidget(self.s_confirm)
+        lay.addWidget(_dim_label(
+            "固定规则（不可关闭）：任务只能在自己的任务文件夹内工作；"
+            "所有子进程都有超时；API Key 只从环境变量读取、绝不写入配置或日志；"
+            "删除会话需弹窗确认，正在运行的任务不可删除。"))
+        save = QPushButton("保存安全设置")
+        save.setObjectName("runBtn")
+        save.clicked.connect(self._save_safety)
+        lay.addWidget(save)
+        lay.addStretch(1)
+        return page
+
+    def _save_safety(self):
+        self.cfg["safety"] = {
+            "forbidDelete": self.s_forbid_delete.isChecked(),
+            "confirmBeforeRun": self.s_confirm.isChecked(),
+        }
+        engine.save_config(self.cfg)
+        QMessageBox.information(self, "已保存", "安全设置已保存，下次任务生效。")
+
+    # ---- 关于 ----
+    def _page_about(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setSpacing(10)
+        lay.addWidget(_section_title("关于"))
+        lay.addWidget(QLabel(f"三 Agent 闭环平台 v{engine.APP_VERSION}"))
+        lay.addWidget(_dim_label(
+            "你当老板：规划写派活单与验收单，监工派活并逐条验收打回，执行员工干活。\n"
+            "工位固定、员工可换，会员到期一键换人，监工额度出错自动切替补。"))
+        roles_text = []
+        for role in ("planner", "supervisor", "executor"):
+            info = self.cfg["roles"].get(role) or {}
+            emp = engine.get_employee(self.cfg, info.get("employeeId")) or {}
+            roles_text.append(f"{info.get('label', role)}：{emp.get('name', info.get('employeeId'))}")
+        lay.addWidget(_dim_label("当前阵容\n" + "\n".join(roles_text)))
+        link = QLabel('<a href="https://github.com/YCLDOL/AgentLoopPlatform">'
+                      'GitHub 仓库：github.com/YCLDOL/AgentLoopPlatform</a>')
+        link.setOpenExternalLinks(True)
+        lay.addWidget(link)
+        lay.addStretch(1)
+        return page
 
 
 class MainWindow(QMainWindow):
@@ -248,6 +1044,7 @@ class MainWindow(QMainWindow):
         self.refresh_role_combos()
         self.refresh_tasks()
         self.refresh_health()
+        self.apply_glass_effect()
 
     # ---------- 布局 ----------
     def _build_sidebar(self):
@@ -270,16 +1067,9 @@ class MainWindow(QMainWindow):
         new_btn.clicked.connect(self.on_new_task)
         lay.addWidget(new_btn)
 
-        hist_row = QHBoxLayout()
         hist = QLabel("任务历史")
         hist.setObjectName("dim")
-        hist_row.addWidget(hist)
-        hist_row.addStretch(1)
-        self.show_archived = QCheckBox("已归档")
-        self.show_archived.setStyleSheet(f"color: {TEXT_DIM}; font-size: 11px;")
-        self.show_archived.stateChanged.connect(lambda _s: self.refresh_tasks())
-        hist_row.addWidget(self.show_archived)
-        lay.addLayout(hist_row)
+        lay.addWidget(hist)
         self.task_list = QListWidget()
         self.task_list.currentItemChanged.connect(self.on_task_selected)
         self.task_list.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -291,9 +1081,10 @@ class MainWindow(QMainWindow):
         self.health_box.setSpacing(3)
         lay.addLayout(self.health_box)
 
-        emp_btn = QPushButton("工位与员工")
-        emp_btn.clicked.connect(self.open_employees)
-        lay.addWidget(emp_btn)
+        settings_btn = QPushButton("⚙  设置")
+        settings_btn.setObjectName("settingsBtn")
+        settings_btn.clicked.connect(lambda: self.open_settings())
+        lay.addWidget(settings_btn)
         return side
 
     def _build_main(self):
@@ -353,7 +1144,8 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.accept_edit, "验收单")
         clay.addWidget(self.tabs)
         btn_row = QHBoxLayout()
-        hint = QLabel("监工派活给执行、验收打回（最多 2 轮），最后汇报 PASS/FAIL")
+        self.hint_label = QLabel()
+        hint = self.hint_label
         hint.setObjectName("dim")
         btn_row.addWidget(hint)
         btn_row.addStretch(1)
@@ -480,8 +1272,8 @@ class MainWindow(QMainWindow):
         try:
             self.task_list.clear()
             for status in engine.list_tasks(self.cfg):
-                if status.get("archived") and not self.show_archived.isChecked():
-                    continue
+                if status.get("archived"):
+                    continue  # 已归档会话在设置里管理
                 item = QListWidgetItem()
                 item.setData(Qt.UserRole, status["id"])
                 item.setData(Qt.UserRole + 1, status)
@@ -594,7 +1386,8 @@ class MainWindow(QMainWindow):
         self.append_message(
             "系统",
             "在下方写派活单和验收单，点「运行」：监工会派活给执行员工、逐条验收，"
-            "不合格打回重干（最多 2 轮）。顶部下拉可一键换监工/执行员工。")
+            f"不合格打回重干（最多 {(self.cfg.get('settings') or {}).get('maxRounds') or 2} 轮）。"
+            "顶部下拉可一键换监工/执行员工，左下角设置里可管理全部工位。")
         self.title_edit.setFocus()
 
     def on_run_composer(self):
@@ -606,6 +1399,12 @@ class MainWindow(QMainWindow):
         if not brief or not acceptance:
             QMessageBox.warning(self, "还差一点", "派活单和验收单都要写，监工才有活派、有标准验。")
             return
+        if (self.cfg.get("safety") or {}).get("confirmBeforeRun"):
+            ret = QMessageBox.question(
+                self, "运行确认", f"确定运行任务「{title}」吗？将消耗监工与执行员工额度。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+            if ret != QMessageBox.Yes:
+                return
         status = engine.create_task(self.cfg, title, brief, acceptance)
         self.refresh_tasks(select_id=status["id"])
         self.show_task(status["id"])
@@ -668,9 +1467,32 @@ class MainWindow(QMainWindow):
         thread.start()
 
     def open_employees(self):
-        EmployeesDialog(self).exec_()
+        self.open_settings("工位与员工")
+
+    def open_settings(self, start_page=None):
+        dialog = SettingsDialog(self, start_page)
+        apply_dark_titlebar(dialog)
+        apply_glass_backdrop(dialog, self.glass_enabled())
+        dialog.exec_()
         self.refresh_role_combos()
+        self.refresh_tasks()
         self.refresh_health_dots()
+        self.apply_glass_effect()
+
+    def glass_enabled(self):
+        return (self.cfg.get("settings") or {}).get("glassEffect") is not False
+
+    def apply_glass_effect(self):
+        """按 settings.glassEffect 重刷全局样式表 + DWM 背景，切换即时生效。"""
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(build_style(self.glass_enabled()))
+        apply_dark_titlebar(self)
+        apply_glass_backdrop(self, self.glass_enabled())
+        if hasattr(self, "hint_label"):
+            rounds = (self.cfg.get("settings") or {}).get("maxRounds") or 2
+            self.hint_label.setText(
+                f"监工派活给执行、验收打回（最多 {rounds} 轮），最后汇报 PASS/FAIL")
 
 
 def apply_dark_titlebar(window):
@@ -688,6 +1510,28 @@ def apply_dark_titlebar(window):
         pass
 
 
+def apply_glass_backdrop(window, glass=True):
+    """Windows 亚克力/云母背景（DWMWA_SYSTEMBACKDROP_TYPE=38）。
+
+    3=Acrylic 优先，失败回退 2=Mica；关闭玻璃时设 1=None。
+    窗口保持不透明深色（不设 WA_TranslucentBackground），保证文字可读
+    与深色标题栏不回退；玻璃质感主要来自半透明 rgba 层叠样式。
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        hwnd = int(window.winId())
+        for value in ((3, 2) if glass else (1,)):
+            result = ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, 38, ctypes.byref(ctypes.c_int(value)),
+                ctypes.sizeof(ctypes.c_int))
+            if result == 0:  # S_OK
+                break
+    except Exception:
+        pass
+
+
 def main():
     app = QApplication(sys.argv)
     app.setStyleSheet(STYLE)
@@ -695,6 +1539,7 @@ def main():
     window = MainWindow()
     window.show()
     apply_dark_titlebar(window)
+    apply_glass_backdrop(window, window.glass_enabled())
     sys.exit(app.exec_())
 
 

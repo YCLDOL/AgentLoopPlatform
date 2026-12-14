@@ -144,6 +144,113 @@ def main():
         check("登录/额度错误分类", engine.is_auth_quota_error("quota exceeded")
               and not engine.is_auth_quota_error("all good"))
 
+
+        # 9. 设置相关：旧 config 合并新段 / MCP / 浏览器 / 安全 / 数据管理
+        old_path = Path(tmp) / "old" / "config.json"
+        old_path.parent.mkdir(parents=True, exist_ok=True)
+        old_path.write_text(json.dumps({
+            "version": 1,
+            "settings": {"maxRounds": 5, "tasksDir": "tasks"},
+            "employees": [{"id": "manual", "name": "m", "type": "manual"}],
+            "roles": {"supervisor": {"employeeId": "manual"}},
+        }), encoding="utf-8")
+        old_cfg = engine.load_config(old_path)
+        check("旧 config 合并新段不覆盖用户值",
+              old_cfg["settings"]["maxRounds"] == 5
+              and old_cfg["settings"]["glassEffect"] is True
+              and old_cfg["browser"]["choice"] == "system"
+              and old_cfg["safety"]["forbidDelete"] is True
+              and any(c["name"] == "GitHub" and not c["enabled"]
+                      for c in old_cfg["connectors"])
+              and old_cfg["roles"]["supervisor"]["employeeId"] == "manual"
+              and old_cfg["roles"]["executor"]["employeeId"] == "codebuddy")
+        empty_cfg = engine.merge_config_defaults({"connectors": [], "mcpServers": []})
+        check("用户清空的列表段不被默认回填",
+              empty_cfg["connectors"] == [] and empty_cfg["mcpServers"] == [])
+
+        mcp_cfg = engine.merge_config_defaults({"mcpServers": [
+            {"name": "fs", "command": "npx", "args": ["-y", "server-fs"],
+             "env": {"ROOT": "/tmp"}, "enabled": True},
+            {"name": "off", "command": "x", "args": "", "env": {}, "enabled": False},
+            {"name": "strargs", "command": "uvx", "args": "srv --port 1",
+             "env": "A=1\n# comment\nB=2", "enabled": True},
+        ]})
+        mcp_data = engine.mcp_config_dict(mcp_cfg)
+        check("mcp.json 结构只含启用服务器",
+              set(mcp_data["mcpServers"]) == {"fs", "strargs"}
+              and mcp_data["mcpServers"]["fs"]["env"] == {"ROOT": "/tmp"}
+              and mcp_data["mcpServers"]["strargs"]["args"] == ["srv", "--port", "1"]
+              and mcp_data["mcpServers"]["strargs"]["env"] == {"A": "1", "B": "2"})
+        mcp_dir = Path(tmp) / "mcptask"
+        mcp_dir.mkdir()
+        written = engine.write_mcp_json(mcp_cfg, mcp_dir)
+        check("write_mcp_json 落盘可读",
+              written is not None
+              and json.loads(written.read_text(encoding="utf-8")) == mcp_data)
+        check("无启用 MCP 时不写 mcp.json",
+              engine.write_mcp_json(engine.merge_config_defaults({}), mcp_dir) is None)
+        check("env 行解析/格式化往返",
+              engine.parse_env_lines(engine.format_env_lines({"A": "1", "B": "2"}))
+              == {"A": "1", "B": "2"})
+
+        prompt_cfg = engine.merge_config_defaults({
+            "mcpServers": [{"name": "fs", "command": "npx", "enabled": True}],
+            "connectors": [{"name": "GitHub", "type": "cli", "enabled": True}],
+            "browser": {"choice": "edge", "headless": True},
+            "safety": {"forbidDelete": True},
+        })
+        prompt = engine.build_supervisor_prompt(
+            "/tmp/task", {"id": "e", "name": "exec", "command": "x"}, 3, prompt_cfg)
+        check("监工提示词含浏览器/MCP/连接器/禁删说明",
+              "Microsoft Edge" in prompt and "headless: yes" in prompt
+              and "mcp.json" in prompt and "GitHub" in prompt
+              and "do not delete anything" in prompt and "maximum 3" in prompt)
+        prompt2 = engine.build_supervisor_prompt(
+            "/tmp/task", {"id": "e", "name": "exec", "command": "x"}, 2,
+            engine.merge_config_defaults({"safety": {"forbidDelete": False}}))
+        check("关闭禁删后提示词放宽删除规则",
+              "deleting files is allowed only" in prompt2)
+        check("旧签名 build_supervisor_prompt 仍可用",
+              "SUPERVISOR" in engine.build_supervisor_prompt(
+                  "/tmp/task", {"id": "e", "name": "exec", "command": "x"}, 2))
+
+        conn_ok = engine.run_connector_check(
+            {"name": "t", "checkCommand": f'"{PY}" -c "print(42)"'}, timeout_ms=8000)
+        check("连接器检查命令正常", conn_ok["ok"] is True and "42" in conn_ok["detail"])
+        conn_none = engine.run_connector_check({"name": "t", "checkCommand": ""})
+        check("连接器无检查命令返回未知", conn_none["ok"] is None)
+
+        cfg, path = make_cfg(tmp, [manual, exec_fake, sup_pass], "sup-pass", [])
+        keep = engine.create_task(cfg, "keep", "b", "a", path)
+        gone = engine.create_task(cfg, "gone", "b", "a", path)
+        engine.update_task_meta(cfg, gone["id"], path, archived=True)
+        stats = engine.data_stats(cfg, path)
+        check("数据统计计数与大小",
+              stats["total"] >= 2 and stats["archived"] == 1 and stats["sizeBytes"] > 0)
+        zip_path = Path(tmp) / "export.zip"
+        count = engine.export_tasks_zip(cfg, zip_path, path)
+        import zipfile
+        names = zipfile.ZipFile(zip_path).namelist()
+        check("导出任务 zip 含任务文件",
+              count > 0 and any(keep["id"] in n for n in names))
+        cleared = engine.clear_archived(cfg, path)
+        check("清空已归档只删归档任务",
+              cleared == 1
+              and all(t["id"] != gone["id"] for t in engine.list_tasks(cfg, path))
+              and any(t["id"] == keep["id"] for t in engine.list_tasks(cfg, path)))
+
+        exported = Path(tmp) / "cfg-export.json"
+        engine.export_config(cfg, exported)
+        imported = engine.import_config(exported)
+        check("配置导出/导入往返", imported["roles"]["supervisor"]["employeeId"] == "sup-pass")
+        bad = Path(tmp) / "cfg-bad.json"
+        bad.write_text('{"employees": [{"name": "no-id"}]}', encoding="utf-8")
+        try:
+            engine.import_config(bad)
+            check("非法配置导入被拒绝", False)
+        except ValueError:
+            check("非法配置导入被拒绝", True)
+
     failed = [n for n, ok in PASSED if not ok]
     print(f"\n{len(PASSED) - len(failed)}/{len(PASSED)} 通过")
     sys.exit(1 if failed else 0)

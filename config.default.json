@@ -4,7 +4,42 @@
     "healthTimeoutMs": 15000,
     "maxRounds": 2,
     "taskTimeoutMs": 1800000,
-    "tasksDir": "tasks"
+    "tasksDir": "tasks",
+    "glassEffect": true
+  },
+  "mcpServers": [],
+  "connectors": [
+    {
+      "name": "GitHub",
+      "type": "cli",
+      "checkCommand": "gh auth status",
+      "enabled": false,
+      "notes": "本地连接器登记：用 GitHub CLI 检查登录状态。平台不保存任何账号凭证，登录由 gh 自己管理。"
+    },
+    {
+      "name": "通用 CLI 连接器（示例）",
+      "type": "cli",
+      "checkCommand": "",
+      "enabled": false,
+      "notes": "示例条目：填入任意 CLI 的状态检查命令（如 xxx --version / xxx status），点「测试」验证可用性。"
+    },
+    {
+      "name": "通用 API 连接器（示例）",
+      "type": "api",
+      "checkCommand": "",
+      "enabled": false,
+      "notes": "示例条目：API 型连接器只做登记与健康检查命令测试；Key 请放环境变量，不要写进备注或配置。"
+    }
+  ],
+  "browser": {
+    "choice": "system",
+    "executablePath": "",
+    "headless": false,
+    "userDataDir": ""
+  },
+  "safety": {
+    "forbidDelete": true,
+    "confirmBeforeRun": false
   },
   "employees": [
     {

@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 IS_WIN = os.name == "nt"
+APP_VERSION = "1.1.0"
 
 AUTH_QUOTA_RE = re.compile(
     r"(auth|login|sign[ -]?in|unauthori[sz]ed|forbidden|\b401\b|\b403\b|quota|"
@@ -38,6 +39,41 @@ DEFAULT_CONFIG = {
         "maxRounds": 2,
         "taskTimeoutMs": 1800000,
         "tasksDir": "tasks",
+        "glassEffect": True,
+    },
+    "mcpServers": [],
+    "connectors": [
+        {
+            "name": "GitHub",
+            "type": "cli",
+            "checkCommand": "gh auth status",
+            "enabled": False,
+            "notes": "本地连接器登记：用 GitHub CLI 检查登录状态。平台不保存任何账号凭证，登录由 gh 自己管理。",
+        },
+        {
+            "name": "通用 CLI 连接器（示例）",
+            "type": "cli",
+            "checkCommand": "",
+            "enabled": False,
+            "notes": "示例条目：填入任意 CLI 的状态检查命令（如 xxx --version / xxx status），点「测试」验证可用性。",
+        },
+        {
+            "name": "通用 API 连接器（示例）",
+            "type": "api",
+            "checkCommand": "",
+            "enabled": False,
+            "notes": "示例条目：API 型连接器只做登记与健康检查命令测试；Key 请放环境变量，不要写进备注或配置。",
+        },
+    ],
+    "browser": {
+        "choice": "system",
+        "executablePath": "",
+        "headless": False,
+        "userDataDir": "",
+    },
+    "safety": {
+        "forbidDelete": True,
+        "confirmBeforeRun": False,
     },
     "employees": [
         {
@@ -124,16 +160,67 @@ def ensure_config(config_path=None):
     return p
 
 
+def merge_config_defaults(cfg):
+    """把新版本新增的配置段合并进旧 config，不覆盖用户已有值。"""
+    cfg = copy.deepcopy(cfg or {})
+    defaults = copy.deepcopy(DEFAULT_CONFIG)
+    settings = defaults["settings"]
+    settings.update(cfg.get("settings") or {})
+    cfg["settings"] = settings
+    for key in ("browser", "safety"):
+        merged = defaults[key]
+        merged.update(cfg.get(key) or {})
+        cfg[key] = merged
+    # 列表段：键不存在才用默认（预置连接器）；用户清空过就尊重空列表
+    if not isinstance(cfg.get("mcpServers"), list):
+        cfg["mcpServers"] = defaults["mcpServers"]
+    if not isinstance(cfg.get("connectors"), list):
+        cfg["connectors"] = defaults["connectors"]
+    cfg["employees"] = cfg.get("employees") or []
+    roles = defaults["roles"]
+    for role, value in (cfg.get("roles") or {}).items():
+        if isinstance(value, dict):
+            base = roles.get(role, {})
+            base.update(value)
+            roles[role] = base
+    cfg["roles"] = roles
+    cfg.setdefault("version", 1)
+    return cfg
+
+
 def load_config(config_path=None):
     p = ensure_config(config_path)
     cfg = json.loads(p.read_text(encoding="utf-8"))
-    settings = {"maxRounds": 2, "taskTimeoutMs": 30 * 60 * 1000,
-                "healthTimeoutMs": 15000, "tasksDir": "tasks"}
-    settings.update(cfg.get("settings") or {})
-    cfg["settings"] = settings
-    cfg["employees"] = cfg.get("employees") or []
-    cfg["roles"] = cfg.get("roles") or {}
-    return cfg
+    return merge_config_defaults(cfg)
+
+
+def validate_config_dict(data):
+    """导入配置前校验结构；不合法抛 ValueError 并说明原因。"""
+    if not isinstance(data, dict):
+        raise ValueError("配置文件不是 JSON 对象")
+    for key in ("settings", "browser", "safety", "roles"):
+        if key in data and not isinstance(data[key], dict):
+            raise ValueError(f"配置段 {key} 必须是对象")
+    for key in ("employees", "mcpServers", "connectors"):
+        if key in data and not isinstance(data[key], list):
+            raise ValueError(f"配置段 {key} 必须是列表")
+    for emp in data.get("employees") or []:
+        if not isinstance(emp, dict) or not emp.get("id"):
+            raise ValueError("employees 里有条目缺少 id")
+    return merge_config_defaults(data)
+
+
+def export_config(cfg, dest):
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8")
+    return dest
+
+
+def import_config(src):
+    data = json.loads(Path(src).read_text(encoding="utf-8"))
+    return validate_config_dict(data)
 
 
 def save_config(cfg, config_path=None):
@@ -399,6 +486,141 @@ def health_all(cfg):
     return [health_check_employee(cfg, e) for e in cfg["employees"]]
 
 
+
+# ---------- MCP / 连接器 / 浏览器 / 数据管理 ----------
+
+def parse_env_lines(text):
+    """KEY=VALUE 每行一条 -> dict（忽略空行与 # 注释）。"""
+    env = {}
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key.strip():
+            env[key.strip()] = value.strip()
+    return env
+
+
+def format_env_lines(env):
+    return "\n".join(f"{k}={v}" for k, v in (env or {}).items())
+
+
+def _mcp_args(server):
+    args = server.get("args") or []
+    if isinstance(args, str):
+        import shlex
+        try:
+            return shlex.split(args)
+        except ValueError:
+            return args.split()
+    return [str(a) for a in args]
+
+
+def enabled_mcp_servers(cfg):
+    return [s for s in (cfg.get("mcpServers") or [])
+            if isinstance(s, dict) and s.get("enabled") is not False
+            and str(s.get("name") or "").strip()
+            and str(s.get("command") or "").strip()]
+
+
+def mcp_config_dict(cfg):
+    """标准 mcp.json 结构：{"mcpServers": {name: {command, args, env}}}"""
+    servers = {}
+    for s in enabled_mcp_servers(cfg):
+        entry = {"command": str(s["command"]).strip(), "args": _mcp_args(s)}
+        env = s.get("env") if isinstance(s.get("env"), dict) else parse_env_lines(s.get("env"))
+        if env:
+            entry["env"] = env
+        servers[str(s["name"]).strip()] = entry
+    return {"mcpServers": servers}
+
+
+def write_mcp_json(cfg, task_dir_path):
+    """有启用的 MCP 服务器时在任务目录写 mcp.json，返回路径；没有则 None。"""
+    data = mcp_config_dict(cfg)
+    if not data["mcpServers"]:
+        return None
+    p = Path(task_dir_path) / "mcp.json"
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                 encoding="utf-8")
+    return p
+
+
+_BROWSER_LABELS = {"system": "系统默认浏览器", "chrome": "Google Chrome",
+                   "edge": "Microsoft Edge", "custom": "自定义浏览器"}
+
+
+def browser_note(cfg):
+    """给监工提示词的一行浏览器环境说明；全默认时也给一句，便于员工知晓。"""
+    b = cfg.get("browser") or {}
+    label = _BROWSER_LABELS.get(b.get("choice") or "system", "系统默认浏览器")
+    parts = [f"Browser preference: {label}"]
+    if b.get("executablePath"):
+        parts.append(f"executable: {b['executablePath']}")
+    parts.append("headless: yes" if b.get("headless") else "headless: no")
+    if b.get("userDataDir"):
+        parts.append(f"user-data-dir: {b['userDataDir']}")
+    return "; ".join(parts) + "."
+
+
+def run_connector_check(connector, timeout_ms=10000):
+    """跑连接器的健康检查命令（本地登记型连接器，不做 OAuth）。"""
+    cmd = str((connector or {}).get("checkCommand") or "").strip()
+    if not cmd:
+        return {"ok": None, "detail": "未配置检查命令", "code": None, "timedOut": False}
+    r = spawn_with_timeout(cmd, timeout_ms=timeout_ms)
+    lines = (r["stdout"] or r["stderr"] or "").strip().splitlines()
+    detail = f"exit={r['code']} {lines[0] if lines else ''}".strip()
+    if r["timedOut"]:
+        detail = f"检查超时（>{timeout_ms}ms）: {cmd}"
+    return {"ok": (r["code"] == 0 and not r["timedOut"]), "detail": detail,
+            "code": r["code"], "timedOut": r["timedOut"]}
+
+
+def data_stats(cfg, config_path=None):
+    root = tasks_root(cfg, config_path)
+    tasks = list_tasks(cfg, config_path)
+    size = 0
+    if root.exists():
+        for f in root.rglob("*"):
+            try:
+                if f.is_file():
+                    size += f.stat().st_size
+            except OSError:
+                continue
+    archived = sum(1 for t in tasks if t.get("archived"))
+    return {"tasksDir": str(root), "total": len(tasks), "archived": archived,
+            "active": len(tasks) - archived, "sizeBytes": size,
+            "sizeMB": round(size / 1024 / 1024, 2)}
+
+
+def export_tasks_zip(cfg, dest, config_path=None):
+    """把整个 tasks 目录打包成 zip，返回写入的文件数。"""
+    import zipfile
+    root = tasks_root(cfg, config_path)
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
+        if root.exists():
+            for f in sorted(root.rglob("*")):
+                if f.is_file():
+                    zf.write(f, f.relative_to(root.parent))
+                    count += 1
+    return count
+
+
+def clear_archived(cfg, config_path=None):
+    """删除全部已归档任务，返回删除数量。"""
+    n = 0
+    for t in list_tasks(cfg, config_path):
+        if t.get("archived"):
+            delete_task(cfg, t["id"], config_path)
+            n += 1
+    return n
+
+
 # ---------- 任务 ----------
 
 def _now_iso():
@@ -501,10 +723,26 @@ def delete_task(cfg, task_id, config_path=None):
     shutil.rmtree(d)
 
 
-def build_supervisor_prompt(task_dir_path, executor, max_rounds):
+def build_supervisor_prompt(task_dir_path, executor, max_rounds, cfg=None):
     dispatch = executor_dispatch_command(executor)
     prompt_file = executor.get("stdinFile") or "executor-prompt.txt"
-    return "\n".join([
+    cfg = cfg or {}
+    safety = cfg.get("safety") or {}
+    delete_rule = ("do not delete anything; " if safety.get("forbidDelete", True)
+                   else "deleting files is allowed only when brief.md explicitly requires it; ")
+    env_notes = []
+    if cfg:
+        env_notes.append(browser_note(cfg))
+        mcp_names = list(mcp_config_dict(cfg)["mcpServers"].keys())
+        if mcp_names:
+            env_notes.append(
+                "MCP servers available (see mcp.json in the current directory): "
+                + ", ".join(mcp_names) + ".")
+        connectors = [c.get("name") for c in (cfg.get("connectors") or [])
+                      if isinstance(c, dict) and c.get("enabled") and c.get("name")]
+        if connectors:
+            env_notes.append("Enabled local connectors: " + ", ".join(connectors) + ".")
+    lines = [
         "You are the SUPERVISOR in a three-agent loop. The planner already wrote brief.md and acceptance.md in the current working directory.",
         f"Executor employee: {executor.get('name')} ({executor.get('id')}). Your job is only to dispatch and verify - do NOT do the executor's work yourself.",
         "",
@@ -515,11 +753,14 @@ def build_supervisor_prompt(task_dir_path, executor, max_rounds):
         "   Wait for it to finish. It may take a few minutes.",
         "4. Verify every acceptance criterion yourself with evidence (read the output files, run the produced code if acceptance.md says so).",
         f"5. If any criterion fails, append the specific failures to {prompt_file} and dispatch the executor again (maximum {max_rounds} executor runs total), then verify again.",
-        "6. Safety rules: stay inside the current directory; do not delete anything; do not edit the executor output files yourself; do not install anything unless brief.md explicitly says so.",
+        f"6. Safety rules: stay inside the current directory; {delete_rule}do not edit the executor output files yourself; do not install anything unless brief.md explicitly says so.",
         '7. Final report in Simplified Chinese, short: first line must be exactly "PASS" or "FAIL", then how many executor runs were used, then the evidence for each acceptance criterion.',
         "",
         f"Task directory: {task_dir_path}",
-    ])
+    ]
+    if env_notes:
+        lines += ["", "Environment notes:"] + [f"- {n}" for n in env_notes]
+    return "\n".join(lines)
 
 
 def parse_verdict(output):
@@ -554,10 +795,13 @@ def run_task(cfg, task_id, config_path=None, on_log=None):
         if cid and cid not in candidates:
             candidates.append(cid)
 
+    mcp_path = write_mcp_json(cfg, d)
     status["status"] = "running"
     status["executorEmployeeId"] = executor["id"]
     write_status(d, status)
     log(f"[{_now_iso()}] 开始运行。执行员工={executor['id']}，监工候选={' -> '.join(candidates)}")
+    if mcp_path:
+        log(f"已写入 MCP 配置: {mcp_path.name}（{len(mcp_config_dict(cfg)['mcpServers'])} 个服务器）")
 
     last_error = ""
     for i, candidate_id in enumerate(candidates):
@@ -565,7 +809,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None):
         if sup is None:
             log(f"监工候选 {candidate_id} 不存在，跳过")
             continue
-        prompt = build_supervisor_prompt(str(d), executor, cfg["settings"]["maxRounds"])
+        prompt = build_supervisor_prompt(str(d), executor, cfg["settings"]["maxRounds"], cfg)
         (d / "supervisor-prompt.txt").write_text(prompt, encoding="utf-8")
         attempt = {
             "supervisor": sup["id"], "executor": executor["id"],
