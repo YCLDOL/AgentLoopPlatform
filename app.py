@@ -195,12 +195,15 @@ QMainWindow, .QWidget {{ background: {main_bg}; color: {TEXT};
 QFrame#sidebar {{ background: {sidebar_bg}; border: none;
     border-right: 1px solid {border}; }}
 QFrame#sidebar QLabel, QFrame#sidebar .QListWidget {{ background: transparent; }}
-QLabel#appTitle {{ font-size: 16px; font-weight: bold; background: transparent; }}
+QLabel#appTitle {{ color: {TEXT}; font-size: 16px; font-weight: bold; background: transparent; }}
 QLabel#sectionLabel {{ color: {TEXT_DIM}; font-size: 11px; background: transparent; }}
-QLabel#pageTitle {{ font-size: 15px; font-weight: bold; background: transparent; }}
+QLabel#pageTitle {{ color: {TEXT}; font-size: 15px; font-weight: bold; background: transparent; }}
 QLabel#roleName {{ color: {TEXT_DIM}; font-size: 11px; font-weight: bold; background: transparent; }}
 QLabel#dim {{ color: {TEXT_DIM}; font-size: 12px; background: transparent; }}
-QLabel {{ background: transparent; }}
+/* 普通 QLabel 必须显式给浅色：.QWidget 精确类选择器不匹配子类，
+   颜色不会继承，漏掉就会黑字压深底。Fluent 内部标签自带控件级样式表，
+   优先级高于应用级，不会被这里污染。 */
+QLabel {{ color: {TEXT}; background: transparent; }}
 .QPushButton {{ background: {card}; color: {TEXT}; border: 1px solid {border};
     border-top: 1px solid {highlight}; border-radius: 10px; padding: 7px 14px; }}
 .QPushButton:hover {{ background: {hover}; }}
@@ -216,7 +219,7 @@ QLabel {{ background: transparent; }}
 .QPushButton#runBtn:hover {{ background: {ACCENT_HOVER}; }}
 .QPushButton#runBtn:disabled {{ background: #4a4a4a; color: {TEXT_DIM}; }}
 .QPushButton#settingsBtn {{ text-align: left; padding: 9px 12px; border-radius: 12px; }}
-.QListWidget {{ border: none; outline: none; background: transparent; }}
+.QListWidget {{ border: none; outline: none; background: transparent; color: {TEXT}; }}
 .QListWidget::item {{ border-radius: 10px; padding: 4px 6px; }}
 .QListWidget::item:hover {{ background: {hover}; }}
 .QListWidget::item:selected {{ background: {ACCENT_SOFT};
@@ -234,6 +237,22 @@ QLabel {{ background: transparent; }}
     border: 1px solid {border}; border-radius: 10px; outline: none;
     selection-background-color: {ACCENT_SOFT}; }}
 .QLineEdit, .QTextEdit {{ background: transparent; color: {TEXT}; border: none; }}
+/* 填写框兜底可见性：Fluent 版自带深色面，应用级规则只补它没声明的
+   属性；回退版（原生 QLineEdit 子类）靠这里拿到深色面+发丝边框，
+   不再白底/透明。设置页的框必须一眼能看见。 */
+FLineEdit, FTextEdit {{ background: {card}; color: {TEXT};
+    border: 1px solid {border}; border-radius: 8px; padding: 5px 8px;
+    min-height: 31px; }}
+FLineEdit:focus, FTextEdit:focus {{ border: 1px solid {ACCENT}; }}
+/* 数字填写框（通用页返工轮数/超时）：原生 QSpinBox 无 Fluent 版，
+   必须显式给面+边框+浅色字，否则框和字一起消失在深底里。 */
+QSpinBox {{ background: {card}; color: {TEXT}; border: 1px solid {border};
+    border-radius: 8px; padding: 6px 8px; min-height: 24px; }}
+QSpinBox:focus {{ border: 1px solid {ACCENT}; }}
+QSpinBox::up-button, QSpinBox::down-button {{ background: {hover};
+    border-left: 1px solid {border}; width: 18px; }}
+QSpinBox::up-button {{ border-top-right-radius: 8px; }}
+QSpinBox::down-button {{ border-bottom-right-radius: 8px; }}
 QFrame#composer {{ background: {composer_bg}; border: 1px solid {border};
     border-top: 1px solid {highlight}; border-radius: 14px; }}
 QFrame#card {{ background: {card}; border: 1px solid {border};
@@ -244,6 +263,9 @@ QFrame#card {{ background: {card}; border: 1px solid {border};
 .QTabBar::tab:selected {{ background: {hover}; color: {TEXT}; }}
 QFrame#msg {{ background: transparent; border: none; }}
 .QScrollArea {{ border: none; background: transparent; }}
+/* 类型选择器匹配 Fluent ScrollArea 子类；只作用于滚动区本身，
+   不像控件级无选择器样式表那样级联抹掉子控件背景/边框。 */
+QScrollArea {{ border: none; background: transparent; }}
 QScrollBar:vertical {{ background: transparent; width: 8px; }}
 QScrollBar::handle:vertical {{ background: rgba(255, 255, 255, 55); border-radius: 4px; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
@@ -256,7 +278,7 @@ QDialog .QLineEdit:focus, QDialog QSpinBox:focus, QDialog .QTextEdit:focus {{
 .QCheckBox:focus {{ color: {TEXT}; }}
 QDialog .QTextEdit {{ background: {card}; border: 1px solid {border};
     border-top: 1px solid {highlight}; border-radius: 8px; }}
-.QCheckBox {{ spacing: 6px; background: transparent; }}
+.QCheckBox {{ spacing: 6px; background: transparent; color: {TEXT}; }}
 .QMenu {{ background: {popup_bg}; color: {TEXT}; border: 1px solid {border};
     border-radius: 10px; padding: 4px; }}
 .QMenu::item {{ padding: 6px 22px; border-radius: 6px; }}
@@ -436,8 +458,9 @@ def _page_scroll(widget):
     area = FScrollArea()
     area.setWidgetResizable(True)
     area.setWidget(widget)
-    area.setStyleSheet("background: transparent; border: none;")
-    area.viewport().setStyleSheet("background: transparent;")
+    # 注意：不能在这里 setStyleSheet("background: transparent; ...")，
+    # 无选择器的声明会级联到全部子控件，把设置页输入框的背景/边框
+    # 一起抹掉（框消失的真凶）。透明样式走全局 QSS 的 QScrollArea 规则。
     return area
 
 
@@ -1690,8 +1713,8 @@ class MainWindow(QMainWindow):
         # 对话式日志流
         self.scroll = FScrollArea()
         self.scroll.setWidgetResizable(True)
-        self.scroll.setStyleSheet("background: transparent; border: none;")
-        self.scroll.viewport().setStyleSheet("background: transparent;")
+        # 同 _page_scroll：无选择器样式表会级联子控件，禁止在这里写；
+        # 透明走全局 QSS 的 QScrollArea 规则。
         holder = QWidget()
         self.msg_layout = QVBoxLayout(holder)
         self.msg_layout.setContentsMargins(0, 4, 0, 4)
@@ -1916,7 +1939,8 @@ class MainWindow(QMainWindow):
                 item.setData(Qt.UserRole, status["id"])
                 item.setData(Qt.UserRole + 1, status)
                 row = QWidget()
-                row.setStyleSheet("background: transparent;")
+                row.setObjectName("taskRow")
+                row.setStyleSheet("#taskRow { background: transparent; }")
                 lay = QHBoxLayout(row)
                 lay.setContentsMargins(2, 2, 2, 2)
                 lay.setSpacing(6)
@@ -2212,8 +2236,30 @@ def apply_glass_backdrop(window, glass=True):
         pass
 
 
+def apply_dark_palette(app):
+    """深色调色板兜底：QSS 精确类选择器覆盖不到的原生控件
+    （QSpinBox 内部编辑框、消息框、回退版控件等）靠调色板拿浅色字，
+    避免默认黑色文字压在深色底上。"""
+    from PyQt5.QtGui import QColor, QPalette
+    palette = QPalette()
+    palette.setColor(QPalette.Window, QColor(BG_MAIN))
+    palette.setColor(QPalette.WindowText, QColor(TEXT))
+    palette.setColor(QPalette.Base, QColor(SURFACE))
+    palette.setColor(QPalette.AlternateBase, QColor(BG_MAIN))
+    palette.setColor(QPalette.Text, QColor(TEXT))
+    palette.setColor(QPalette.Button, QColor(SURFACE))
+    palette.setColor(QPalette.ButtonText, QColor(TEXT))
+    palette.setColor(QPalette.PlaceholderText, QColor(TEXT_DIM))
+    palette.setColor(QPalette.Highlight, QColor(ACCENT_SOFT))
+    palette.setColor(QPalette.HighlightedText, QColor(TEXT))
+    palette.setColor(QPalette.ToolTipBase, QColor(SURFACE))
+    palette.setColor(QPalette.ToolTipText, QColor(TEXT))
+    app.setPalette(palette)
+
+
 def main():
     app = QApplication(sys.argv)
+    apply_dark_palette(app)
     if FLUENT:
         # Fluent 深色主题 + 低饱和蓝灰主色（与原 accent 一致，不刺眼）
         try:
