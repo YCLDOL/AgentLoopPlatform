@@ -609,12 +609,28 @@ class MainWindow(QMainWindow):
         self.refresh_health_dots()
 
 
+def apply_dark_titlebar(window):
+    """Windows: 把系统标题栏切成深色，和界面融为一体。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        hwnd = int(window.winId())
+        value = ctypes.c_int(1)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 2004+ / 旧版)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, attr, ctypes.byref(value), ctypes.sizeof(value))
+    except Exception:
+        pass
+
+
 def main():
     app = QApplication(sys.argv)
     app.setStyleSheet(STYLE)
     app.setFont(QFont("Microsoft YaHei UI", 10))
     window = MainWindow()
     window.show()
+    apply_dark_titlebar(window)
     sys.exit(app.exec_())
 
 
