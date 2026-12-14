@@ -26,7 +26,8 @@ BG_COMPOSER = "#2a2a2a"
 BORDER = "#3a3a3a"
 TEXT = "#ececec"
 TEXT_DIM = "#9b9b9b"
-ACCENT = "#ffffff"
+ACCENT = "#4a6fa5"
+ACCENT_HOVER = "#5a80b8"
 GREEN = "#4caf7d"
 RED = "#e05d5d"
 AMBER = "#e0a83c"
@@ -50,12 +51,12 @@ QPushButton {{ background: {BG_CARD}; color: {TEXT}; border: 1px solid {BORDER};
     border-radius: 10px; padding: 7px 14px; }}
 QPushButton:hover {{ background: {BG_HOVER}; }}
 QPushButton:disabled {{ color: {GRAY}; }}
-QPushButton#newTask {{ background: {ACCENT}; color: #171717; font-weight: bold;
+QPushButton#newTask {{ background: {ACCENT}; color: #ffffff; font-weight: bold;
     border: none; border-radius: 12px; padding: 10px; text-align: left; }}
-QPushButton#newTask:hover {{ background: #d9d9d9; }}
-QPushButton#runBtn {{ background: {ACCENT}; color: #171717; font-weight: bold;
+QPushButton#newTask:hover {{ background: {ACCENT_HOVER}; }}
+QPushButton#runBtn {{ background: {ACCENT}; color: #ffffff; font-weight: bold;
     border: none; border-radius: 16px; padding: 8px 22px; }}
-QPushButton#runBtn:hover {{ background: #d9d9d9; }}
+QPushButton#runBtn:hover {{ background: {ACCENT_HOVER}; }}
 QPushButton#runBtn:disabled {{ background: #4a4a4a; color: {TEXT_DIM}; }}
 QListWidget {{ border: none; outline: none; }}
 QListWidget::item {{ border-radius: 10px; padding: 4px 6px; }}
