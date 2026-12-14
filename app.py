@@ -1,6 +1,6 @@
 """三 Agent 闭环平台 - 原生桌面界面（PyQt5）
 
-Codex 桌面端风格布局：左侧深色边栏（新任务 + 任务历史 + 员工健康），
+调度台布局：左侧深色边栏（三工位流水线 + 任务列表 + 设置），
 右侧主区（顶部工位 pill 下拉一键换人、中间对话式日志流、底部圆角输入框）。
 纯原生控件，无网页/HTML。打包：build.bat（PyInstaller --onefile --windowed）。
 """
@@ -18,28 +18,37 @@ from PyQt5.QtWidgets import (
 
 import engine
 
-# ---- 配色（仿 Codex 深色：边栏更深、主区稍浅）----
-BG_MAIN = "#212121"
-BG_SIDEBAR = "#171717"
-BG_CARD = "#2a2a2a"
-BG_HOVER = "#2f2f2f"
-BG_COMPOSER = "#2a2a2a"
-BORDER = "#3a3a3a"
-TEXT = "#ececec"
-TEXT_DIM = "#9b9b9b"
-ACCENT = "#4a6fa5"
+# ---- 设计令牌（frontend-design 精修：调度台，深色扁平）----
+# 主题：AI 员工调度台。签名元素是侧栏三工位流水线（规划→监工→执行），
+# 其余全部克制：accent 只用于主操作与选中态，状态色只报状态。
+INK = "#16181b"        # 侧栏底（调度台墨）
+BG_MAIN = "#1f2124"    # 主区底
+BG_SIDEBAR = INK
+SURFACE = "#26292e"    # 卡片/输入面
+BG_CARD = SURFACE
+BG_HOVER = "#2d3036"
+BG_COMPOSER = SURFACE
+BORDER = "#34373d"     # 发丝边框
+TEXT = "#e8e9eb"
+TEXT_DIM = "#9aa0a8"
+ACCENT = "#4a6fa5"     # 低饱和蓝灰：主操作 + 选中
 ACCENT_HOVER = "#5a80b8"
+ACCENT_SOFT = "#2b3648"  # 选中底（accent 的暗面）
 GREEN = "#4caf7d"
-RED = "#e05d5d"
-AMBER = "#e0a83c"
-GRAY = "#6e6e6e"
+RED = "#d96a6a"
+AMBER = "#d9a441"
+GRAY = "#6e747c"
+# 字阶：标题 16 / 页标题 15 / 正文 13 / 次要 12 / 标签 11
+FONT = '"Microsoft YaHei UI", "Segoe UI", sans-serif'
+ROLE_SHORT = {"manual": "Muse / 人工", "agy": "Antigravity",
+              "codebuddy": "WorkBuddy", "openai-compat": "API 员工"}
 
 STATUS_COLORS = {"pass": GREEN, "fail": RED, "error": RED,
                  "running": AMBER, "created": GRAY}
 STATUS_LABELS = {"pass": "PASS", "fail": "FAIL", "error": "出错",
                  "running": "运行中", "created": "待运行"}
-ROLE_COLORS = {"系统": TEXT_DIM, "规划": "#8ab4f8", "监工": "#c39bd3",
-               "执行": "#7fc8a9", "老板": "#e0a83c"}
+ROLE_COLORS = {"系统": GRAY, "规划": "#8ab4f8", "监工": "#b39ddb",
+               "执行": "#7fc8a9", "老板": AMBER}
 
 def build_style(glass=True):
     """深色样式表。glass=True 时为液态玻璃风：半透明层叠 + 顶部高光描边。
@@ -70,31 +79,35 @@ def build_style(glass=True):
         popup_bg = BG_CARD
     return f"""
 QMainWindow, QWidget {{ background: {main_bg}; color: {TEXT};
-    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; font-size: 13px; }}
+    font-family: {FONT}; font-size: 13px; }}
 QFrame#sidebar {{ background: {sidebar_bg}; border: none;
     border-right: 1px solid {border}; }}
 QFrame#sidebar QLabel, QFrame#sidebar QListWidget {{ background: transparent; }}
 QLabel#appTitle {{ font-size: 16px; font-weight: bold; background: transparent; }}
+QLabel#sectionLabel {{ color: {TEXT_DIM}; font-size: 11px; background: transparent; }}
+QLabel#pageTitle {{ font-size: 15px; font-weight: bold; background: transparent; }}
+QLabel#roleName {{ color: {TEXT_DIM}; font-size: 11px; font-weight: bold; background: transparent; }}
 QLabel#dim {{ color: {TEXT_DIM}; font-size: 12px; background: transparent; }}
 QLabel {{ background: transparent; }}
 QPushButton {{ background: {card}; color: {TEXT}; border: 1px solid {border};
     border-top: 1px solid {highlight}; border-radius: 10px; padding: 7px 14px; }}
 QPushButton:hover {{ background: {hover}; }}
+QPushButton:focus {{ border: 1px solid {ACCENT}; outline: none; }}
 QPushButton:disabled {{ color: {GRAY}; }}
 QPushButton#newTask {{ background: {ACCENT}; color: #ffffff; font-weight: bold;
     border: none; border-top: 1px solid rgba(255, 255, 255, 90);
-    border-radius: 12px; padding: 10px; text-align: left; }}
+    border-radius: 10px; padding: 10px 12px; text-align: left; }}
 QPushButton#newTask:hover {{ background: {ACCENT_HOVER}; }}
 QPushButton#runBtn {{ background: {ACCENT}; color: #ffffff; font-weight: bold;
     border: none; border-top: 1px solid rgba(255, 255, 255, 90);
-    border-radius: 16px; padding: 8px 22px; }}
+    border-radius: 10px; padding: 8px 20px; }}
 QPushButton#runBtn:hover {{ background: {ACCENT_HOVER}; }}
 QPushButton#runBtn:disabled {{ background: #4a4a4a; color: {TEXT_DIM}; }}
 QPushButton#settingsBtn {{ text-align: left; padding: 9px 12px; border-radius: 12px; }}
 QListWidget {{ border: none; outline: none; background: transparent; }}
 QListWidget::item {{ border-radius: 10px; padding: 4px 6px; }}
 QListWidget::item:hover {{ background: {hover}; }}
-QListWidget::item:selected {{ background: {card};
+QListWidget::item:selected {{ background: {ACCENT_SOFT};
     border: 1px solid {border}; border-top: 1px solid {highlight}; }}
 QListWidget#settingsNav {{ background: {sidebar_bg}; border-radius: 12px;
     border: 1px solid {border}; padding: 6px; }}
@@ -103,15 +116,16 @@ QComboBox {{ background: {card}; color: {TEXT}; border: 1px solid {border};
     border-top: 1px solid {highlight};
     border-radius: 15px; padding: 5px 12px; min-height: 20px; }}
 QComboBox:hover {{ background: {hover}; }}
+QComboBox:focus {{ border: 1px solid {ACCENT}; }}
 QComboBox::drop-down {{ border: none; width: 18px; }}
 QComboBox QAbstractItemView {{ background: {popup_bg}; color: {TEXT};
     border: 1px solid {border}; border-radius: 10px; outline: none;
-    selection-background-color: {hover}; }}
+    selection-background-color: {ACCENT_SOFT}; }}
 QLineEdit, QTextEdit {{ background: transparent; color: {TEXT}; border: none; }}
 QFrame#composer {{ background: {composer_bg}; border: 1px solid {border};
-    border-top: 1px solid {highlight}; border-radius: 18px; }}
-QFrame#card {{ background: {card}; border: 1px solid {border};
     border-top: 1px solid {highlight}; border-radius: 14px; }}
+QFrame#card {{ background: {card}; border: 1px solid {border};
+    border-top: 1px solid {highlight}; border-radius: 12px; }}
 QTabWidget::pane {{ border: none; background: transparent; }}
 QTabBar::tab {{ background: transparent; color: {TEXT_DIM}; padding: 4px 12px;
     border: none; border-radius: 8px; }}
@@ -125,6 +139,9 @@ QDialog {{ background: {dialog_bg}; }}
 QDialog QLineEdit, QDialog QSpinBox {{ background: {card};
     border: 1px solid {border}; border-top: 1px solid {highlight};
     border-radius: 8px; padding: 5px 8px; }}
+QDialog QLineEdit:focus, QDialog QSpinBox:focus, QDialog QTextEdit:focus {{
+    border: 1px solid {ACCENT}; }}
+QCheckBox:focus {{ color: {TEXT}; }}
 QDialog QTextEdit {{ background: {card}; border: 1px solid {border};
     border-top: 1px solid {highlight}; border-radius: 8px; }}
 QCheckBox {{ spacing: 6px; background: transparent; }}
@@ -190,7 +207,9 @@ class EmployeesPanel(QWidget):
         form.addWidget(self.health_label)
 
         def field(label):
-            form.addWidget(QLabel(label))
+            lab = QLabel(label)
+            lab.setObjectName("sectionLabel")
+            form.addWidget(lab)
             edit = QLineEdit()
             form.addWidget(edit)
             return edit
@@ -297,7 +316,7 @@ def _page_scroll(widget):
 
 def _section_title(text):
     lab = QLabel(text)
-    lab.setFont(QFont("Microsoft YaHei UI", 14, QFont.Bold))
+    lab.setObjectName("pageTitle")
     return lab
 
 
@@ -387,11 +406,11 @@ class SettingsDialog(QDialog):
         self.resize(900, 620)
 
         root = QHBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(12)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(16)
         self.nav = QListWidget()
         self.nav.setObjectName("settingsNav")
-        self.nav.setFixedWidth(176)
+        self.nav.setFixedWidth(168)
         for name in self.PAGES:
             self.nav.addItem(QListWidgetItem(name))
         root.addWidget(self.nav)
@@ -406,6 +425,12 @@ class SettingsDialog(QDialog):
         self.stack.addWidget(_page_scroll(self._page_data()))
         self.stack.addWidget(_page_scroll(self._page_safety()))
         self.stack.addWidget(_page_scroll(self._page_about()))
+        for i in range(self.stack.count()):
+            page = self.stack.widget(i)
+            inner = page.widget() if isinstance(page, QScrollArea) else page
+            if inner is not None and inner.layout() is not None:
+                inner.layout().setContentsMargins(8, 4, 8, 4)
+                inner.layout().setSpacing(12)
         root.addWidget(self.stack, 1)
         self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
         start = self.PAGES.index(start_page) if start_page in self.PAGES else 0
@@ -415,8 +440,9 @@ class SettingsDialog(QDialog):
     def _page_general(self):
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setSpacing(10)
+        lay.setSpacing(12)
         lay.addWidget(_section_title("通用"))
+        lay.addWidget(_dim_label("运行节奏与外观。改完点保存，下一轮任务生效。"))
         settings = self.cfg["settings"]
 
         self.g_glass = QCheckBox("液态玻璃效果（半透明层叠 + 高光描边）")
@@ -1045,6 +1071,7 @@ class MainWindow(QMainWindow):
         self.refresh_tasks()
         self.refresh_health()
         self.apply_glass_effect()
+        self.on_new_task()
 
     # ---------- 布局 ----------
     def _build_sidebar(self):
@@ -1052,34 +1079,32 @@ class MainWindow(QMainWindow):
         side.setObjectName("sidebar")
         side.setFixedWidth(264)
         lay = QVBoxLayout(side)
-        lay.setContentsMargins(14, 16, 14, 14)
-        lay.setSpacing(10)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(12)
 
         title = QLabel("三 Agent 闭环")
         title.setObjectName("appTitle")
         lay.addWidget(title)
-        sub = QLabel("你当老板 · 工位固定 · 员工可换")
-        sub.setObjectName("dim")
-        lay.addWidget(sub)
 
-        new_btn = QPushButton("＋  新任务")
+        # 签名元素：三工位流水线。谁在岗、健康如何，一眼看清；
+        # 换人在顶部下拉或设置「工位与员工」。
+        self.pipeline_box = QVBoxLayout()
+        self.pipeline_box.setSpacing(2)
+        lay.addLayout(self.pipeline_box)
+
+        new_btn = QPushButton("＋  新建任务")
         new_btn.setObjectName("newTask")
         new_btn.clicked.connect(self.on_new_task)
         lay.addWidget(new_btn)
 
-        hist = QLabel("任务历史")
-        hist.setObjectName("dim")
+        hist = QLabel("任务")
+        hist.setObjectName("sectionLabel")
         lay.addWidget(hist)
         self.task_list = QListWidget()
         self.task_list.currentItemChanged.connect(self.on_task_selected)
         self.task_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.task_list.customContextMenuRequested.connect(self.on_task_context_menu)
         lay.addWidget(self.task_list, 1)
-
-        lay.addWidget(QLabel("员工健康"))
-        self.health_box = QVBoxLayout()
-        self.health_box.setSpacing(3)
-        lay.addLayout(self.health_box)
 
         settings_btn = QPushButton("⚙  设置")
         settings_btn.setObjectName("settingsBtn")
@@ -1090,25 +1115,27 @@ class MainWindow(QMainWindow):
     def _build_main(self):
         main = QWidget()
         lay = QVBoxLayout(main)
-        lay.setContentsMargins(18, 12, 18, 16)
-        lay.setSpacing(10)
+        lay.setContentsMargins(24, 16, 24, 16)
+        lay.setSpacing(12)
 
         top = QHBoxLayout()
         self.task_title = QLabel("新任务")
-        self.task_title.setFont(QFont("Microsoft YaHei UI", 13, QFont.Bold))
+        self.task_title.setFont(QFont("Microsoft YaHei UI", 15, QFont.Bold))
         top.addWidget(self.task_title)
         top.addStretch(1)
-        top.addWidget(QLabel("监工"))
+        sup_lab = QLabel("监工"); sup_lab.setObjectName("sectionLabel")
+        top.addWidget(sup_lab)
         self.sup_combo = QComboBox()
         self.sup_combo.currentIndexChanged.connect(
             lambda _i: self.on_swap("supervisor", self.sup_combo))
         top.addWidget(self.sup_combo)
-        top.addWidget(QLabel("执行"))
+        exec_lab = QLabel("执行"); exec_lab.setObjectName("sectionLabel")
+        top.addWidget(exec_lab)
         self.exec_combo = QComboBox()
         self.exec_combo.currentIndexChanged.connect(
             lambda _i: self.on_swap("executor", self.exec_combo))
         top.addWidget(self.exec_combo)
-        health_btn = QPushButton("健康检查")
+        health_btn = QPushButton("检查员工健康")
         health_btn.clicked.connect(self.refresh_health)
         top.addWidget(health_btn)
         lay.addLayout(top)
@@ -1118,8 +1145,8 @@ class MainWindow(QMainWindow):
         self.scroll.setWidgetResizable(True)
         holder = QWidget()
         self.msg_layout = QVBoxLayout(holder)
-        self.msg_layout.setContentsMargins(4, 4, 4, 4)
-        self.msg_layout.setSpacing(14)
+        self.msg_layout.setContentsMargins(0, 4, 0, 4)
+        self.msg_layout.setSpacing(16)
         self.msg_layout.addStretch(1)
         self.scroll.setWidget(holder)
         lay.addWidget(self.scroll, 1)
@@ -1128,17 +1155,17 @@ class MainWindow(QMainWindow):
         composer = QFrame()
         composer.setObjectName("composer")
         clay = QVBoxLayout(composer)
-        clay.setContentsMargins(14, 10, 14, 10)
-        clay.setSpacing(6)
+        clay.setContentsMargins(16, 12, 16, 12)
+        clay.setSpacing(8)
         self.title_edit = QLineEdit()
-        self.title_edit.setPlaceholderText("任务标题")
+        self.title_edit.setPlaceholderText("给这个任务起个名字")
         clay.addWidget(self.title_edit)
         self.tabs = QTabWidget()
         self.brief_edit = QTextEdit()
-        self.brief_edit.setPlaceholderText("派活单：要做什么、产出什么、禁区（写清范围，范围就是安全边界）")
+        self.brief_edit.setPlaceholderText("要做什么、产出什么、哪些不能碰。范围写清，监工就按这个范围派活。")
         self.brief_edit.setFixedHeight(84)
         self.accept_edit = QTextEdit()
-        self.accept_edit.setPlaceholderText("验收单：逐条可验证的标准，监工按这个验收打回")
+        self.accept_edit.setPlaceholderText("一条一行，写能直接检查的标准。监工逐条验，不合格打回重干。")
         self.accept_edit.setFixedHeight(84)
         self.tabs.addTab(self.brief_edit, "派活单")
         self.tabs.addTab(self.accept_edit, "验收单")
@@ -1149,7 +1176,7 @@ class MainWindow(QMainWindow):
         hint.setObjectName("dim")
         btn_row.addWidget(hint)
         btn_row.addStretch(1)
-        self.run_btn = QPushButton("运行")
+        self.run_btn = QPushButton("派活运行")
         self.run_btn.setObjectName("runBtn")
         self.run_btn.clicked.connect(self.on_run_composer)
         btn_row.addWidget(self.run_btn)
@@ -1172,15 +1199,20 @@ class MainWindow(QMainWindow):
         frame.setObjectName("msg")
         lay = QVBoxLayout(frame)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(3)
+        lay.setSpacing(4)
+        head_row = QHBoxLayout()
+        head_row.setSpacing(6)
+        head_row.addWidget(dot_label(ROLE_COLORS.get(role, TEXT_DIM)))
         head = QLabel(role)
-        head.setStyleSheet(
-            f"color: {ROLE_COLORS.get(role, TEXT_DIM)}; font-weight: bold; font-size: 12px;")
+        head.setObjectName("roleName")
+        head_row.addWidget(head)
+        head_row.addStretch(1)
         body = QLabel(text)
+        body.setStyleSheet(f"color: {TEXT}; font-size: 13px; background: transparent;")
         body.setWordWrap(True)
         body.setTextInteractionFlags(Qt.TextSelectableByMouse)
         body.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        lay.addWidget(head)
+        lay.addLayout(head_row)
         lay.addWidget(body)
         self.msg_layout.insertWidget(self.msg_layout.count() - 1, frame)
         bar = self.scroll.verticalScrollBar()
@@ -1209,6 +1241,7 @@ class MainWindow(QMainWindow):
                 combo.setCurrentIndex(combo.count() - 1)
 
     def refresh_role_combos(self):
+        self.refresh_health_dots()
         self._refreshing = True
         try:
             self._fill_combo(self.sup_combo, "supervisor")
@@ -1233,8 +1266,9 @@ class MainWindow(QMainWindow):
 
     # ---------- 健康 ----------
     def refresh_health_dots(self):
-        while self.health_box.count():
-            item = self.health_box.takeAt(0)
+        """渲染侧栏三工位流水线：规划 → 监工 → 执行，员工名 + 健康点。"""
+        while self.pipeline_box.count():
+            item = self.pipeline_box.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
             elif item.layout():
@@ -1242,16 +1276,37 @@ class MainWindow(QMainWindow):
                     sub = item.layout().takeAt(0)
                     if sub.widget():
                         sub.widget().deleteLater()
-        for emp in self.cfg["employees"]:
-            row = QHBoxLayout()
-            ok = self.health_cache.get(emp["id"], (None, ""))[0]
+        employees = {e["id"]: e for e in self.cfg["employees"]}
+        stations = [("planner", "规划"), ("supervisor", "监工"), ("executor", "执行")]
+        for idx, (role, label) in enumerate(stations):
+            emp_id = (self.cfg["roles"].get(role) or {}).get("employeeId") or ""
+            emp = employees.get(emp_id) or {}
+            ok = self.health_cache.get(emp_id, (None, ""))[0]
             color = GREEN if ok else (RED if ok is False else GRAY)
+            row = QHBoxLayout()
+            row.setSpacing(8)
             row.addWidget(dot_label(color))
-            name = QLabel(emp["id"] + (f" · 到期 {emp['expiryDate']}" if emp.get("expiryDate") else ""))
-            name.setStyleSheet(f"color: {TEXT_DIM}; font-size: 12px; background: transparent;")
-            row.addWidget(name)
-            row.addStretch(1)
-            self.health_box.addLayout(row)
+            role_lab = QLabel(label)
+            role_lab.setObjectName("roleName")
+            role_lab.setFixedWidth(28)
+            row.addWidget(role_lab)
+            name = QLabel(ROLE_SHORT.get(emp_id, emp.get("name") or emp_id or "未配置"))
+            name.setStyleSheet(f"color: {TEXT}; font-size: 12px; background: transparent;")
+            tip = emp.get("name") or emp_id
+            if emp.get("expiryDate"):
+                tip += f" · 会员到期 {emp['expiryDate']}"
+            detail = self.health_cache.get(emp_id, (None, ""))[1]
+            if detail:
+                tip += f"\n{detail}"
+            name.setToolTip(tip)
+            row.addWidget(name, 1)
+            self.pipeline_box.addLayout(row)
+            if idx < len(stations) - 1:
+                link = QLabel("│")
+                link.setStyleSheet(f"color: {BORDER}; font-size: 10px; background: transparent;")
+                link.setFixedWidth(14)
+                link.setAlignment(Qt.AlignCenter)
+                self.pipeline_box.addWidget(link)
 
     def refresh_health(self):
         if self._thread is not None:
@@ -1385,9 +1440,9 @@ class MainWindow(QMainWindow):
         self.clear_messages()
         self.append_message(
             "系统",
-            "在下方写派活单和验收单，点「运行」：监工会派活给执行员工、逐条验收，"
-            f"不合格打回重干（最多 {(self.cfg.get('settings') or {}).get('maxRounds') or 2} 轮）。"
-            "顶部下拉可一键换监工/执行员工，左下角设置里可管理全部工位。")
+            "写好派活单和验收单，点「派活运行」。"
+            f"监工会派活给执行员工并逐条验收，不合格打回重干（最多 {(self.cfg.get('settings') or {}).get('maxRounds') or 2} 轮），"
+            "最后把 PASS / FAIL 和证据报给你。")
         self.title_edit.setFocus()
 
     def on_run_composer(self):
