@@ -38,7 +38,25 @@ class FButton(PushButton if FLUENT else QPushButton):
 
 
 class FPrimaryButton(PrimaryPushButton if FLUENT else QPushButton):
-    """主操作按钮（新建任务/派活运行/保存类）：Fluent 主色按钮。"""
+    """主操作按钮（新建任务/派活运行/保存类）。
+
+    Fluent 暗色主题会把主题色提亮成高饱和薄荷绿，与降饱和设计冲突；
+    因此 Fluent 路径用组件级样式锁定 ACCENT_STRONG，保留其交互动画。
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if FLUENT:
+            self.setStyleSheet(
+                f"PrimaryPushButton {{ background: {ACCENT_STRONG}; color: #FFFFFF; "
+                f"border: 1px solid {ACCENT_STRONG}; border-radius: 6px; "
+                "font-weight: bold; padding: 7px 16px; }"
+                f"PrimaryPushButton:hover {{ background: {ACCENT_HOVER}; "
+                f"border-color: {ACCENT}; }}"
+                f"PrimaryPushButton:pressed {{ background: {ACCENT_PRESSED}; }}"
+                f"PrimaryPushButton:focus {{ border: 1px solid {GREEN_TEXT}; }}"
+                f"PrimaryPushButton:disabled {{ background: {SECONDARY}; "
+                f"color: {TEXT_DIM}; border-color: {BORDER}; }}")
 
 
 class FComboBox(ComboBox if FLUENT else QComboBox):
@@ -64,10 +82,30 @@ class FLineEdit(LineEdit if FLUENT else QLineEdit):
         super().__init__(parent)
         if text:
             self.setText(text)
+        if FLUENT:
+            # 锁定午夜蓝输入面与降饱和焦点边，避免 Fluent 主题提亮。
+            self.setStyleSheet(
+                f"LineEdit {{ background: {SURFACE}; color: {TEXT}; "
+                f"border: 1px solid {BORDER}; border-radius: 6px; "
+                "padding: 5px 8px; }"
+                f"LineEdit:hover {{ border-color: {BORDER_STRONG}; }}"
+                f"LineEdit:focus {{ border: 1px solid {ACCENT}; }}")
+            if hasattr(self, "setCustomFocusedBorderColor"):
+                self.setCustomFocusedBorderColor(ACCENT, ACCENT)
 
 
 class FTextEdit(TextEdit if FLUENT else QTextEdit):
     """多行输入（派活单/验收单/备注）。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if FLUENT:
+            self.setStyleSheet(
+                f"TextEdit {{ background: {SURFACE}; color: {TEXT}; "
+                f"border: 1px solid {BORDER}; border-radius: 6px; "
+                "padding: 5px 8px; }"
+                f"TextEdit:hover {{ border-color: {BORDER_STRONG}; }}"
+                f"TextEdit:focus {{ border: 1px solid {ACCENT}; }}")
 
 
 class FSwitch(SwitchButton if FLUENT else QCheckBox):
@@ -76,6 +114,12 @@ class FSwitch(SwitchButton if FLUENT else QCheckBox):
     if FLUENT:
         # 让旧代码的 stateChanged 连接也能用（Fluent 信号名是 checkedChanged）
         stateChanged = SwitchButton.checkedChanged
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if FLUENT and hasattr(self, "setCheckedIndicatorColor"):
+            # 同主按钮：避免 Fluent 把开关提亮成薄荷绿。
+            self.setCheckedIndicatorColor(ACCENT_STRONG, ACCENT_STRONG)
 
 
 class FListWidget(ListWidget if FLUENT else QListWidget):
@@ -107,9 +151,7 @@ class FMenu(RoundMenu if FLUENT else QMenu):
 
 def make_card(object_name=None):
     """卡片容器：Fluent CardWidget（自带圆角/悬停）/ 原生 QFrame + QSS。"""
-    if FLUENT:
-        return CardWidget()
-    card = QFrame()
+    card = CardWidget() if FLUENT else QFrame()
     if object_name:
         card.setObjectName(object_name)
     return card
@@ -129,178 +171,246 @@ def fade_in(widget, duration=180, start=0.0):
     anim.start(QPropertyAnimation.DeleteWhenStopped)
     return anim
 
+def style_segmented(segmented):
+    """把 Fluent 分段页签指示条锁定为降饱和 accent。"""
+    if FLUENT and hasattr(segmented, "setIndicatorColor"):
+        segmented.setIndicatorColor(ACCENT, ACCENT)
+    return segmented
+
+
 import engine
 
-# ---- 设计令牌（frontend-design 精修：调度台，深色扁平）----
-# 主题：AI 员工调度台。签名元素是侧栏三工位流水线（规划→监工→执行），
-# 其余全部克制：accent 只用于主操作与选中态，状态色只报状态。
-INK = "#16181b"        # 侧栏底（调度台墨）
-BG_MAIN = "#1f2124"    # 主区底
+# ---- 设计令牌（ui-ux-pro-max：Dark Mode OLED / midnight blue）----
+# App Shell + 高密度 dashboard：扫描速度优先，1px 发丝边框，
+# 状态一律「色点 + 文字」双通道；绿色主操作降饱和，避免刺眼亮按钮。
+INK = "#0B1220"        # 侧栏底：比主区更深一层，建立纵深
+BG_MAIN = "#0F172A"    # 主区底（midnight blue）
 BG_SIDEBAR = INK
-SURFACE = "#26292e"    # 卡片/输入面
+SURFACE = "#1B2336"    # 卡片面
 BG_CARD = SURFACE
-BG_HOVER = "#2d3036"
-BG_COMPOSER = SURFACE
-BORDER = "#34373d"     # 发丝边框
-TEXT = "#e8e9eb"
-TEXT_DIM = "#9aa0a8"
-ACCENT = "#4a6fa5"     # 低饱和蓝灰：主操作 + 选中
-ACCENT_HOVER = "#5a80b8"
-ACCENT_SOFT = "#2b3648"  # 选中底（accent 的暗面）
-GREEN = "#4caf7d"
-RED = "#d96a6a"
-AMBER = "#d9a441"
-GRAY = "#6e747c"
-# 字阶：标题 16 / 页标题 15 / 正文 13 / 次要 12 / 标签 11
-FONT = '"Microsoft YaHei UI", "Segoe UI", sans-serif'
+PRIMARY_SURFACE = "#1E293B"  # composer / KPI 内卡等抬升面
+SECONDARY = "#334155"        # 次级面 / 滚动条
+MUTED = "#272F42"            # 选中与悬停的 muted surface
+BG_HOVER = MUTED
+BG_COMPOSER = PRIMARY_SURFACE
+BORDER = "#2E3A52"           # 发丝边框
+BORDER_STRONG = "#475569"    # 仅 focus / hover / 抬升容器
+TEXT = "#F8FAFC"
+TEXT_DIM = "#94A3B8"         # 对 BG_MAIN/SURFACE 对比度 6.96/6.11
+ACCENT = "#35A06F"           # 降饱和 run-green：进度、焦点、选中指示
+ACCENT_STRONG = "#2E7D5B"    # 主按钮面：白字对比度 5.00
+ACCENT_HOVER = "#338A64"
+ACCENT_PRESSED = "#276B4E"
+ACCENT_SOFT = MUTED          # 选中底改 muted surface，靠左侧 accent 条定位
+INFO = "#6E93B8"             # 次级信息蓝灰
+INFO_TEXT = "#8FB3D9"
+GREEN = ACCENT
+GREEN_TEXT = "#5FBF8F"       # 深底上的成功文字（对比度 >= 6.97）
+RED = "#E5534B"
+RED_TEXT = "#F08A84"         # 深底上的失败文字（对比度 >= 6.47）
+AMBER = "#D9A441"
+AMBER_TEXT = "#E8B45A"
+GRAY = "#7C8DA6"
+# 字阶（dashboard 密度 8）：标题 15-16 / 正文 13 / 次要 12 / 微标签 11。
+# 标题、数字、状态标签走等宽字体；正文走无衬线，中文回退微软雅黑 UI。
+BODY_FAMILIES = ["IBM Plex Sans", "Microsoft YaHei UI", "Segoe UI", "sans-serif"]
+MONO_FAMILIES = ["JetBrains Mono", "Cascadia Mono", "Consolas",
+                 "Microsoft YaHei UI", "monospace"]
+FONT = ", ".join(f'"{name}"' for name in BODY_FAMILIES)
+FONT_MONO = ", ".join(f'"{name}"' for name in MONO_FAMILIES)
+
+
+def body_font(pixel_size=13, bold=False):
+    font = QFont()
+    font.setFamilies(BODY_FAMILIES)
+    font.setPixelSize(pixel_size)
+    font.setBold(bold)
+    return font
+
+
+def mono_font(pixel_size=12, bold=False, letter_spacing=0.0):
+    font = QFont()
+    font.setFamilies(MONO_FAMILIES)
+    font.setPixelSize(pixel_size)
+    font.setBold(bold)
+    if letter_spacing:
+        font.setLetterSpacing(QFont.AbsoluteSpacing, letter_spacing)
+    return font
+
+
 ROLE_SHORT = {"manual": "Muse / 人工", "agy": "Antigravity",
               "codebuddy": "WorkBuddy", "openai-compat": "API 员工"}
 
-STATUS_COLORS = {"pass": GREEN, "fail": RED, "error": RED,
-                 "running": AMBER, "created": GRAY}
+STATUS_COLORS = {"pass": GREEN_TEXT, "fail": RED_TEXT, "error": RED_TEXT,
+                 "running": AMBER_TEXT, "created": GRAY}
 STATUS_LABELS = {"pass": "PASS", "fail": "FAIL", "error": "出错",
                  "running": "运行中", "created": "待运行"}
-ROLE_COLORS = {"系统": GRAY, "规划": "#8ab4f8", "监工": "#b39ddb",
-               "执行": "#7fc8a9", "老板": AMBER}
+ROLE_COLORS = {"系统": TEXT_DIM, "规划": INFO_TEXT, "监工": "#C4B5FD",
+               "执行": GREEN_TEXT, "老板": AMBER_TEXT}
 
 def build_style(glass=True):
-    """深色样式表。glass=True 时为液态玻璃风：半透明层叠 + 顶部高光描边。
+    """午夜蓝深色样式表。
 
-    窗口本身保持不透明（避免全透明导致文字/控件问题），玻璃感来自
-    rgba 半透明面板叠在深色渐变底上；Windows 上另尝试 DWM 亚克力背景。
+    glass=True 时保留半透明层叠与 DWM 背景，但配色仍服从同一套
+    midnight-blue 令牌；窗口保持不透明，确保文字对比度稳定。
     """
     if glass:
         main_bg = ("qlineargradient(x1:0, y1:0, x2:1, y2:1, "
-                   "stop:0 #232830, stop:0.55 #1d2026, stop:1 #191c21)")
-        sidebar_bg = "rgba(18, 20, 26, 185)"
-        card = "rgba(255, 255, 255, 22)"
-        hover = "rgba(255, 255, 255, 36)"
-        composer_bg = "rgba(255, 255, 255, 26)"
-        border = "rgba(255, 255, 255, 38)"
-        highlight = "rgba(255, 255, 255, 78)"
-        dialog_bg = "#20242c"
-        popup_bg = "rgba(38, 42, 52, 245)"
+                   "stop:0 #111C33, stop:0.55 #0F172A, stop:1 #0B1220)")
+        sidebar_bg = "rgba(8, 15, 30, 218)"
+        card = "rgba(27, 35, 54, 216)"
+        inner_card = "rgba(30, 41, 59, 224)"
+        hover = "rgba(39, 47, 66, 232)"
+        composer_bg = "rgba(30, 41, 59, 238)"
+        border = "rgba(71, 85, 105, 105)"
+        highlight = "rgba(148, 163, 184, 64)"
+        dialog_bg = "#111A2E"
+        popup_bg = "rgba(27, 35, 54, 250)"
     else:
         main_bg = BG_MAIN
         sidebar_bg = BG_SIDEBAR
         card = BG_CARD
+        inner_card = PRIMARY_SURFACE
         hover = BG_HOVER
         composer_bg = BG_COMPOSER
         border = BORDER
-        highlight = BORDER
+        highlight = BORDER_STRONG
         dialog_bg = BG_MAIN
         popup_bg = BG_CARD
     return f"""
 QMainWindow, .QWidget {{ background: {main_bg}; color: {TEXT};
     font-family: {FONT}; font-size: 13px; }}
 QFrame#sidebar {{ background: {sidebar_bg}; border: none; }}
-/* 左右分隔手柄：命中区 6px 由 QSplitter handleWidth 控制，
-   视觉只画中间 1px 发丝线（MainSplitterHandle 自绘，悬停变 accent），
-   这里只保证手柄底透明、不露出默认 grip。 */
+/* 左右分隔手柄：命中区 6px，视觉 1px 发丝线，悬停变 accent。 */
 QSplitter#mainSplitter {{ background: transparent; border: none; }}
 QSplitter#mainSplitter::handle {{ background: transparent; border: none; }}
 QFrame#sidebar QLabel, QFrame#sidebar .QListWidget {{ background: transparent; }}
-QLabel#appTitle {{ color: {TEXT}; font-size: 16px; font-weight: bold; background: transparent; }}
-QLabel#sectionLabel {{ color: {TEXT_DIM}; font-size: 11px; background: transparent; }}
-QLabel#pageTitle {{ color: {TEXT}; font-size: 15px; font-weight: bold; background: transparent; }}
-QLabel#roleName {{ color: {TEXT_DIM}; font-size: 11px; font-weight: bold; background: transparent; }}
+QLabel#appTitle {{ color: {TEXT}; font-family: {FONT_MONO}; font-size: 16px;
+    font-weight: bold; background: transparent; }}
+QLabel#sectionLabel {{ color: {TEXT_DIM}; font-family: {FONT_MONO};
+    font-size: 11px; font-weight: bold; background: transparent; }}
+QLabel#pageTitle {{ color: {TEXT}; font-family: {FONT_MONO}; font-size: 15px;
+    font-weight: bold; background: transparent; }}
+QLabel#roleName {{ color: {TEXT_DIM}; font-family: {FONT_MONO}; font-size: 11px;
+    font-weight: bold; background: transparent; }}
+QLabel#roleChip {{ color: {TEXT}; background: {hover}; border: 1px solid {border};
+    border-radius: 4px; padding: 2px 5px; font-family: {FONT_MONO};
+    font-size: 11px; font-weight: bold; }}
 QLabel#dim {{ color: {TEXT_DIM}; font-size: 12px; background: transparent; }}
 /* 普通 QLabel 必须显式给浅色：.QWidget 精确类选择器不匹配子类，
    颜色不会继承，漏掉就会黑字压深底。Fluent 内部标签自带控件级样式表，
    优先级高于应用级，不会被这里污染。 */
 QLabel {{ color: {TEXT}; background: transparent; }}
 .QPushButton {{ background: {card}; color: {TEXT}; border: 1px solid {border};
-    border-top: 1px solid {highlight}; border-radius: 10px; padding: 7px 14px; }}
-.QPushButton:hover {{ background: {hover}; }}
+    border-radius: 6px; padding: 6px 12px; }}
+.QPushButton:hover {{ background: {hover}; border-color: {BORDER_STRONG}; }}
+.QPushButton:pressed {{ background: {SECONDARY}; }}
 .QPushButton:focus {{ border: 1px solid {ACCENT}; outline: none; }}
-.QPushButton:disabled {{ color: {GRAY}; }}
-.QPushButton#newTask {{ background: {ACCENT}; color: #ffffff; font-weight: bold;
-    border: none; border-top: 1px solid rgba(255, 255, 255, 90);
-    border-radius: 10px; padding: 10px 12px; text-align: left; }}
-.QPushButton#newTask:hover {{ background: {ACCENT_HOVER}; }}
-.QPushButton#runBtn {{ background: {ACCENT}; color: #ffffff; font-weight: bold;
-    border: none; border-top: 1px solid rgba(255, 255, 255, 90);
-    border-radius: 10px; padding: 8px 20px; }}
-.QPushButton#runBtn:hover {{ background: {ACCENT_HOVER}; }}
-.QPushButton#runBtn:disabled {{ background: #4a4a4a; color: {TEXT_DIM}; }}
-.QPushButton#settingsBtn {{ text-align: left; padding: 9px 12px; border-radius: 12px; }}
+.QPushButton:disabled {{ color: {GRAY}; background: {card}; }}
+QPushButton#newTask, QPushButton#runBtn {{ background: {ACCENT_STRONG};
+    color: #FFFFFF; font-weight: bold; border: 1px solid {ACCENT_STRONG};
+    border-radius: 6px; padding: 8px 16px; }}
+QPushButton#newTask {{ text-align: left; padding: 9px 12px; }}
+QPushButton#newTask:hover, QPushButton#runBtn:hover {{
+    background: {ACCENT_HOVER}; border-color: {ACCENT}; }}
+QPushButton#newTask:pressed, QPushButton#runBtn:pressed {{
+    background: {ACCENT_PRESSED}; }}
+QPushButton#newTask:focus, QPushButton#runBtn:focus {{
+    border: 1px solid {GREEN_TEXT}; }}
+QPushButton#runBtn:disabled {{ background: {SECONDARY}; color: {TEXT_DIM};
+    border-color: {border}; }}
+.QPushButton#settingsBtn {{ text-align: left; padding: 8px 12px; border-radius: 6px; }}
 .QListWidget {{ border: none; outline: none; background: transparent; color: {TEXT}; }}
-.QListWidget::item {{ border-radius: 10px; padding: 4px 6px; }}
+.QListWidget::item {{ border: 1px solid transparent; border-left: 3px solid transparent;
+    border-radius: 6px; padding: 4px 6px; }}
 .QListWidget::item:hover {{ background: {hover}; }}
-.QListWidget::item:selected {{ background: {ACCENT_SOFT};
-    border: 1px solid {border}; border-top: 1px solid {highlight}; }}
-.QListWidget#settingsNav {{ background: {sidebar_bg}; border-radius: 12px;
-    border: 1px solid {border}; padding: 6px; }}
-.QListWidget#settingsNav::item {{ padding: 8px 10px; }}
+.QListWidget::item:selected {{ background: {MUTED}; color: {TEXT};
+    border: 1px solid {border}; border-left: 3px solid {ACCENT}; }}
+.QListWidget:focus {{ border: 1px solid {ACCENT}; border-radius: 6px; }}
+.QListWidget#settingsNav {{ background: {sidebar_bg}; border-radius: 8px;
+    border: 1px solid {border}; padding: 4px; }}
+.QListWidget#settingsNav::item {{ padding: 7px 9px; }}
 .QComboBox {{ background: {card}; color: {TEXT}; border: 1px solid {border};
-    border-top: 1px solid {highlight};
-    border-radius: 15px; padding: 5px 12px; min-height: 20px; }}
-.QComboBox:hover {{ background: {hover}; }}
+    border-radius: 6px; padding: 5px 10px; min-height: 20px; }}
+.QComboBox:hover {{ background: {hover}; border-color: {BORDER_STRONG}; }}
 .QComboBox:focus {{ border: 1px solid {ACCENT}; }}
 .QComboBox::drop-down {{ border: none; width: 18px; }}
 .QComboBox QAbstractItemView {{ background: {popup_bg}; color: {TEXT};
-    border: 1px solid {border}; border-radius: 10px; outline: none;
-    selection-background-color: {ACCENT_SOFT}; }}
+    border: 1px solid {border}; border-radius: 6px; outline: none;
+    selection-background-color: {MUTED}; selection-color: {TEXT}; }}
 .QLineEdit, .QTextEdit {{ background: transparent; color: {TEXT}; border: none; }}
-/* 填写框兜底可见性：Fluent 版自带深色面，应用级规则只补它没声明的
-   属性；回退版（原生 QLineEdit 子类）靠这里拿到深色面+发丝边框，
-   不再白底/透明。设置页的框必须一眼能看见。 */
+/* 填写框兜底可见性：Fluent 版自带深色面，应用级规则补齐边框/焦点；
+   回退版靠这里拿到深色面 + 1px 边框。设置页的框必须一眼能看见。 */
 FLineEdit, FTextEdit {{ background: {card}; color: {TEXT};
-    border: 1px solid {border}; border-radius: 8px; padding: 5px 8px;
-    min-height: 31px; }}
+    border: 1px solid {border}; border-radius: 6px; padding: 5px 8px;
+    min-height: 31px; selection-background-color: {SECONDARY}; }}
+FLineEdit:hover, FTextEdit:hover {{ border-color: {BORDER_STRONG}; }}
 FLineEdit:focus, FTextEdit:focus {{ border: 1px solid {ACCENT}; }}
-/* 数字填写框（通用页返工轮数/超时）：原生 QSpinBox 无 Fluent 版，
-   必须显式给面+边框+浅色字，否则框和字一起消失在深底里。 */
 QSpinBox {{ background: {card}; color: {TEXT}; border: 1px solid {border};
-    border-radius: 8px; padding: 6px 8px; min-height: 24px; }}
+    border-radius: 6px; padding: 6px 8px; min-height: 24px;
+    selection-background-color: {SECONDARY}; }}
+QSpinBox:hover {{ border-color: {BORDER_STRONG}; }}
 QSpinBox:focus {{ border: 1px solid {ACCENT}; }}
 QSpinBox::up-button, QSpinBox::down-button {{ background: {hover};
     border-left: 1px solid {border}; width: 18px; }}
-QSpinBox::up-button {{ border-top-right-radius: 8px; }}
-QSpinBox::down-button {{ border-bottom-right-radius: 8px; }}
-QFrame#composer {{ background: {composer_bg}; border: 1px solid {border};
-    border-top: 1px solid {highlight}; border-radius: 14px; }}
-QFrame#card {{ background: {card}; border: 1px solid {border};
-    border-top: 1px solid {highlight}; border-radius: 12px; }}
+QSpinBox::up-button {{ border-top-right-radius: 6px; }}
+QSpinBox::down-button {{ border-bottom-right-radius: 6px; }}
+QFrame#composer, CardWidget#composer {{ background: {composer_bg};
+    border: 1px solid {BORDER_STRONG}; border-radius: 10px; }}
+QFrame#card, CardWidget#card {{ background: {card}; border: 1px solid {border};
+    border-radius: 8px; }}
 .QTabWidget::pane {{ border: none; background: transparent; }}
 .QTabBar::tab {{ background: transparent; color: {TEXT_DIM}; padding: 4px 12px;
-    border: none; border-radius: 8px; }}
-.QTabBar::tab:selected {{ background: {hover}; color: {TEXT}; }}
+    border: none; border-radius: 6px; }}
+.QTabBar::tab:hover {{ color: {TEXT}; background: {hover}; }}
+.QTabBar::tab:selected {{ background: {MUTED}; color: {TEXT};
+    border-bottom: 2px solid {ACCENT}; }}
 QFrame#msg {{ background: transparent; border: none; }}
 .QScrollArea {{ border: none; background: transparent; }}
 /* 类型选择器匹配 Fluent ScrollArea 子类；只作用于滚动区本身，
    不像控件级无选择器样式表那样级联抹掉子控件背景/边框。 */
 QScrollArea {{ border: none; background: transparent; }}
-QScrollBar:vertical {{ background: transparent; width: 8px; }}
-QScrollBar::handle:vertical {{ background: rgba(255, 255, 255, 55); border-radius: 4px; }}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
-QDialog {{ background: {dialog_bg}; }}
-QDialog .QLineEdit, QDialog QSpinBox {{ background: {card};
-    border: 1px solid {border}; border-top: 1px solid {highlight};
-    border-radius: 8px; padding: 5px 8px; }}
+QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px; }}
+QScrollBar::handle:vertical {{ background: {SECONDARY}; border-radius: 4px;
+    min-height: 28px; }}
+QScrollBar::handle:vertical:hover {{ background: {BORDER_STRONG}; }}
+QScrollBar:horizontal {{ background: transparent; height: 8px; margin: 2px; }}
+QScrollBar::handle:horizontal {{ background: {SECONDARY}; border-radius: 4px;
+    min-width: 28px; }}
+QScrollBar::handle:horizontal:hover {{ background: {BORDER_STRONG}; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
+QDialog {{ background: {dialog_bg}; color: {TEXT}; }}
+QDialog .QLineEdit, QDialog QSpinBox {{ background: {card}; color: {TEXT};
+    border: 1px solid {border}; border-radius: 6px; padding: 5px 8px; }}
+QDialog .QLineEdit:hover, QDialog QSpinBox:hover,
+QDialog .QTextEdit:hover {{ border-color: {BORDER_STRONG}; }}
 QDialog .QLineEdit:focus, QDialog QSpinBox:focus, QDialog .QTextEdit:focus {{
     border: 1px solid {ACCENT}; }}
 .QCheckBox:focus {{ color: {TEXT}; }}
-QDialog .QTextEdit {{ background: {card}; border: 1px solid {border};
-    border-top: 1px solid {highlight}; border-radius: 8px; }}
+QDialog .QTextEdit {{ background: {card}; color: {TEXT};
+    border: 1px solid {border}; border-radius: 6px; }}
 .QCheckBox {{ spacing: 6px; background: transparent; color: {TEXT}; }}
 .QMenu {{ background: {popup_bg}; color: {TEXT}; border: 1px solid {border};
-    border-radius: 10px; padding: 4px; }}
-.QMenu::item {{ padding: 6px 22px; border-radius: 6px; }}
-.QMenu::item:selected {{ background: {hover}; }}
+    border-radius: 8px; padding: 4px; }}
+.QMenu::item {{ padding: 6px 22px; border-radius: 4px; }}
+.QMenu::item:selected {{ background: {MUTED}; color: {TEXT}; }}
+.QMenu::separator {{ height: 1px; background: {border}; margin: 4px 8px; }}
 QFrame#quotaPanel {{ background: {card}; border: 1px solid {border};
-    border-top: 1px solid {highlight}; border-radius: 14px; }}
-QFrame#quotaCard {{ background: {sidebar_bg}; border: 1px solid {border};
-    border-radius: 12px; }}
+    border-radius: 10px; }}
+QFrame#quotaCard, CardWidget#quotaCard {{ background: {inner_card};
+    border: 1px solid {border}; border-radius: 8px; }}
 .QPushButton#quotaTitle {{ background: transparent; border: none; color: {TEXT};
-    font-size: 14px; font-weight: bold; padding: 4px 2px; text-align: left; }}
-.QPushButton#quotaTitle:hover {{ background: transparent; color: #ffffff; }}
-.QPushButton#quotaTab {{ background: transparent; border: none; color: {TEXT_DIM};
-    border-radius: 999px; padding: 5px 14px; }}
+    font-family: {FONT_MONO}; font-size: 14px; font-weight: bold;
+    padding: 4px 2px; text-align: left; }}
+.QPushButton#quotaTitle:hover {{ background: transparent; color: {GREEN_TEXT};
+    border: none; }}
+.QPushButton#quotaTitle:focus {{ border: 1px solid {ACCENT}; }}
+.QPushButton#quotaTab {{ background: transparent; border: 1px solid transparent;
+    color: {TEXT_DIM}; border-radius: 6px; padding: 5px 12px; }}
 .QPushButton#quotaTab:hover {{ background: {hover}; color: {TEXT}; }}
-.QPushButton#quotaTab:checked {{ background: {ACCENT_SOFT}; color: {TEXT};
-    border: 1px solid {border}; }}
-.QPushButton#quotaSmallBtn {{ border-radius: 999px; padding: 5px 14px; font-size: 12px; }}
+.QPushButton#quotaTab:checked {{ background: {MUTED}; color: {TEXT};
+    border: 1px solid {border}; border-bottom: 2px solid {ACCENT}; }}
+.QPushButton#quotaSmallBtn {{ border-radius: 6px; padding: 5px 12px; font-size: 12px; }}
 """
 
 
@@ -561,8 +671,8 @@ class SettingsDialog(QDialog):
         self.resize(900, 620)
 
         root = QHBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 16)
-        root.setSpacing(16)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(12)
         self.nav = FListWidget()
         self.nav.setObjectName("settingsNav")
         self.nav.setFixedWidth(168)
@@ -585,7 +695,7 @@ class SettingsDialog(QDialog):
             inner = page.widget() if isinstance(page, QScrollArea) else page
             if inner is not None and inner.layout() is not None:
                 inner.layout().setContentsMargins(8, 4, 8, 4)
-                inner.layout().setSpacing(12)
+                inner.layout().setSpacing(8)
         root.addWidget(self.stack, 1)
         self.nav.currentRowChanged.connect(self._on_nav_changed)
         start = self.PAGES.index(start_page) if start_page in self.PAGES else 0
@@ -1225,13 +1335,13 @@ def _quota_bar(fraction, height=8, start_fraction=None):
                 pass
     else:
         bar.setStyleSheet(
-            f".QProgressBar {{ background: #34373d; border: none; border-radius: {height // 2}px; }}"
-            f".QProgressBar::chunk {{ background: {color}; border-radius: {height // 2}px; }}")
+            f"QProgressBar {{ background: {SECONDARY}; border: none; border-radius: {height // 2}px; }}"
+            f"QProgressBar::chunk {{ background: {color}; border-radius: {height // 2}px; }}")
     start = 0.0 if start_fraction is None else max(0.0, min(1.0, start_fraction))
     bar.setValue(int(start * 1000))
     if start != fraction:
         anim = QPropertyAnimation(bar, b"value", bar)
-        anim.setDuration(450)
+        anim.setDuration(250)
         anim.setStartValue(int(start * 1000))
         anim.setEndValue(int(fraction * 1000))
         anim.setEasingCurve(QEasingCurve.OutCubic)
@@ -1291,8 +1401,8 @@ class QuotaPanel(QFrame):
         self._collapse_anim = None
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 10, 16, 12)
-        lay.setSpacing(10)
+        lay.setContentsMargins(12, 8, 12, 12)
+        lay.setSpacing(8)
 
         header = QHBoxLayout()
         header.setSpacing(8)
@@ -1306,7 +1416,7 @@ class QuotaPanel(QFrame):
         self.segmented = None
         if FLUENT:
             # Fluent 分段页签（自带滑动指示动画）
-            self.segmented = SegmentedWidget()
+            self.segmented = style_segmented(SegmentedWidget())
             self.segmented.addItem("overview", "概览",
                                    lambda: self.select_tab(0))
             self.segmented.addItem("quota", "模型配额",
@@ -1339,11 +1449,11 @@ class QuotaPanel(QFrame):
         self.overview_page = QWidget()
         self.overview_layout = QVBoxLayout(self.overview_page)
         self.overview_layout.setContentsMargins(0, 0, 0, 0)
-        self.overview_layout.setSpacing(10)
+        self.overview_layout.setSpacing(8)
         self.quota_page = QWidget()
         self.quota_layout = QVBoxLayout(self.quota_page)
         self.quota_layout.setContentsMargins(0, 0, 0, 0)
-        self.quota_layout.setSpacing(10)
+        self.quota_layout.setSpacing(8)
         self.body.addWidget(self.overview_page)
         self.body.addWidget(self.quota_page)
         lay.addWidget(self.body)
@@ -1453,17 +1563,20 @@ class QuotaPanel(QFrame):
 
         card = make_card("quotaCard")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setContentsMargins(12, 8, 12, 8)
         lay.setSpacing(8)
         head = QHBoxLayout()
         head.setSpacing(6)
         head.addWidget(dot_label(color))
         title = QLabel(ROLE_SHORT.get(emp_id, emp.get("name") or "执行员工"))
-        title.setStyleSheet(f"color: {TEXT}; font-size: 13px; font-weight: bold; background: transparent;")
+        title.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: 13px; font-weight: bold; background: transparent;")
         head.addWidget(title)
         head.addStretch(1)
         state = QLabel(health_text)
-        state.setObjectName("dim")
+        state_color = GREEN_TEXT if ok else (RED_TEXT if ok is False else TEXT_DIM)
+        state.setStyleSheet(
+            f"color: {state_color}; font-family: {FONT_MONO}; font-size: 11px; "
+            "font-weight: bold; background: transparent;")
         head.addWidget(state)
         lay.addLayout(head)
         model = QLabel(f"模型 {emp.get('model') or '未配置'}")
@@ -1478,10 +1591,10 @@ class QuotaPanel(QFrame):
     def _group_card(self, group):
         card = make_card("quotaCard")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setContentsMargins(12, 8, 12, 8)
         lay.setSpacing(8)
         title = QLabel(group.get("name") or "模型配额")
-        title.setStyleSheet(f"color: {TEXT}; font-size: 13px; font-weight: bold; background: transparent;")
+        title.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: 13px; font-weight: bold; background: transparent;")
         lay.addWidget(title)
         labels = {"5h": "5 小时窗口", "weekly": "周配额"}
         for bucket in group.get("buckets") or []:
@@ -1494,7 +1607,7 @@ class QuotaPanel(QFrame):
             row.addStretch(1)
             pct = QLabel(f"{fraction * 100:.0f}%" if fraction >= 0.1
                          else f"{fraction * 100:.1f}%")
-            pct.setStyleSheet(f"color: {TEXT}; font-size: 13px; font-weight: bold; background: transparent;")
+            pct.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: 20px; font-weight: bold; background: transparent;")
             row.addWidget(pct)
             countdown = _reset_countdown(bucket.get("resetTime"))
             if countdown:
@@ -1512,7 +1625,7 @@ class QuotaPanel(QFrame):
     def _render_quota(self):
         _clear_layout(self.quota_layout)
         grid = QGridLayout()
-        grid.setSpacing(12)
+        grid.setSpacing(8)
         cards = [self._group_card(g) for g in self._groups]
         cards.append(self._workbuddy_card())
         cols = min(3, max(1, len(cards)))
@@ -1534,13 +1647,13 @@ class QuotaPanel(QFrame):
     def _stat_card(self, label, value, sub=""):
         card = make_card("quotaCard")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setContentsMargins(12, 8, 12, 8)
         lay.setSpacing(2)
         lab = QLabel(label)
         lab.setObjectName("dim")
         lay.addWidget(lab)
         val = QLabel(str(value))
-        val.setStyleSheet(f"color: {TEXT}; font-size: 18px; font-weight: bold; background: transparent;")
+        val.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: 20px; font-weight: bold; background: transparent;")
         val.setWordWrap(True)
         lay.addWidget(val)
         if sub:
@@ -1570,7 +1683,7 @@ class QuotaPanel(QFrame):
             ("最常用模型", data["topModel"] or "-", ""),
         ]
         grid = QGridLayout()
-        grid.setSpacing(12)
+        grid.setSpacing(8)
         for i, (label, value, sub) in enumerate(stats):
             grid.addWidget(self._stat_card(label, value, sub), i // 3, i % 3)
         for col in range(3):
@@ -1581,7 +1694,7 @@ class QuotaPanel(QFrame):
             row = QHBoxLayout()
             row.setSpacing(10)
             name = QLabel(row_data["name"])
-            name.setStyleSheet(f"color: {TEXT}; font-size: 12px; background: transparent;")
+            name.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: 12px; background: transparent;")
             name.setFixedWidth(190)
             row.addWidget(name)
             detail = QLabel(
@@ -1592,7 +1705,7 @@ class QuotaPanel(QFrame):
             row.addWidget(detail)
             row.addStretch(1)
             share = QLabel(f"{row_data['share'] * 100:.1f}%")
-            share.setStyleSheet(f"color: {TEXT}; font-size: 12px; font-weight: bold; background: transparent;")
+            share.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: 13px; font-weight: bold; background: transparent;")
             row.addWidget(share)
             self.overview_layout.addLayout(row)
             key = f"model:{row_data['name']}"
@@ -1716,8 +1829,8 @@ class MainWindow(QMainWindow):
         side.setMinimumWidth(200)
         side.setMaximumWidth(480)
         lay = QVBoxLayout(side)
-        lay.setContentsMargins(16, 16, 16, 16)
-        lay.setSpacing(12)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(8)
 
         title = QLabel("三 Agent 闭环")
         title.setObjectName("appTitle")
@@ -1726,10 +1839,10 @@ class MainWindow(QMainWindow):
         # 签名元素：三工位流水线。谁在岗、健康如何，一眼看清；
         # 换人在顶部下拉或设置「工位与员工」。
         self.pipeline_box = QVBoxLayout()
-        self.pipeline_box.setSpacing(2)
+        self.pipeline_box.setSpacing(4)
         lay.addLayout(self.pipeline_box)
 
-        new_btn = FPrimaryButton("＋  新建任务")
+        new_btn = FPrimaryButton("+  新建任务")
         new_btn.setObjectName("runBtn")
         new_btn.clicked.connect(self.on_new_task)
         lay.addWidget(new_btn)
@@ -1743,7 +1856,7 @@ class MainWindow(QMainWindow):
         self.task_list.customContextMenuRequested.connect(self.on_task_context_menu)
         lay.addWidget(self.task_list, 1)
 
-        settings_btn = FButton("⚙  设置")
+        settings_btn = FButton("设置")
         settings_btn.setObjectName("settingsBtn")
         settings_btn.clicked.connect(lambda: self.open_settings())
         lay.addWidget(settings_btn)
@@ -1768,12 +1881,12 @@ class MainWindow(QMainWindow):
     def _build_main(self):
         main = QWidget()
         lay = QVBoxLayout(main)
-        lay.setContentsMargins(24, 16, 24, 16)
-        lay.setSpacing(12)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(8)
 
         top = QHBoxLayout()
         self.task_title = QLabel("新任务")
-        self.task_title.setFont(QFont("Microsoft YaHei UI", 15, QFont.Bold))
+        self.task_title.setFont(mono_font(15, bold=True))
         top.addWidget(self.task_title)
         top.addStretch(1)
         sup_lab = QLabel("监工"); sup_lab.setObjectName("sectionLabel")
@@ -1805,15 +1918,16 @@ class MainWindow(QMainWindow):
         holder = QWidget()
         self.msg_layout = QVBoxLayout(holder)
         self.msg_layout.setContentsMargins(0, 4, 0, 4)
-        self.msg_layout.setSpacing(16)
+        self.msg_layout.setSpacing(12)
         self.msg_layout.addStretch(1)
         self.scroll.setWidget(holder)
         lay.addWidget(self.scroll, 1)
 
         # 底部圆角输入框（仿 Codex composer）
         composer = make_card("composer")
+        composer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         clay = QVBoxLayout(composer)
-        clay.setContentsMargins(16, 12, 16, 12)
+        clay.setContentsMargins(12, 8, 12, 12)
         clay.setSpacing(8)
         self.title_edit = FLineEdit()
         self.title_edit.setPlaceholderText("给这个任务起个名字")
@@ -1829,7 +1943,7 @@ class MainWindow(QMainWindow):
             self.tabs = QStackedWidget()
             self.tabs.addWidget(self.brief_edit)
             self.tabs.addWidget(self.accept_edit)
-            seg = SegmentedWidget()
+            seg = style_segmented(SegmentedWidget())
             seg.addItem("brief", "派活单",
                         lambda: self._composer_tab(0))
             seg.addItem("accept", "验收单",
@@ -1841,7 +1955,11 @@ class MainWindow(QMainWindow):
             self.tabs = QTabWidget()
             self.tabs.addTab(self.brief_edit, "派活单")
             self.tabs.addTab(self.accept_edit, "验收单")
-            clay.addWidget(self.tabs)
+            self.tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        # QStackedWidget/QTabWidget 的 sizeHint 会把编辑区撑高；锁定实际高度，
+        # 多余空间留给消息流，composer 只包住自己的内容。
+        self.tabs.setFixedHeight(84 if FLUENT else 116)
+        clay.addWidget(self.tabs)
         btn_row = QHBoxLayout()
         self.hint_label = QLabel()
         hint = self.hint_label
@@ -1881,6 +1999,7 @@ class MainWindow(QMainWindow):
         head_row.addWidget(dot_label(ROLE_COLORS.get(role, TEXT_DIM)))
         head = QLabel(role)
         head.setObjectName("roleName")
+        head.setFont(mono_font(11, bold=True, letter_spacing=0.6))
         head_row.addWidget(head)
         head_row.addStretch(1)
         body = QLabel(text)
@@ -1969,8 +2088,9 @@ class MainWindow(QMainWindow):
             self._pipeline_dots.append(dot)
             row.addWidget(dot)
             role_lab = QLabel(label)
-            role_lab.setObjectName("roleName")
-            role_lab.setFixedWidth(28)
+            role_lab.setObjectName("roleChip")
+            role_lab.setAlignment(Qt.AlignCenter)
+            role_lab.setFixedWidth(38)
             row.addWidget(role_lab)
             name = QLabel(ROLE_SHORT.get(emp_id, emp.get("name") or emp_id or "未配置"))
             name.setStyleSheet(f"color: {TEXT}; font-size: 12px; background: transparent;")
@@ -1982,10 +2102,18 @@ class MainWindow(QMainWindow):
                 tip += f"\n{detail}"
             name.setToolTip(tip)
             row.addWidget(name, 1)
+            health_text = "正常" if ok else ("异常" if ok is False else "未检查")
+            health_color = (GREEN_TEXT if ok else
+                            (RED_TEXT if ok is False else TEXT_DIM))
+            health_lab = QLabel(health_text)
+            health_lab.setStyleSheet(
+                f"color: {health_color}; font-family: {FONT_MONO}; "
+                "font-size: 11px; background: transparent;")
+            row.addWidget(health_lab)
             self.pipeline_box.addLayout(row)
             if idx < len(stations) - 1:
                 link = QLabel("│")
-                link.setStyleSheet(f"color: {BORDER}; font-size: 10px; background: transparent;")
+                link.setStyleSheet(f"color: {BORDER_STRONG}; font-size: 10px; background: transparent;")
                 link.setFixedWidth(14)
                 link.setAlignment(Qt.AlignCenter)
                 self.pipeline_box.addWidget(link)
@@ -2035,10 +2163,14 @@ class MainWindow(QMainWindow):
                 prefix = "★ " if status.get("pinned") else ""
                 suffix = "（已归档）" if status.get("archived") else ""
                 title = QLabel(prefix + (status.get("title") or status["id"]) + suffix)
-                title.setStyleSheet("background: transparent;")
+                title.setStyleSheet(
+                    f"color: {TEXT}; font-size: 13px; background: transparent;")
                 lay.addWidget(title, 1)
                 state = QLabel(STATUS_LABELS.get(status["status"], status["status"]))
-                state.setStyleSheet(f"color: {TEXT_DIM}; font-size: 11px; background: transparent;")
+                state_color = STATUS_COLORS.get(status["status"], TEXT_DIM)
+                state.setStyleSheet(
+                    f"color: {state_color}; font-family: {FONT_MONO}; "
+                    "font-size: 11px; font-weight: bold; background: transparent;")
                 lay.addWidget(state)
                 item.setSizeHint(row.sizeHint())
                 self.task_list.addItem(item)
@@ -2337,7 +2469,9 @@ def apply_dark_palette(app):
     palette.setColor(QPalette.Button, QColor(SURFACE))
     palette.setColor(QPalette.ButtonText, QColor(TEXT))
     palette.setColor(QPalette.PlaceholderText, QColor(TEXT_DIM))
-    palette.setColor(QPalette.Highlight, QColor(ACCENT_SOFT))
+    palette.setColor(QPalette.Highlight, QColor(MUTED))
+    palette.setColor(QPalette.Link, QColor(INFO_TEXT))
+    palette.setColor(QPalette.LinkVisited, QColor(INFO_TEXT))
     palette.setColor(QPalette.HighlightedText, QColor(TEXT))
     palette.setColor(QPalette.ToolTipBase, QColor(SURFACE))
     palette.setColor(QPalette.ToolTipText, QColor(TEXT))
@@ -2348,14 +2482,14 @@ def main():
     app = QApplication(sys.argv)
     apply_dark_palette(app)
     if FLUENT:
-        # Fluent 深色主题 + 低饱和蓝灰主色（与原 accent 一致，不刺眼）
+        # Fluent 深色主题 + 降饱和 run-green 主色（白字对比度达标，不刺眼）
         try:
             setTheme(Theme.DARK)
-            setThemeColor(ACCENT)
+            setThemeColor(ACCENT_STRONG)
         except Exception:  # noqa: BLE001 - 主题设置失败不挡启动
             pass
     app.setStyleSheet(STYLE)
-    app.setFont(QFont("Microsoft YaHei UI", 10))
+    app.setFont(body_font(13))
     window = MainWindow()
     window.show()
     apply_dark_titlebar(window)
