@@ -1,0 +1,601 @@
+"""三 Agent 闭环平台 - 核心引擎（纯 Python 标准库，无 Qt 依赖，可独立测试）
+
+工位（roles: planner/supervisor/executor）与员工（employees）解耦：
+每个工位有一个主员工 + 替补队列。会员到期/额度耗尽时一键换人，
+或监工运行出现登录/额度类错误时自动切替补重试。
+
+安全约定：
+- API Key 只从环境变量读取，绝不写入 config / 日志。
+- 所有子进程都有超时；任务只在自己的任务文件夹内运行。
+- config.json 与 tasks/ 位于 exe（打包后）或 app.py（脚本运行）同目录，
+  首次运行自动生成默认 config.json，exe 本身不依赖任何外部文件。
+"""
+import copy
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+IS_WIN = os.name == "nt"
+
+AUTH_QUOTA_RE = re.compile(
+    r"(auth|login|sign[ -]?in|unauthori[sz]ed|forbidden|\b401\b|\b403\b|quota|"
+    r"rate[ -]?limit|insufficient|expired|membership|登录|授权|额度|会员|到期|余额不足)",
+    re.IGNORECASE,
+)
+
+DEFAULT_CONFIG = {
+    "version": 1,
+    "settings": {
+        "healthTimeoutMs": 15000,
+        "maxRounds": 2,
+        "taskTimeoutMs": 1800000,
+        "tasksDir": "tasks",
+    },
+    "employees": [
+        {
+            "id": "manual",
+            "name": "外部规划（奶娃 / 人工投递派活单）",
+            "type": "manual",
+            "enabled": True,
+            "command": "",
+            "stdinFile": "",
+            "model": "",
+            "effort": "",
+            "healthCheck": "",
+            "expiryDate": "",
+            "notes": "规划工位默认员工：派活单由 Muse（奶娃）或人工写好后投进任务文件夹，平台不调用任何模型。",
+        },
+        {
+            "id": "agy",
+            "name": "反重力 Antigravity (agy CLI)",
+            "type": "cli",
+            "enabled": True,
+            "command": "agy -p {prompt} --effort {effort} --dangerously-skip-permissions --mode auto",
+            "stdinFile": "",
+            "model": "",
+            "effort": "low",
+            "healthCheck": "agy login --status",
+            "expiryDate": "",
+            "notes": "监工默认员工。额度为 Google 家庭组共享，会员到期/额度耗尽时在顶部下拉一键换人。健康检查不要用 agy usage（曾挂起 90 秒以上）。",
+        },
+        {
+            "id": "codebuddy",
+            "name": "WorkBuddy (CodeBuddy CLI)",
+            "type": "cli",
+            "enabled": True,
+            "command": "codebuddy -p -y --model {model} --effort {effort}",
+            "stdinFile": "executor-prompt.txt",
+            "model": "deepseek-v4.1-flash",
+            "effort": "low",
+            "healthCheck": "codebuddy --version",
+            "expiryDate": "",
+            "notes": "执行默认员工。提示词经 stdin 管道传入（PowerShell: Get-Content executor-prompt.txt -Raw | codebuddy ...），已在真机验证。",
+        },
+        {
+            "id": "openai-compat",
+            "name": "OpenAI 兼容 API（未启用）",
+            "type": "api",
+            "enabled": False,
+            "command": "",
+            "stdinFile": "",
+            "model": "deepseek-chat",
+            "effort": "",
+            "healthCheck": "",
+            "expiryDate": "",
+            "baseUrl": "https://api.deepseek.com/v1",
+            "apiKeyEnv": "AGENT_LOOP_API_KEY",
+            "notes": "API 型员工桩：启用前把 enabled 改为 true，并把 Key 放进环境变量 AGENT_LOOP_API_KEY（绝不写进本配置文件）。纯文本进出，适合规划/终审。",
+        },
+    ],
+    "roles": {
+        "planner": {"label": "规划", "employeeId": "manual", "fallback": ["openai-compat"]},
+        "supervisor": {"label": "监工", "employeeId": "agy", "fallback": ["openai-compat"]},
+        "executor": {"label": "执行", "employeeId": "codebuddy", "fallback": []},
+    },
+}
+
+
+def base_dir():
+    """exe 同目录（PyInstaller 打包后）或 engine.py 同目录（脚本运行）。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def default_config_path():
+    env = os.environ.get("AGENT_LOOP_CONFIG")
+    return Path(env) if env else base_dir() / "config.json"
+
+
+def ensure_config(config_path=None):
+    """首次运行生成默认 config.json；已存在则不动。返回路径。"""
+    p = Path(config_path) if config_path else default_config_path()
+    if not p.exists():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        save_config(copy.deepcopy(DEFAULT_CONFIG), p)
+    return p
+
+
+def load_config(config_path=None):
+    p = ensure_config(config_path)
+    cfg = json.loads(p.read_text(encoding="utf-8"))
+    settings = {"maxRounds": 2, "taskTimeoutMs": 30 * 60 * 1000,
+                "healthTimeoutMs": 15000, "tasksDir": "tasks"}
+    settings.update(cfg.get("settings") or {})
+    cfg["settings"] = settings
+    cfg["employees"] = cfg.get("employees") or []
+    cfg["roles"] = cfg.get("roles") or {}
+    return cfg
+
+
+def save_config(cfg, config_path=None):
+    p = Path(config_path) if config_path else default_config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return p
+
+
+def get_employee(cfg, employee_id):
+    for e in cfg.get("employees", []):
+        if e.get("id") == employee_id:
+            return e
+    return None
+
+
+def tasks_root(cfg, config_path=None):
+    env = os.environ.get("AGENT_LOOP_TASKS_DIR")
+    if env:
+        return Path(env).resolve()
+    base = Path(config_path).resolve().parent if config_path else base_dir()
+    d = (cfg.get("settings") or {}).get("tasksDir") or "tasks"
+    p = Path(d)
+    return p if p.is_absolute() else base / p
+
+
+def swap_role(cfg, role, employee_id):
+    """一键换人：把 employee_id 设为某工位主员工，旧主员工自动进替补队列头部。"""
+    r = cfg["roles"].get(role)
+    if r is None:
+        raise ValueError(f"未知工位: {role}（可选 planner/supervisor/executor）")
+    if get_employee(cfg, employee_id) is None:
+        raise ValueError(f"未知员工: {employee_id}")
+    old = r.get("employeeId")
+    r["employeeId"] = employee_id
+    fb = [i for i in (r.get("fallback") or []) if i != employee_id and i != old]
+    r["fallback"] = ([old] + fb) if old and old != employee_id else fb
+    return {"role": role, "from": old, "to": employee_id, "fallback": list(r["fallback"])}
+
+
+def is_auth_quota_error(text):
+    return bool(AUTH_QUOTA_RE.search(str(text or "")))
+
+
+def _kill_tree(proc):
+    try:
+        if IS_WIN:
+            subprocess.run(["taskkill", "/pid", str(proc.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            os.killpg(os.getpgid(proc.pid), 9)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def spawn_with_timeout(command, cwd=None, timeout_ms=None, env=None, on_output=None):
+    """带超时的 shell 子进程。永不因非零退出码抛异常。
+
+    Windows 走 PowerShell（与真机验证过的调用方式一致），其它平台走 sh。
+    超时时整棵进程树杀掉（Windows: taskkill /T /F；POSIX: 进程组 SIGKILL）。
+    """
+    started = time.time()
+    if IS_WIN:
+        argv = ["powershell.exe", "-NoProfile", "-Command", command]
+    else:
+        argv = ["/bin/sh", "-c", command]
+    full_env = dict(os.environ)
+    if env:
+        full_env.update(env)
+    kwargs = dict(
+        cwd=str(cwd) if cwd else None,
+        env=full_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    if IS_WIN:
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(argv, **kwargs)
+    except Exception as err:  # noqa: BLE001 - 与 Node 版一致，spawn 失败也返回结构化结果
+        return {"code": None, "stdout": "", "stderr": str(err), "timedOut": False,
+                "durationMs": 0, "spawnError": str(err)}
+
+    out_parts, err_parts = [], []
+
+    def reader(stream, parts):
+        try:
+            for line in stream:
+                parts.append(line)
+                if on_output:
+                    on_output(line)
+        except Exception:
+            pass
+
+    threads = [
+        threading.Thread(target=reader, args=(proc.stdout, out_parts), daemon=True),
+        threading.Thread(target=reader, args=(proc.stderr, err_parts), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+
+    timed_out = False
+    try:
+        proc.wait(timeout=(timeout_ms / 1000.0) if timeout_ms else None)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_tree(proc)
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            pass
+    for t in threads:
+        t.join(timeout=2)
+    return {
+        "code": proc.returncode,
+        "stdout": "".join(out_parts),
+        "stderr": "".join(err_parts),
+        "timedOut": timed_out,
+        "durationMs": int((time.time() - started) * 1000),
+    }
+
+
+def fill_template(template, employee):
+    """填命令模板占位符。
+
+    {prompt} 不直接拼进命令行（引号/换行在 cmd/PowerShell 里都容易炸），
+    而是通过环境变量 AGENT_LOOP_PROMPT 传入；{cwd} 同理。
+    {model}/{effort} 是简单标识符，直接替换；为空时连同前面的 --model/--effort 一起去掉。
+    """
+    cmd = str(template or "")
+    model = employee.get("model") or ""
+    effort = employee.get("effort") or ""
+    cmd = re.sub(r"--model\s+\{model\}", f"--model {model}" if model else "", cmd)
+    cmd = re.sub(r"--effort\s+\{effort\}", f"--effort {effort}" if effort else "", cmd)
+    cmd = cmd.replace("{model}", model).replace("{effort}", effort)
+    cmd = cmd.replace("{prompt}", "$env:AGENT_LOOP_PROMPT" if IS_WIN else '"$AGENT_LOOP_PROMPT"')
+    cmd = cmd.replace("{cwd}", "$env:AGENT_LOOP_CWD" if IS_WIN else '"$AGENT_LOOP_CWD"')
+    cmd = cmd.replace("{promptFile}", employee.get("stdinFile") or "executor-prompt.txt")
+    return re.sub(r"\s+", " ", cmd).strip()
+
+
+def executor_dispatch_command(employee):
+    """生成「监工在其终端里派活给执行员工」时要跑的那条命令（写进监工提示词）。"""
+    filled = fill_template(employee.get("command"), employee)
+    prompt_file = employee.get("stdinFile") or "executor-prompt.txt"
+    if employee.get("stdinFile"):
+        # 已在真机验证：Get-Content executor-prompt.txt -Raw | codebuddy -p -y ...
+        return (f"Get-Content {prompt_file} -Raw | {filled}" if IS_WIN
+                else f"cat {prompt_file} | {filled}")
+    if "{prompt}" in (employee.get("command") or ""):
+        arg = f"$(Get-Content {prompt_file} -Raw)" if IS_WIN else f'"$(cat {prompt_file})"'
+        return fill_template(employee["command"].replace("{prompt}", arg), employee)
+    return filled
+
+
+def run_api_employee(employee, prompt, timeout_ms=None):
+    key_env = employee.get("apiKeyEnv") or "AGENT_LOOP_API_KEY"
+    key = os.environ.get(key_env)
+    if not key:
+        return {"code": 1, "stdout": "",
+                "stderr": f"Authentication required: 环境变量 {key_env} 未设置（API Key 只从环境变量读）",
+                "timedOut": False, "durationMs": 0}
+    base = str(employee.get("baseUrl") or "").rstrip("/")
+    started = time.time()
+    req = urllib.request.Request(
+        f"{base}/chat/completions",
+        data=json.dumps({
+            "model": employee.get("model"),
+            "messages": [{"role": "user", "content": prompt}],
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=(timeout_ms / 1000.0) if timeout_ms else None) as res:
+            data = json.loads(res.read().decode("utf-8", "replace"))
+        out = ""
+        choices = data.get("choices") or []
+        if choices:
+            out = (choices[0].get("message") or {}).get("content") or ""
+        return {"code": 0, "stdout": out, "stderr": "", "timedOut": False,
+                "durationMs": int((time.time() - started) * 1000)}
+    except urllib.error.HTTPError as err:
+        body = err.read().decode("utf-8", "replace")[:500] if err.fp else ""
+        return {"code": 1, "stdout": "", "stderr": f"API HTTP {err.code}: {body}",
+                "timedOut": False, "durationMs": int((time.time() - started) * 1000)}
+    except Exception as err:  # noqa: BLE001
+        timed_out = isinstance(err, TimeoutError) or "timed out" in str(err).lower()
+        return {"code": 1, "stdout": "",
+                "stderr": "API 请求超时" if timed_out else str(err),
+                "timedOut": timed_out,
+                "durationMs": int((time.time() - started) * 1000)}
+
+
+def run_employee(employee, prompt, cwd=None, timeout_ms=None, on_output=None):
+    """调用一个员工干一轮活。返回 {code, stdout, stderr, timedOut, durationMs, command}"""
+    if employee is None:
+        raise ValueError("员工不存在")
+    if employee.get("enabled") is False:
+        return {"code": 1, "stdout": "", "stderr": f"员工 {employee['id']} 未启用（enabled=false）",
+                "timedOut": False, "durationMs": 0, "command": ""}
+    if employee.get("type") == "manual":
+        return {"code": 1, "stdout": "", "stderr": f"员工 {employee['id']} 是外部/人工员工，平台无法直接调用",
+                "timedOut": False, "durationMs": 0, "command": ""}
+    if employee.get("type") == "api":
+        r = run_api_employee(employee, prompt, timeout_ms=timeout_ms)
+        if on_output and r["stdout"]:
+            on_output(r["stdout"])
+        if on_output and r["stderr"]:
+            on_output(r["stderr"])
+        r["command"] = f"POST {employee.get('baseUrl')}/chat/completions (model={employee.get('model')})"
+        return r
+    # cli 型员工（能自己调工具：读写文件、跑命令）
+    if employee.get("stdinFile") and cwd:
+        Path(cwd, employee["stdinFile"]).write_text(prompt, encoding="utf-8")
+        command = executor_dispatch_command(employee)
+    else:
+        command = fill_template(employee.get("command"), employee)
+    r = spawn_with_timeout(
+        command, cwd=cwd, timeout_ms=timeout_ms,
+        env={"AGENT_LOOP_PROMPT": prompt, "AGENT_LOOP_CWD": str(cwd or "")},
+        on_output=on_output,
+    )
+    r["command"] = command
+    return r
+
+
+def health_check_employee(cfg, employee):
+    timeout_ms = cfg["settings"]["healthTimeoutMs"]
+    if employee.get("type") == "manual":
+        return {"id": employee["id"], "ok": True, "detail": "外部/人工员工，无需检查"}
+    if employee.get("enabled") is False:
+        return {"id": employee["id"], "ok": False, "detail": "未启用（enabled=false）"}
+    if employee.get("type") == "api":
+        key_env = employee.get("apiKeyEnv") or "AGENT_LOOP_API_KEY"
+        has = bool(os.environ.get(key_env))
+        return {"id": employee["id"], "ok": has,
+                "detail": f"环境变量 {key_env} 已设置（未做联网验证）" if has
+                          else f"环境变量 {key_env} 未设置"}
+    if not employee.get("healthCheck"):
+        return {"id": employee["id"], "ok": None, "detail": "未配置健康检查命令"}
+    r = spawn_with_timeout(employee["healthCheck"], timeout_ms=timeout_ms)
+    if r["timedOut"]:
+        return {"id": employee["id"], "ok": False,
+                "detail": f"健康检查超时（>{timeout_ms}ms）: {employee['healthCheck']}"}
+    lines = (r["stdout"] or r["stderr"] or "").strip().splitlines()
+    first = lines[0] if lines else ""
+    return {"id": employee["id"], "ok": r["code"] == 0,
+            "detail": f"exit={r['code']} {first}".strip()}
+
+
+def health_all(cfg):
+    return [health_check_employee(cfg, e) for e in cfg["employees"]]
+
+
+# ---------- 任务 ----------
+
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def slugify(s):
+    slug = re.sub(r"[^a-z0-9一-龥]+", "-", str(s or "task").lower()).strip("-")[:40]
+    return slug or "task"
+
+
+def create_task(cfg, title, brief, acceptance, config_path=None):
+    root = tasks_root(cfg, config_path)
+    root.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    task_id = f"{stamp}-{slugify(title)}"
+    suffix = 2
+    while (root / task_id).exists():
+        task_id = f"{stamp}-{slugify(title)}-{suffix}"
+        suffix += 1
+    d = root / task_id
+    d.mkdir(parents=True)
+    (d / "brief.md").write_text(brief or "", encoding="utf-8")
+    (d / "acceptance.md").write_text(acceptance or "", encoding="utf-8")
+    status = {
+        "id": task_id, "title": title or task_id, "status": "created",
+        "createdAt": _now_iso(), "updatedAt": _now_iso(),
+        "supervisorEmployeeId": None, "executorEmployeeId": None,
+        "attempts": [], "swaps": [], "report": "",
+    }
+    write_status(d, status)
+    (d / "log.txt").write_text(f"[{status['createdAt']}] 任务创建: {status['title']}\n",
+                               encoding="utf-8")
+    return status
+
+
+def write_status(task_dir_path, status):
+    status["updatedAt"] = _now_iso()
+    Path(task_dir_path, "status.json").write_text(
+        json.dumps(status, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def task_dir(cfg, task_id, config_path=None):
+    # 防路径穿越：taskId 只能是单层目录名
+    if re.search(r"[\\/]|\.\.", task_id):
+        raise ValueError(f"非法任务 id: {task_id}")
+    return tasks_root(cfg, config_path) / task_id
+
+
+def get_task(cfg, task_id, config_path=None):
+    d = task_dir(cfg, task_id, config_path)
+    status = json.loads((d / "status.json").read_text(encoding="utf-8"))
+
+    def read(name):
+        try:
+            return (d / name).read_text(encoding="utf-8")
+        except OSError:
+            return ""
+
+    return {"dir": str(d), "status": status, "brief": read("brief.md"),
+            "acceptance": read("acceptance.md"), "log": read("log.txt")}
+
+
+def list_tasks(cfg, config_path=None):
+    root = tasks_root(cfg, config_path)
+    if not root.exists():
+        return []
+    out = []
+    for child in root.iterdir():
+        if not child.is_dir():
+            continue
+        try:
+            out.append(json.loads((child / "status.json").read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+    out.sort(key=lambda s: str(s.get("createdAt")), reverse=True)
+    return out
+
+
+def build_supervisor_prompt(task_dir_path, executor, max_rounds):
+    dispatch = executor_dispatch_command(executor)
+    prompt_file = executor.get("stdinFile") or "executor-prompt.txt"
+    return "\n".join([
+        "You are the SUPERVISOR in a three-agent loop. The planner already wrote brief.md and acceptance.md in the current working directory.",
+        f"Executor employee: {executor.get('name')} ({executor.get('id')}). Your job is only to dispatch and verify - do NOT do the executor's work yourself.",
+        "",
+        "Steps:",
+        "1. Read brief.md and acceptance.md in the current directory.",
+        f"2. Write the executor task (from brief.md, in your own clear wording) into {prompt_file} in the current directory.",
+        f"3. Dispatch the executor by running exactly this command in the current directory: {dispatch}",
+        "   Wait for it to finish. It may take a few minutes.",
+        "4. Verify every acceptance criterion yourself with evidence (read the output files, run the produced code if acceptance.md says so).",
+        f"5. If any criterion fails, append the specific failures to {prompt_file} and dispatch the executor again (maximum {max_rounds} executor runs total), then verify again.",
+        "6. Safety rules: stay inside the current directory; do not delete anything; do not edit the executor output files yourself; do not install anything unless brief.md explicitly says so.",
+        '7. Final report in Simplified Chinese, short: first line must be exactly "PASS" or "FAIL", then how many executor runs were used, then the evidence for each acceptance criterion.',
+        "",
+        f"Task directory: {task_dir_path}",
+    ])
+
+
+def parse_verdict(output):
+    matches = re.findall(r"\b(PASS|FAIL)\b", str(output or ""))
+    return matches[-1].lower() if matches else None
+
+
+def run_task(cfg, task_id, config_path=None, on_log=None):
+    """跑一个任务：监工派活给执行、验收、打回（监工提示词内含最大轮次）。
+
+    监工员工出现登录/额度类错误、超时或未启用时，自动切到替补队列下一位
+    重试，并把换人记录写进 status.json + log.txt。验收 FAIL 是任务结论，
+    不触发换人。
+    """
+    d = task_dir(cfg, task_id, config_path)
+    status = get_task(cfg, task_id, config_path)["status"]
+    log_file = d / "log.txt"
+
+    def log(s):
+        line = s if s.endswith("\n") else s + "\n"
+        with open(log_file, "a", encoding="utf-8") as f:
+            f.write(line)
+        if on_log:
+            on_log(line)
+
+    executor = get_employee(cfg, (cfg["roles"].get("executor") or {}).get("employeeId"))
+    if executor is None:
+        raise ValueError("执行工位没有配置员工")
+    sup_role = cfg["roles"].get("supervisor") or {}
+    candidates = []
+    for cid in [sup_role.get("employeeId")] + list(sup_role.get("fallback") or []):
+        if cid and cid not in candidates:
+            candidates.append(cid)
+
+    status["status"] = "running"
+    status["executorEmployeeId"] = executor["id"]
+    write_status(d, status)
+    log(f"[{_now_iso()}] 开始运行。执行员工={executor['id']}，监工候选={' -> '.join(candidates)}")
+
+    last_error = ""
+    for i, candidate_id in enumerate(candidates):
+        sup = get_employee(cfg, candidate_id)
+        if sup is None:
+            log(f"监工候选 {candidate_id} 不存在，跳过")
+            continue
+        prompt = build_supervisor_prompt(str(d), executor, cfg["settings"]["maxRounds"])
+        (d / "supervisor-prompt.txt").write_text(prompt, encoding="utf-8")
+        attempt = {
+            "supervisor": sup["id"], "executor": executor["id"],
+            "startedAt": _now_iso(), "endedAt": None,
+            "code": None, "verdict": None, "timedOut": False,
+        }
+        status["supervisorEmployeeId"] = sup["id"]
+        write_status(d, status)
+        log(f"--- 监工尝试 {i + 1}/{len(candidates)}: {sup['id']} ({sup.get('name')}) ---")
+
+        r = run_employee(
+            sup, prompt, cwd=str(d), timeout_ms=cfg["settings"]["taskTimeoutMs"],
+            on_output=lambda s: log(s.rstrip("\n")),
+        )
+        attempt["endedAt"] = _now_iso()
+        attempt["code"] = r["code"]
+        attempt["timedOut"] = r["timedOut"]
+        attempt["command"] = r["command"]
+        output = f"{r['stdout']}\n{r['stderr']}"
+        attempt["verdict"] = parse_verdict(output)
+        status["attempts"].append(attempt)
+        status["report"] = output.strip()[-4000:]
+        log(f"--- 监工 {sup['id']} 结束: exit={r['code']} timedOut={r['timedOut']} "
+            f"verdict={attempt['verdict'] or '无'} 耗时={round(r['durationMs'] / 1000)}s ---")
+
+        if r["code"] == 0 and attempt["verdict"] == "pass":
+            status["status"] = "pass"
+            write_status(d, status)
+            log("结果: PASS")
+            return status
+        if r["code"] == 0 and attempt["verdict"] == "fail":
+            status["status"] = "fail"
+            write_status(d, status)
+            log("结果: FAIL（验收不合格，不换人重试）")
+            return status
+
+        last_error = (r["stderr"] or r["stdout"] or "").strip()[-500:]
+        employee_fault = (r["timedOut"] or is_auth_quota_error(output)
+                          or sup.get("enabled") is False or sup.get("type") == "manual")
+        if employee_fault and i < len(candidates) - 1:
+            swap = {
+                "at": _now_iso(), "role": "supervisor",
+                "from": sup["id"], "to": candidates[i + 1],
+                "reason": "监工运行超时" if r["timedOut"] else "监工疑似登录/额度问题",
+            }
+            status["swaps"].append(swap)
+            write_status(d, status)
+            log(f"自动换人: 监工 {swap['from']} -> {swap['to']}（{swap['reason']}）")
+            continue
+        break
+
+    status["status"] = "error"
+    status["report"] = last_error or status.get("report", "")
+    write_status(d, status)
+    log(f"结果: ERROR {last_error}")
+    return status

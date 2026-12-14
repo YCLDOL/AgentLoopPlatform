@@ -1,0 +1,96 @@
+# 三 Agent 闭环平台（原生桌面版）
+
+你当老板，三个工位干活：**规划**写派活单+验收单，**监工**派活给**执行**、验收、不合格打回重干（默认最多 2 轮），最后汇报 PASS/FAIL。
+
+这是原生 Windows 桌面软件：PyQt5 原生控件 + PyInstaller 打包成单个 `AgentLoopPlatform.exe`，双击直接启动，不开网页、不套壳。界面仿 Codex 桌面端布局：左侧深色边栏（新任务 + 任务历史 + 员工健康），右侧顶部工位下拉、中间对话式日志流、底部圆角输入框。
+
+核心设计：**工位固定，员工可换**。反重力会员到期、额度耗尽时，不用改流程——顶部「监工」下拉选另一个员工一键换上；监工运行中出现登录/额度类错误时，平台还会自动切到替补队列里的下一位重试。
+
+员工只有两类：**CLI 型 Agent**（能自己读写文件、跑命令，如反重力 `agy`、WorkBuddy 的 `codebuddy`）和 **API 型员工**（OpenAI 兼容接口，纯文本进出，适合规划/终审）。平台不包含任何本地模型。
+
+## 默认阵容
+
+| 工位 | 主员工 | 替补队列 |
+|---|---|---|
+| 规划 | 外部规划（奶娃/人工把派活单投进任务文件夹） | OpenAI 兼容 API（未启用） |
+| 监工 | 反重力 Antigravity（`agy -p … --effort low --dangerously-skip-permissions --mode auto`） | OpenAI 兼容 API（未启用） |
+| 执行 | WorkBuddy（`Get-Content executor-prompt.txt -Raw \| codebuddy -p -y --model deepseek-v4.1-flash --effort low`） | 无（建议尽快配一位） |
+
+> 替补里的 API 员工默认未启用：启用它（填 baseUrl/模型 + 设置环境变量放 Key）或再加一位 CLI 员工（如 Codex、Claude Code，见下文），自动替补才真正有后备。执行工位目前没有替补，是 MVP 的已知短板。
+
+## 打包成 exe（在 Windows 上）
+
+前提：Python 3.14 + PyQt5 + PyInstaller（本机已装），`agy`、`codebuddy` 已安装并登录。
+
+双击 `build.bat`，或手动：
+
+```bat
+py -m PyInstaller --onefile --windowed --clean --name AgentLoopPlatform app.py
+```
+
+产物是 `dist\AgentLoopPlatform.exe`。把 exe 拷到任意文件夹双击运行即可：首次运行会在 **exe 同目录**自动生成 `config.json`，任务存在同目录 `tasks\` 下，exe 本身不依赖其它文件。备份/迁移就是拷 exe + `config.json` + `tasks\`。
+
+不想打包、直接跑源码：`py app.py`（config/tasks 在 `app.py` 同目录）。
+
+引擎自测（假员工，不耗任何额度）：`py test_engine.py`
+
+## 界面说明
+
+- **左侧边栏**：大「＋ 新任务」按钮、任务历史（状态圆点：绿 PASS / 红 FAIL·出错 / 黄 运行中 / 灰 待运行，点选查看派活单、验收单和完整日志）、员工健康圆点、「工位与员工」入口。
+- **顶部工位下拉**：「监工」「执行」两个 pill 下拉显示当前员工，选另一个即一键换人并保存；旧员工自动进替补队列头部，换错了能换回来。旁边的「健康检查」刷新全部员工状态。
+- **中间日志流**：对话式消息（系统/规划/监工分角色标注），任务运行时实时滚动。
+- **底部输入框**：任务标题 + 「派活单 / 验收单」两个页签，点「运行」创建并开跑。
+- **工位与员工对话框**：员工列表、健康状态、启用开关、命令模板、模型、思考档、健康检查命令、**会员到期日**（自己填，方便提前准备替补）、API 型员工的 baseUrl 与 Key 环境变量名。改完点「保存」。
+
+## 一次任务怎么跑
+
+1. 创建任务 → 生成 `tasks/<id>/`，含 `brief.md`、`acceptance.md`、`status.json`、`log.txt`。
+2. 引擎按执行员工的配置生成派活命令，写进监工提示词（落盘为任务目录里的 `supervisor-prompt.txt`），调用监工员工。提示词经环境变量传入，不拼进命令行，避免 PowerShell 引号问题。
+3. 监工把执行任务写进 `executor-prompt.txt`，在终端里派活给执行员工，逐条验收，不合格打回（轮次上限 `settings.maxRounds`，默认 2）。
+4. 监工最终汇报第一行 PASS/FAIL → 引擎据此定任务状态。
+5. 若监工进程超时、或输出像登录失效/额度耗尽（关键词匹配），引擎自动换替补队列下一位监工重试，换人记录写进 `status.json` 的 `swaps` 和 `log.txt`。验收 FAIL 是任务结论，不触发换人。
+
+## 换人机制
+
+- **手动**：顶部下拉一键换。旧主员工进替补队列头部。
+- **自动**：仅监工工位。触发条件：运行超时，或输出命中登录/授权/额度/会员类关键词，或主员工未启用。逐个尝试替补队列，全部失败才把任务标为出错。
+- **健康检查**：每位员工一条 `healthCheck` 命令（如 `agy login --status`、`codebuddy --version`），带超时（`settings.healthTimeoutMs`，默认 15 秒）。注意不要把 `agy usage` 当健康检查，它曾挂起 90 秒以上。
+
+## 加一位新员工（以 Codex / Claude Code 为例）
+
+在 `config.json` 的 `employees` 里加一条，再到顶部下拉选它（或把它加进某工位的 `fallback`）：
+
+```json
+{
+  "id": "codex",
+  "name": "Codex CLI",
+  "type": "cli",
+  "enabled": true,
+  "command": "codex exec {prompt}",
+  "stdinFile": "",
+  "model": "",
+  "effort": "",
+  "healthCheck": "codex --version",
+  "expiryDate": "",
+  "notes": "命令模板按该 CLI 的无头模式文档填写，接入前先在终端手动验证一次。"
+}
+```
+
+命令模板占位符：`{prompt}` 提示词（引擎经环境变量传入，避免引号/换行问题）、`{model}`、`{effort}`、`{promptFile}`、`{cwd}`。若该 CLI 支持从 stdin 读提示词，把 `stdinFile` 设为 `executor-prompt.txt`，引擎会用管道方式调用（Windows 下即 `Get-Content executor-prompt.txt -Raw | <命令>`，与 WorkBuddy 的已验证方式一致）。`--model {model}` / `--effort {effort}` 在值为空时会自动整段去掉。
+
+API 型员工：`type: "api"`，填 `baseUrl`（OpenAI 兼容，如 `https://api.deepseek.com/v1`）、`model`、`apiKeyEnv`（存 Key 的**环境变量名**），把 `enabled` 改为 `true`，并在系统环境变量里设置该变量。**Key 绝不写进 config.json、代码或日志。**
+
+## 安全边界
+
+- 任务只在自己的 `tasks/<id>/` 目录里跑；监工提示词写死：不删文件、不改执行产出、不出目录、不装东西（派活单明说除外）。
+- 监工/执行都带跳过权限确认的开关（`--dangerously-skip-permissions` / `-y`），这是无人值守自动化的前提，也意味着**派活单的范围就是安全边界**——写清禁区，别把重要目录直接当任务目录。
+- 所有子进程都有超时（任务默认 30 分钟、健康检查默认 15 秒），超时整棵进程树杀掉（Windows 用 `taskkill /T /F`）。
+- 无账号系统、无云端、无自动更新；全部状态是 exe 同目录的 `config.json` + `tasks/` 文件。
+- API Key 只从环境变量读；日志记录命令模板和员工输出，不记录 Key。
+
+## 已知限制（MVP）
+
+- 自动替补只覆盖监工工位；执行员工登录/额度出问题时任务会 FAIL/出错，需要手动在顶部下拉换人后重跑。
+- API 型员工纯文本进出，不能自己派活/改文件：顶替监工时只能做文本审查，真正的派活闭环需要 CLI 型员工。
+- 替补队列顺序、新增员工目前要编辑 `config.json`（界面可改已有员工字段和换主员工）。
+- 文件构成：`app.py` 界面、`engine.py` 引擎（纯标准库、无 Qt 依赖）、`config.default.json` 默认配置参考（首次运行自动生成 `config.json`）、`build.bat` 打包、`test_engine.py` 引擎自测。

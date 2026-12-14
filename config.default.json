@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "settings": {
+    "healthTimeoutMs": 15000,
+    "maxRounds": 2,
+    "taskTimeoutMs": 1800000,
+    "tasksDir": "tasks"
+  },
+  "employees": [
+    {
+      "id": "manual",
+      "name": "外部规划（奶娃 / 人工投递派活单）",
+      "type": "manual",
+      "enabled": true,
+      "command": "",
+      "stdinFile": "",
+      "model": "",
+      "effort": "",
+      "healthCheck": "",
+      "expiryDate": "",
+      "notes": "规划工位默认员工：派活单由 Muse（奶娃）或人工写好后投进任务文件夹，平台不调用任何模型。"
+    },
+    {
+      "id": "agy",
+      "name": "反重力 Antigravity (agy CLI)",
+      "type": "cli",
+      "enabled": true,
+      "command": "agy -p {prompt} --effort {effort} --dangerously-skip-permissions --mode auto",
+      "stdinFile": "",
+      "model": "",
+      "effort": "low",
+      "healthCheck": "agy login --status",
+      "expiryDate": "",
+      "notes": "监工默认员工。额度为 Google 家庭组共享，会员到期/额度耗尽时在顶部下拉一键换人。健康检查不要用 agy usage（曾挂起 90 秒以上）。"
+    },
+    {
+      "id": "codebuddy",
+      "name": "WorkBuddy (CodeBuddy CLI)",
+      "type": "cli",
+      "enabled": true,
+      "command": "codebuddy -p -y --model {model} --effort {effort}",
+      "stdinFile": "executor-prompt.txt",
+      "model": "deepseek-v4.1-flash",
+      "effort": "low",
+      "healthCheck": "codebuddy --version",
+      "expiryDate": "",
+      "notes": "执行默认员工。提示词经 stdin 管道传入（PowerShell: Get-Content executor-prompt.txt -Raw | codebuddy ...），已在真机验证。"
+    },
+    {
+      "id": "openai-compat",
+      "name": "OpenAI 兼容 API（未启用）",
+      "type": "api",
+      "enabled": false,
+      "command": "",
+      "stdinFile": "",
+      "model": "deepseek-chat",
+      "effort": "",
+      "healthCheck": "",
+      "expiryDate": "",
+      "baseUrl": "https://api.deepseek.com/v1",
+      "apiKeyEnv": "AGENT_LOOP_API_KEY",
+      "notes": "API 型员工桩：启用前把 enabled 改为 true，并把 Key 放进环境变量 AGENT_LOOP_API_KEY（绝不写进本配置文件）。纯文本进出，适合规划/终审。"
+    }
+  ],
+  "roles": {
+    "planner": {
+      "label": "规划",
+      "employeeId": "manual",
+      "fallback": [
+        "openai-compat"
+      ]
+    },
+    "supervisor": {
+      "label": "监工",
+      "employeeId": "agy",
+      "fallback": [
+        "openai-compat"
+      ]
+    },
+    "executor": {
+      "label": "执行",
+      "employeeId": "codebuddy",
+      "fallback": []
+    }
+  }
+}

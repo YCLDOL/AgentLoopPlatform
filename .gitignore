@@ -1,0 +1,8 @@
+*.exe
+config.json
+tasks/
+agent-loop-test/
+__pycache__/
+build/
+dist/
+*.spec
