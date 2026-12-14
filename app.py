@@ -2231,6 +2231,7 @@ class MainWindow(QMainWindow):
 
     def refresh_tasks(self, select_id=None):
         self._refreshing = True
+        self.task_list.blockSignals(True)
         try:
             self.task_list.clear()
             for status in engine.list_tasks(self.cfg):
@@ -2264,8 +2265,19 @@ class MainWindow(QMainWindow):
                 if status["id"] == select_id:
                     self.task_list.setCurrentItem(item)
         finally:
+            self.task_list.blockSignals(False)
             self._refreshing = False
             self._tasks_sig = self._tasks_signature()
+
+    def _remove_task_item(self, task_id):
+        self.task_list.blockSignals(True)
+        try:
+            for i in range(self.task_list.count()):
+                if self.task_list.item(i).data(Qt.UserRole) == task_id:
+                    self.task_list.takeItem(i)
+                    break
+        finally:
+            self.task_list.blockSignals(False)
 
     def on_task_selected(self, current, _previous):
         if self._refreshing or current is None or self._running:
@@ -2293,7 +2305,10 @@ class MainWindow(QMainWindow):
             self.refresh_tasks(select_id=task_id)
         elif chosen is act_archive:
             engine.update_task_meta(self.cfg, task_id, archived=not status.get("archived"))
-            self.refresh_tasks()
+            self._remove_task_item(task_id)
+            if self.current_task_id == task_id:
+                self.on_new_task()
+            self._tasks_sig = self._tasks_signature()
         elif chosen is act_rename:
             name, ok = QInputDialog.getText(
                 self, "重命名任务", "新名称：", text=status.get("title") or "")
@@ -2312,9 +2327,10 @@ class MainWindow(QMainWindow):
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if ret == QMessageBox.Yes:
                 engine.delete_task(self.cfg, task_id)
+                self._remove_task_item(task_id)
                 if self.current_task_id == task_id:
                     self.on_new_task()
-                self.refresh_tasks()
+                self._tasks_sig = self._tasks_signature()
 
     def show_task(self, task_id):
         try:
@@ -2345,7 +2361,11 @@ class MainWindow(QMainWindow):
             self.append_message("规划", "派活单 brief.md\n" + task["brief"].strip())
         if task["acceptance"].strip():
             self.append_message("规划", "验收单 acceptance.md\n" + task["acceptance"].strip())
-        for line in task["log"].splitlines():
+        lines = task["log"].splitlines()
+        if len(lines) > 300:
+            self.append_message("系统", f"日志共 {len(lines)} 行，只显示最后 300 行（完整日志在任务文件夹 log.txt）。")
+            lines = lines[-300:]
+        for line in lines:
             self.append_log_line(line)
 
     def on_new_task(self):
