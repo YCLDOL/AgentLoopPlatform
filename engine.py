@@ -41,6 +41,7 @@ DEFAULT_CONFIG = {
         "tasksDir": "tasks",
         "glassEffect": False,
         "quotaPanelCollapsed": False,
+        "sidebarWidth": 264,
     },
     "mcpServers": [],
     "connectors": [

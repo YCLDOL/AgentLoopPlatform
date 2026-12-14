@@ -6,7 +6,8 @@
     "taskTimeoutMs": 1800000,
     "tasksDir": "tasks",
     "glassEffect": false,
-    "quotaPanelCollapsed": false
+    "quotaPanelCollapsed": false,
+    "sidebarWidth": 264
   },
   "mcpServers": [],
   "connectors": [

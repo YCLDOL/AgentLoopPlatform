@@ -9,13 +9,14 @@ import sys
 
 from PyQt5.QtCore import (QEasingCurve, QObject, QPropertyAnimation, Qt,
                           QThread, QTimer, pyqtSignal)
-from PyQt5.QtGui import QFont
+from PyQt5.QtGui import QColor, QFont, QPainter
 from PyQt5.QtWidgets import (
     QAction, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QInputDialog,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
-    QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-    QSpinBox, QStackedWidget, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
+    QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSplitter,
+    QSplitterHandle, QSpinBox, QStackedWidget, QTabWidget, QTextEdit,
+    QVBoxLayout, QWidget,
 )
 
 # ---- PyQt-Fluent-Widgets（可选依赖）----
@@ -192,8 +193,12 @@ def build_style(glass=True):
     return f"""
 QMainWindow, .QWidget {{ background: {main_bg}; color: {TEXT};
     font-family: {FONT}; font-size: 13px; }}
-QFrame#sidebar {{ background: {sidebar_bg}; border: none;
-    border-right: 1px solid {border}; }}
+QFrame#sidebar {{ background: {sidebar_bg}; border: none; }}
+/* 左右分隔手柄：命中区 6px 由 QSplitter handleWidth 控制，
+   视觉只画中间 1px 发丝线（MainSplitterHandle 自绘，悬停变 accent），
+   这里只保证手柄底透明、不露出默认 grip。 */
+QSplitter#mainSplitter {{ background: transparent; border: none; }}
+QSplitter#mainSplitter::handle {{ background: transparent; border: none; }}
 QFrame#sidebar QLabel, QFrame#sidebar .QListWidget {{ background: transparent; }}
 QLabel#appTitle {{ color: {TEXT}; font-size: 16px; font-weight: bold; background: transparent; }}
 QLabel#sectionLabel {{ color: {TEXT_DIM}; font-size: 11px; background: transparent; }}
@@ -1597,6 +1602,45 @@ class QuotaPanel(QFrame):
             self._bar_prev[key] = row_data["share"]
 
 
+class MainSplitterHandle(QSplitterHandle):
+    """左右分隔手柄：命中区 6px，视觉 1px 发丝线，悬停/拖动变 accent。
+
+    不用默认 grip（生硬的凸点），只画一条细线，和扁平深色令牌一致。
+    """
+
+    def __init__(self, orientation, parent=None):
+        super().__init__(orientation, parent)
+        self._hover = False
+        self.setCursor(Qt.SplitHCursor)
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        if self._hover:
+            painter.fillRect(self.rect().center().x(), 0, 2,
+                             self.height(), QColor(ACCENT))
+        else:
+            painter.fillRect(self.rect().center().x(), 0, 1,
+                             self.height(), QColor(BORDER))
+        painter.end()
+
+
+class MainSplitter(QSplitter):
+    """主窗口左右分栏：侧栏（会话管理）↔ 主区（任务进程），可拖动缩放。"""
+
+    def createHandle(self):
+        return MainSplitterHandle(self.orientation(), self)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1622,8 +1666,34 @@ class MainWindow(QMainWindow):
         root = QHBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        root.addWidget(self._build_sidebar())
-        root.addWidget(self._build_main(), 1)
+        # 左右可拖动分栏：交界线左右拉动缩放侧栏/主区，宽度持久化。
+        self.splitter = MainSplitter(Qt.Horizontal)
+        self.splitter.setObjectName("mainSplitter")
+        self.splitter.setHandleWidth(6)  # 命中区宽，视觉仍是 1px 细线
+        self.splitter.setChildrenCollapsible(False)
+        sidebar = self._build_sidebar()
+        main_area = self._build_main()
+        main_area.setMinimumWidth(480)
+        self.splitter.addWidget(sidebar)
+        self.splitter.addWidget(main_area)
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        saved_width = (self.cfg.get("settings") or {}).get("sidebarWidth")
+        try:
+            sidebar_width = int(saved_width)
+        except (TypeError, ValueError):
+            sidebar_width = 264
+        sidebar_width = max(200, min(480, sidebar_width))
+        self._restoring_splitter = True
+        self.splitter.setSizes([sidebar_width, 1180 - sidebar_width])
+        self._restoring_splitter = False
+        # 拖动时防抖落盘，避免 splitterMoved 高频写 config。
+        self._splitter_save_timer = QTimer(self)
+        self._splitter_save_timer.setSingleShot(True)
+        self._splitter_save_timer.setInterval(400)
+        self._splitter_save_timer.timeout.connect(self._save_sidebar_width)
+        self.splitter.splitterMoved.connect(self._on_splitter_moved)
+        root.addWidget(self.splitter)
         self.setCentralWidget(central)
 
         self.refresh_role_combos()
@@ -1643,7 +1713,8 @@ class MainWindow(QMainWindow):
     def _build_sidebar(self):
         side = QFrame()
         side.setObjectName("sidebar")
-        side.setFixedWidth(264)
+        side.setMinimumWidth(200)
+        side.setMaximumWidth(480)
         lay = QVBoxLayout(side)
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(12)
@@ -1677,6 +1748,22 @@ class MainWindow(QMainWindow):
         settings_btn.clicked.connect(lambda: self.open_settings())
         lay.addWidget(settings_btn)
         return side
+
+    def _on_splitter_moved(self, _pos, _index):
+        if getattr(self, "_restoring_splitter", False):
+            return
+        self._splitter_save_timer.start()  # 防抖：停拖 400ms 后落盘
+
+    def _save_sidebar_width(self):
+        width = self.splitter.sizes()[0]
+        width = max(200, min(480, width))
+        settings = self.cfg.setdefault("settings", {})
+        if settings.get("sidebarWidth") != width:
+            settings["sidebarWidth"] = width
+            try:
+                engine.save_config(self.cfg)
+            except Exception:  # noqa: BLE001 - 落盘失败不影响拖动
+                pass
 
     def _build_main(self):
         main = QWidget()
