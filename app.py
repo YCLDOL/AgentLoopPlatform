@@ -4,6 +4,7 @@
 右侧主区（顶部工位 pill 下拉一键换人、中间对话式日志流、底部圆角输入框）。
 纯原生控件，无网页/HTML。打包：build.bat（PyInstaller --onefile --windowed）。
 """
+from functools import lru_cache
 import os
 import sys
 
@@ -220,6 +221,7 @@ FONT = ", ".join(f'"{name}"' for name in BODY_FAMILIES)
 FONT_MONO = ", ".join(f'"{name}"' for name in MONO_FAMILIES)
 
 
+@lru_cache(maxsize=16)
 def body_font(pixel_size=13, bold=False):
     font = QFont()
     font.setFamilies(BODY_FAMILIES)
@@ -228,6 +230,7 @@ def body_font(pixel_size=13, bold=False):
     return font
 
 
+@lru_cache(maxsize=16)
 def mono_font(pixel_size=12, bold=False, letter_spacing=0.0):
     font = QFont()
     font.setFamilies(MONO_FAMILIES)
@@ -248,6 +251,7 @@ STATUS_LABELS = {"pass": "PASS", "fail": "FAIL", "error": "出错",
 ROLE_COLORS = {"系统": TEXT_DIM, "规划": INFO_TEXT, "监工": "#C4B5FD",
                "执行": GREEN_TEXT, "老板": AMBER_TEXT}
 
+@lru_cache(maxsize=2)
 def build_style(glass=True):
     """午夜蓝深色样式表。
 
@@ -434,6 +438,9 @@ class Worker(QObject):
             self.done.emit(result)
         except Exception as err:  # noqa: BLE001
             self.failed.emit(str(err))
+
+
+_BG_THREADS = set()
 
 
 def dot_label(color):
@@ -667,6 +674,9 @@ class SettingsDialog(QDialog):
         self.cfg = window.cfg
         self._thread = None
         self._worker = None
+        self._archived_loaded = False
+        self._data_stats_loaded = False
+        self._data_stats_loading = False
         self.setWindowTitle("设置")
         self.resize(900, 620)
 
@@ -703,7 +713,43 @@ class SettingsDialog(QDialog):
 
     def _on_nav_changed(self, index):
         self.stack.setCurrentIndex(index)
+        page_name = self.PAGES[index] if 0 <= index < len(self.PAGES) else ""
+        if page_name == "已归档会话" and not self._archived_loaded:
+            self._archived_loaded = True
+            self._refresh_archived()
+        elif page_name == "数据管理" and not self._data_stats_loaded:
+            self._data_stats_loaded = True
+            self._refresh_data_stats()
         fade_in(self.stack.currentWidget(), duration=160, start=0.4)
+
+    def _run_bg(self, fn, on_done, on_fail):
+        thread = QThread()
+        worker = Worker(fn)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+
+        def _safe_done(res):
+            if self.isVisible():
+                on_done(res)
+
+        def _safe_fail(err):
+            if self.isVisible():
+                on_fail(err)
+
+        worker.done.connect(_safe_done)
+        worker.failed.connect(_safe_fail)
+        worker.done.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        pair = (thread, worker)
+        _BG_THREADS.add(pair)
+
+        def _cleanup():
+            _BG_THREADS.discard(pair)
+            worker.deleteLater()
+            thread.deleteLater()
+
+        thread.finished.connect(_cleanup)
+        thread.start()
 
     # ---- 通用 ----
     def _page_general(self):
@@ -863,7 +909,6 @@ class SettingsDialog(QDialog):
             row.addWidget(btn)
         row.addStretch(1)
         lay.addLayout(row)
-        self._refresh_archived()
         return page
 
     def _refresh_archived(self):
@@ -1182,15 +1227,28 @@ class SettingsDialog(QDialog):
         lay.addWidget(_dim_label("配置导出包含员工/MCP/连接器/浏览器等全部设置；"
                                  "API Key 不在配置里（只存环境变量名），可放心备份。"))
         lay.addStretch(1)
-        self._refresh_data_stats()
+        self.data_stats_label.setText("正在统计目录占用…")
         return page
 
     def _refresh_data_stats(self):
-        stats = engine.data_stats(self.cfg)
-        self.data_stats_label.setText(
-            f"任务目录：{stats['tasksDir']}\n"
-            f"会话总数 {stats['total']}（活跃 {stats['active']} · 已归档 {stats['archived']}）"
-            f" · 占用 {stats['sizeMB']} MB")
+        if self._data_stats_loading:
+            return
+        self._data_stats_loading = True
+        self.data_stats_label.setText("正在统计目录占用…")
+        cfg = self.cfg
+
+        def done(stats):
+            self._data_stats_loading = False
+            self.data_stats_label.setText(
+                f"任务目录：{stats['tasksDir']}\n"
+                f"会话总数 {stats['total']}（活跃 {stats['active']} · 已归档 {stats['archived']}）"
+                f" · 占用 {stats['sizeMB']} MB")
+
+        def fail(err):
+            self._data_stats_loading = False
+            self.data_stats_label.setText(f"统计失败：{err}")
+
+        self._run_bg(lambda _log: engine.data_stats(cfg), done, fail)
 
     def _data_open_folder(self):
         root = engine.tasks_root(self.cfg)
@@ -1205,22 +1263,33 @@ class SettingsDialog(QDialog):
             self, "导出全部任务", "agent-loop-tasks.zip", "Zip 文件 (*.zip)")
         if not path:
             return
-        count = engine.export_tasks_zip(self.cfg, path)
-        QMessageBox.information(self, "导出完成", f"已导出 {count} 个文件到 {path}")
+        self.data_stats_label.setText("正在导出任务到 zip…")
+        cfg = self.cfg
+
+        def done(count):
+            self._refresh_data_stats()
+            QMessageBox.information(self, "导出完成", f"已导出 {count} 个文件到 {path}")
+
+        def fail(err):
+            self._refresh_data_stats()
+            QMessageBox.warning(self, "导出失败", f"导出失败：{err}")
+
+        self._run_bg(lambda _log: engine.export_tasks_zip(cfg, path), done, fail)
 
     def _data_clear_archived(self):
-        stats = engine.data_stats(self.cfg)
-        if stats["archived"] == 0:
+        archived_count = sum(1 for t in engine.list_tasks(self.cfg) if t.get("archived"))
+        if archived_count == 0:
             QMessageBox.information(self, "清空已归档", "没有已归档会话。")
             return
         ret = QMessageBox.question(
             self, "清空已归档会话",
-            f"确定删除全部 {stats['archived']} 个已归档会话吗？不可恢复。",
+            f"确定删除全部 {archived_count} 个已归档会话吗？不可恢复。",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if ret == QMessageBox.Yes:
             n = engine.clear_archived(self.cfg)
             self._refresh_data_stats()
-            self._refresh_archived()
+            if self._archived_loaded:
+                self._refresh_archived()
             self.window.refresh_tasks()
             QMessageBox.information(self, "已清空", f"已删除 {n} 个已归档会话。")
 
@@ -1399,6 +1468,8 @@ class QuotaPanel(QFrame):
         self._updated_at = ""
         self._bar_prev = {}      # 额度条上次值，刷新时从旧值滑到新值
         self._collapse_anim = None
+        self._quota_dirty = True
+        self._overview_dirty = True
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 8, 12, 12)
@@ -1461,8 +1532,16 @@ class QuotaPanel(QFrame):
         self.select_tab(1)  # 默认模型配额
         collapsed = (window.cfg.get("settings") or {}).get("quotaPanelCollapsed") is True
         self._apply_collapsed(collapsed)
-        self._render_quota()
-        self._render_overview()
+        if not collapsed:
+            self._ensure_tab_rendered(1)
+
+    def _ensure_tab_rendered(self, index):
+        if index == 1 and self._quota_dirty:
+            self._quota_dirty = False
+            self._render_quota()
+        elif index == 0 and self._overview_dirty:
+            self._overview_dirty = False
+            self._render_overview()
 
     # ---------- 折叠 / 页签 ----------
     def _apply_collapsed(self, collapsed, animate=False):
@@ -1482,6 +1561,7 @@ class QuotaPanel(QFrame):
             anim.setEasingCurve(QEasingCurve.OutCubic)
             anim.finished.connect(lambda: self.body.setVisible(False))
         else:
+            self._ensure_tab_rendered(self.body.currentIndex())
             self.body.setVisible(True)
             self.body.setMaximumHeight(0)
             target = self.body.sizeHint().height()
@@ -1522,6 +1602,7 @@ class QuotaPanel(QFrame):
             except Exception:  # noqa: BLE001
                 pass
         if self.body.isVisible():
+            self._ensure_tab_rendered(index)
             fade_in(self.body, duration=180, start=0.35)
 
     # ---------- 数据入口 ----------
@@ -1546,11 +1627,15 @@ class QuotaPanel(QFrame):
                     f"刷新失败 · 显示 {self._updated_at or '上次'} 的数据")
             else:
                 self.status_label.setText("刷新失败")
-        self._render_quota()
-        self._render_overview()
+        self._quota_dirty = True
+        self._overview_dirty = True
+        if self.body.isVisible():
+            self._ensure_tab_rendered(self.body.currentIndex())
 
     def refresh_workbuddy(self):
-        self._render_quota()
+        self._quota_dirty = True
+        if self.body.isVisible() and self.body.currentIndex() == 1:
+            self._ensure_tab_rendered(1)
 
     # ---------- 模型配额页 ----------
     def _workbuddy_card(self):
@@ -1769,10 +1854,19 @@ class MainWindow(QMainWindow):
         self._quota_worker = None
         self._quota_refreshing = False
         self._bulk_messages = 0   # >0 时批量加载消息，不逐条淡入
+        self._msg_last_role = None
+        self._msg_last_body = None
+        self._msg_last_lines = 0
+        self._pending_logs = []
+        self._log_flush_timer = QTimer(self)
+        self._log_flush_timer.setSingleShot(True)
+        self._log_flush_timer.setInterval(50)
+        self._log_flush_timer.timeout.connect(self._flush_pending_logs)
         self._tasks_sig = None    # tasks 目录签名，外部变更轮询用
         self._viewed_task_sig = None  # 当前查看任务 status/log 签名
         self._pipeline_dots = []  # 流水线健康点，运行时脉冲
         self._pulse_on = False
+        self._applied_glass = None
 
         self.setWindowTitle("三 Agent 闭环平台")
         self.resize(1180, 760)
@@ -1813,16 +1907,18 @@ class MainWindow(QMainWindow):
 
         self.refresh_role_combos()
         self.refresh_tasks()
-        self.refresh_health()
         self.apply_glass_effect()
         self.on_new_task()
-        self.refresh_quota()
+        # 后台健康检查与额度刷新延后到首帧渲染后发起，让主窗口秒开。
+        QTimer.singleShot(50, self.refresh_health)
+        QTimer.singleShot(80, self.refresh_quota)
         self._quota_timer = QTimer(self)
         self._quota_timer.timeout.connect(self.refresh_quota)
         self._quota_timer.start(10 * 60 * 1000)  # 每 10 分钟自动刷新额度
         self._pulse_timer = QTimer(self)
+        self._pulse_timer.setInterval(650)
         self._pulse_timer.timeout.connect(self._pulse_dots)
-        self._pulse_timer.start(650)  # 健康点脉冲（仅运行中变淡）
+        # 仅在任务运行时启停脉冲定时器，空闲零重绘开销。
         # 外部（SSH/引擎/另一进程）新建或运行任务时，侧栏自动跟上，
         # 不用重启 GUI。签名不变不重建，避免闪烁。
         self._tasks_poll_timer = QTimer(self)
@@ -1929,6 +2025,7 @@ class MainWindow(QMainWindow):
         # 同 _page_scroll：无选择器样式表会级联子控件，禁止在这里写；
         # 透明走全局 QSS 的 QScrollArea 规则。
         holder = QWidget()
+        self._msg_holder = holder
         self.msg_layout = QVBoxLayout(holder)
         self.msg_layout.setContentsMargins(0, 4, 0, 4)
         self.msg_layout.setSpacing(12)
@@ -1992,16 +2089,55 @@ class MainWindow(QMainWindow):
         fade_in(self.tabs.currentWidget(), duration=160, start=0.4)
 
     # ---------- 消息流 ----------
-    def clear_messages(self):
-        while self.msg_layout.count() > 1:
-            item = self.msg_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+    _MAX_MSG_BLOCKS = 200
+    _MAX_MERGED_LINES = 40
 
-    def append_message(self, role, text):
+    def clear_messages(self):
+        self._pending_logs.clear()
+        self._log_flush_timer.stop()
+        self._msg_last_role = None
+        self._msg_last_body = None
+        self._msg_last_lines = 0
+        holder = getattr(self, "_msg_holder", None)
+        toggle_updates = holder is not None and not self._bulk_messages
+        if toggle_updates:
+            holder.setUpdatesEnabled(False)
+        try:
+            while self.msg_layout.count() > 1:
+                item = self.msg_layout.takeAt(0)
+                if item.widget():
+                    item.widget().deleteLater()
+        finally:
+            if toggle_updates:
+                holder.setUpdatesEnabled(True)
+
+    def _trim_messages(self):
+        """限制消息气泡总数，防止长任务无限累积 Widget 拖慢布局。"""
+        excess = (self.msg_layout.count() - 1) - self._MAX_MSG_BLOCKS
+        while excess > 0:
+            item = self.msg_layout.takeAt(0)
+            if item and item.widget():
+                item.widget().deleteLater()
+            excess -= 1
+
+    def _scroll_messages_to_bottom(self):
+        bar = self.scroll.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def append_message(self, role, text, merge=False):
         text = (text or "").rstrip()
         if not text:
             return
+        if (merge and self._msg_last_role == role
+                and self._msg_last_body is not None
+                and self._msg_last_lines < self._MAX_MERGED_LINES):
+            new_lines = text.count("\n") + 1
+            if self._msg_last_lines + new_lines <= self._MAX_MERGED_LINES:
+                self._msg_last_body.setText(self._msg_last_body.text() + "\n" + text)
+                self._msg_last_lines += new_lines
+                if not self._bulk_messages:
+                    self._scroll_messages_to_bottom()
+                return
         frame = QFrame()
         frame.setObjectName("msg")
         lay = QVBoxLayout(frame)
@@ -2023,20 +2159,59 @@ class MainWindow(QMainWindow):
         lay.addLayout(head_row)
         lay.addWidget(body)
         self.msg_layout.insertWidget(self.msg_layout.count() - 1, frame)
-        if not self._bulk_messages:
+        self._msg_last_role = role if merge else None
+        self._msg_last_body = body if merge else None
+        self._msg_last_lines = (text.count("\n") + 1) if merge else 0
+        self._trim_messages()
+        if not self._bulk_messages and not merge:
             fade_in(frame, duration=180)
-        bar = self.scroll.verticalScrollBar()
-        bar.setValue(bar.maximum())
+        if not self._bulk_messages:
+            self._scroll_messages_to_bottom()
+
+    @staticmethod
+    def _classify_log_line(line):
+        if (line.startswith("---") or line.startswith("[")
+                or line.startswith("结果:") or line.startswith("自动换人")):
+            return "系统"
+        return "监工"
 
     def append_log_line(self, line):
         line = line.rstrip("\n")
         if not line.strip():
             return
-        if line.startswith("---") or line.startswith("[") or line.startswith("结果:") \
-                or line.startswith("自动换人"):
-            self.append_message("系统", line)
-        else:
-            self.append_message("监工", line)
+        if self._bulk_messages:
+            self.append_message(self._classify_log_line(line), line, merge=True)
+            return
+        # 实时日志流走 50ms 批处理，避免高频子进程输出轰炸主线程。
+        self._pending_logs.append(line)
+        if not self._log_flush_timer.isActive():
+            self._log_flush_timer.start()
+
+    def _flush_pending_logs(self):
+        if not self._pending_logs:
+            return
+        batch = self._pending_logs
+        self._pending_logs = []
+        # 合并相邻同角色行，一次批量写入 UI
+        grouped = []
+        for line in batch:
+            role = self._classify_log_line(line)
+            if grouped and grouped[-1][0] == role and len(grouped[-1][1]) < self._MAX_MERGED_LINES:
+                grouped[-1][1].append(line)
+            else:
+                grouped.append((role, [line]))
+        holder = getattr(self, "_msg_holder", None)
+        if holder is not None:
+            holder.setUpdatesEnabled(False)
+        self._bulk_messages += 1
+        try:
+            for role, lines in grouped:
+                self.append_message(role, "\n".join(lines), merge=True)
+        finally:
+            self._bulk_messages -= 1
+            if holder is not None:
+                holder.setUpdatesEnabled(True)
+        self._scroll_messages_to_bottom()
 
     # ---------- 工位 / 换人 ----------
     def _fill_combo(self, combo, role):
@@ -2131,14 +2306,31 @@ class MainWindow(QMainWindow):
                 link.setAlignment(Qt.AlignCenter)
                 self.pipeline_box.addWidget(link)
 
-    def _pulse_dots(self):
-        """任务运行中健康点呼吸脉冲；停跑恢复常亮。"""
-        self._pulse_on = not self._pulse_on
+    def _set_pulse_active(self, active):
+        if active:
+            self._pulse_on = False
+            if not self._pulse_timer.isActive():
+                self._pulse_timer.start()
+        else:
+            if self._pulse_timer.isActive():
+                self._pulse_timer.stop()
+            self._pulse_on = False
+            self._apply_dot_pulse(dim=False)
+
+    def _apply_dot_pulse(self, dim):
+        alpha = "55" if dim else ""
         for dot in self._pipeline_dots:
             color = dot.property("dotColor") or GRAY
-            alpha = "55" if (self._running and self._pulse_on) else ""
             dot.setStyleSheet(
                 f"color: {color}{alpha}; font-size: 10px; background: transparent;")
+
+    def _pulse_dots(self):
+        """任务运行中健康点呼吸脉冲；停跑恢复常亮。"""
+        if not self._running:
+            self._set_pulse_active(False)
+            return
+        self._pulse_on = not self._pulse_on
+        self._apply_dot_pulse(dim=self._pulse_on)
 
     def refresh_health(self):
         if self._thread is not None:
@@ -2156,6 +2348,26 @@ class MainWindow(QMainWindow):
             self.quota_panel.refresh_workbuddy()
 
     # ---------- 任务 ----------
+    @staticmethod
+    def _single_dir_signature(dir_path, name):
+        entry = [name]
+        for fname in ("status.json", "log.txt"):
+            try:
+                st = os.stat(os.path.join(dir_path, fname))
+                entry.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                entry.append(None)
+        return tuple(entry)
+
+    def _single_task_signature(self, task_id):
+        try:
+            d = engine.task_dir(self.cfg, task_id)
+            if not d.is_dir():
+                return None
+            return self._single_dir_signature(str(d), task_id)
+        except (OSError, ValueError):
+            return None
+
     def _tasks_signature(self):
         """tasks 目录签名：每个任务的 status/log 修改时间与大小。
 
@@ -2167,17 +2379,11 @@ class MainWindow(QMainWindow):
             if not root.exists():
                 return ()
             sig = []
-            for child in sorted(root.iterdir(), key=lambda p: p.name):
-                if not child.is_dir():
-                    continue
-                entry = [child.name]
-                for name in ("status.json", "log.txt"):
-                    try:
-                        st = (child / name).stat()
-                        entry.append((st.st_mtime_ns, st.st_size))
-                    except OSError:
-                        entry.append(None)
-                sig.append(tuple(entry))
+            with os.scandir(root) as it:
+                dirs = [e for e in it if e.is_dir(follow_symlinks=False)]
+            dirs.sort(key=lambda e: e.name)
+            for child in dirs:
+                sig.append(self._single_dir_signature(child.path, child.name))
             return tuple(sig)
         except OSError:
             return None
@@ -2204,7 +2410,7 @@ class MainWindow(QMainWindow):
             self.current_task_id is not None and not self._running
             and self._task_signature(sig, self.current_task_id)
             != self._viewed_task_sig)
-        self.refresh_tasks(select_id=selected_id)
+        self.refresh_tasks(select_id=selected_id, known_sig=sig)
         list_bar.setValue(list_scroll)
         if viewed_changed and self._task_signature(sig, self.current_task_id) is None:
             # 当前任务被外部删除：只提示一次，不反复刷错误、不动 composer。
@@ -2229,9 +2435,10 @@ class MainWindow(QMainWindow):
                 return entry
         return None
 
-    def refresh_tasks(self, select_id=None):
+    def refresh_tasks(self, select_id=None, known_sig=None):
         self._refreshing = True
         self.task_list.blockSignals(True)
+        self.task_list.setUpdatesEnabled(False)
         try:
             self.task_list.clear()
             for status in engine.list_tasks(self.cfg):
@@ -2265,9 +2472,10 @@ class MainWindow(QMainWindow):
                 if status["id"] == select_id:
                     self.task_list.setCurrentItem(item)
         finally:
+            self.task_list.setUpdatesEnabled(True)
             self.task_list.blockSignals(False)
             self._refreshing = False
-            self._tasks_sig = self._tasks_signature()
+            self._tasks_sig = known_sig if known_sig is not None else self._tasks_signature()
 
     def _remove_task_item(self, task_id):
         self.task_list.blockSignals(True)
@@ -2341,18 +2549,23 @@ class MainWindow(QMainWindow):
 
     def show_task(self, task_id):
         try:
-            task = engine.get_task(self.cfg, task_id)
+            task = engine.get_task(self.cfg, task_id, max_log_bytes=256 * 1024)
         except Exception as err:  # noqa: BLE001
             self.append_message("系统", f"读取任务失败: {err}")
             return
         self.current_task_id = task_id
-        self._viewed_task_sig = self._task_signature(
-            self._tasks_signature(), task_id)
+        self._viewed_task_sig = self._single_task_signature(task_id)
+        holder = getattr(self, "_msg_holder", None)
+        if holder is not None:
+            holder.setUpdatesEnabled(False)
         self._bulk_messages += 1
         try:
             self._show_task_body(task_id, task)
         finally:
             self._bulk_messages -= 1
+            if holder is not None:
+                holder.setUpdatesEnabled(True)
+        self._scroll_messages_to_bottom()
 
     def _show_task_body(self, task_id, task):
         status = task["status"]
@@ -2369,7 +2582,11 @@ class MainWindow(QMainWindow):
         if task["acceptance"].strip():
             self.append_message("规划", "验收单 acceptance.md\n" + task["acceptance"].strip())
         lines = task["log"].splitlines()
-        if len(lines) > 300:
+        if task.get("logTruncated"):
+            self.append_message("系统", "日志文件较大，只显示末尾部分（完整日志在任务文件夹 log.txt）。")
+            if len(lines) > 300:
+                lines = lines[-300:]
+        elif len(lines) > 300:
             self.append_message("系统", f"日志共 {len(lines)} 行，只显示最后 300 行（完整日志在任务文件夹 log.txt）。")
             lines = lines[-300:]
         for line in lines:
@@ -2411,6 +2628,7 @@ class MainWindow(QMainWindow):
 
     def _run_task(self, task_id):
         self._running = True
+        self._set_pulse_active(True)
         self.run_btn.setEnabled(False)
         self.run_btn.setText("运行中…")
         self.sup_combo.setEnabled(False)
@@ -2423,7 +2641,9 @@ class MainWindow(QMainWindow):
             on_fail=lambda e: self._run_failed(task_id, e))
 
     def _run_done(self, task_id, status):
+        self._flush_pending_logs()
         self._running = False
+        self._set_pulse_active(False)
         self.run_btn.setEnabled(True)
         self.run_btn.setText("运行")
         self.sup_combo.setEnabled(True)
@@ -2438,7 +2658,9 @@ class MainWindow(QMainWindow):
             + (f" · 自动换人 {swaps} 次" if swaps else "") + "）")
 
     def _run_failed(self, task_id, err):
+        self._flush_pending_logs()
         self._running = False
+        self._set_pulse_active(False)
         self.run_btn.setEnabled(True)
         self.run_btn.setText("运行")
         self.sup_combo.setEnabled(True)
@@ -2513,7 +2735,6 @@ class MainWindow(QMainWindow):
         dialog.exec_()
         self.refresh_role_combos()
         self.refresh_tasks()
-        self.refresh_health_dots()
         self.apply_glass_effect()
         if hasattr(self, "quota_panel"):
             self.quota_panel.refresh_workbuddy()
@@ -2523,11 +2744,14 @@ class MainWindow(QMainWindow):
 
     def apply_glass_effect(self):
         """按 settings.glassEffect 重刷全局样式表 + DWM 背景，切换即时生效。"""
-        app = QApplication.instance()
-        if app is not None:
-            app.setStyleSheet(build_style(self.glass_enabled()))
-        apply_dark_titlebar(self)
-        apply_glass_backdrop(self, self.glass_enabled())
+        glass = self.glass_enabled()
+        if self._applied_glass != glass:
+            self._applied_glass = glass
+            app = QApplication.instance()
+            if app is not None:
+                app.setStyleSheet(build_style(glass))
+            apply_dark_titlebar(self)
+            apply_glass_backdrop(self, glass)
         if hasattr(self, "hint_label"):
             rounds = (self.cfg.get("settings") or {}).get("maxRounds") or 2
             self.hint_label.setText(
@@ -2604,7 +2828,6 @@ def main():
             setThemeColor(ACCENT_STRONG)
         except Exception:  # noqa: BLE001 - 主题设置失败不挡启动
             pass
-    app.setStyleSheet(STYLE)
     app.setFont(body_font(13))
     try:
         from pathlib import Path as _P

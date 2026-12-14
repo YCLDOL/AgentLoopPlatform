@@ -11,6 +11,7 @@
   首次运行自动生成默认 config.json，exe 本身不依赖任何外部文件。
 """
 import copy
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -25,6 +26,16 @@ from pathlib import Path
 
 IS_WIN = os.name == "nt"
 APP_VERSION = "1.1.0"
+
+_RE_MODEL_FLAG = re.compile(r"--model\s+\{model\}")
+_RE_EFFORT_FLAG = re.compile(r"--effort\s+\{effort\}")
+_RE_MULTI_SPACE = re.compile(r"\s+")
+_RE_TASK_ID_BAD = re.compile(r"[\\/]|\.\.")
+_RE_SLUG_BAD = re.compile(r"[^a-z0-9一-龥]+")
+_RE_VERDICT = re.compile(r"\b(PASS|FAIL)\b")
+
+_ROLLUP_CACHE_LOCK = threading.Lock()
+_ROLLUP_CACHE = {"key": None, "result": None}
 
 AUTH_QUOTA_RE = re.compile(
     r"(auth|login|sign[ -]?in|unauthori[sz]ed|forbidden|\b401\b|\b403\b|quota|"
@@ -365,13 +376,13 @@ def fill_template(template, employee):
     cmd = str(template or "")
     model = employee.get("model") or ""
     effort = employee.get("effort") or ""
-    cmd = re.sub(r"--model\s+\{model\}", f"--model {model}" if model else "", cmd)
-    cmd = re.sub(r"--effort\s+\{effort\}", f"--effort {effort}" if effort else "", cmd)
+    cmd = _RE_MODEL_FLAG.sub(f"--model {model}" if model else "", cmd)
+    cmd = _RE_EFFORT_FLAG.sub(f"--effort {effort}" if effort else "", cmd)
     cmd = cmd.replace("{model}", model).replace("{effort}", effort)
     cmd = cmd.replace("{prompt}", "$env:AGENT_LOOP_PROMPT" if IS_WIN else '"$AGENT_LOOP_PROMPT"')
     cmd = cmd.replace("{cwd}", "$env:AGENT_LOOP_CWD" if IS_WIN else '"$AGENT_LOOP_CWD"')
     cmd = cmd.replace("{promptFile}", employee.get("stdinFile") or "executor-prompt.txt")
-    return re.sub(r"\s+", " ", cmd).strip()
+    return _RE_MULTI_SPACE.sub(" ", cmd).strip()
 
 
 def executor_dispatch_command(employee):
@@ -485,7 +496,12 @@ def health_check_employee(cfg, employee):
 
 
 def health_all(cfg):
-    return [health_check_employee(cfg, e) for e in cfg["employees"]]
+    employees = cfg.get("employees") or []
+    if len(employees) <= 1:
+        return [health_check_employee(cfg, e) for e in employees]
+    max_workers = min(len(employees), 6)
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        return list(pool.map(lambda e: health_check_employee(cfg, e), employees))
 
 
 
@@ -577,6 +593,14 @@ def parse_usage_rollup(path=None):
     }
     p = Path(path) if path else default_usage_rollup_path()
     try:
+        st = p.stat()
+        cache_key = (str(p.resolve()), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return result
+    with _ROLLUP_CACHE_LOCK:
+        if _ROLLUP_CACHE["key"] == cache_key and _ROLLUP_CACHE["result"] is not None:
+            return copy.deepcopy(_ROLLUP_CACHE["result"])
+    try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return result
@@ -639,6 +663,9 @@ def parse_usage_rollup(path=None):
         for key in ("inputTokens", "outputTokens", "cacheReadTokens", "totalTokens"):
             row[key] = int(row[key])
     result["available"] = result["sessions"] > 0
+    with _ROLLUP_CACHE_LOCK:
+        _ROLLUP_CACHE["key"] = cache_key
+        _ROLLUP_CACHE["result"] = copy.deepcopy(result)
     return result
 
 
@@ -745,17 +772,31 @@ def run_connector_check(connector, timeout_ms=10000):
             "code": r["code"], "timedOut": r["timedOut"]}
 
 
+def _dir_size_bytes(root_path):
+    """使用 os.scandir 递归计算目录字节数（Windows 下零额外 stat 系统调用）。"""
+    total = 0
+    stack = [str(root_path)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
 def data_stats(cfg, config_path=None):
     root = tasks_root(cfg, config_path)
     tasks = list_tasks(cfg, config_path)
-    size = 0
-    if root.exists():
-        for f in root.rglob("*"):
-            try:
-                if f.is_file():
-                    size += f.stat().st_size
-            except OSError:
-                continue
+    size = _dir_size_bytes(root) if root.exists() else 0
     archived = sum(1 for t in tasks if t.get("archived"))
     return {"tasksDir": str(root), "total": len(tasks), "archived": archived,
             "active": len(tasks) - archived, "sizeBytes": size,
@@ -795,7 +836,7 @@ def _now_iso():
 
 
 def slugify(s):
-    slug = re.sub(r"[^a-z0-9一-龥]+", "-", str(s or "task").lower()).strip("-")[:40]
+    slug = _RE_SLUG_BAD.sub("-", str(s or "task").lower()).strip("-")[:40]
     return slug or "task"
 
 
@@ -833,23 +874,55 @@ def write_status(task_dir_path, status):
 
 def task_dir(cfg, task_id, config_path=None):
     # 防路径穿越：taskId 只能是单层目录名
-    if re.search(r"[\\/]|\.\.", task_id):
+    if _RE_TASK_ID_BAD.search(task_id):
         raise ValueError(f"非法任务 id: {task_id}")
     return tasks_root(cfg, config_path) / task_id
 
 
-def get_task(cfg, task_id, config_path=None):
+def _read_tail_text(path, max_bytes):
+    """大日志文件按字节上限从尾部读取，避免把几十 MB 日志全量载入内存。"""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return "", False
+    if size <= max_bytes:
+        try:
+            return path.read_text(encoding="utf-8", errors="replace"), False
+        except OSError:
+            return "", False
+    try:
+        with open(path, "rb") as f:
+            f.seek(size - max_bytes)
+            raw = f.read()
+        # 丢弃可能被截断的第一行残片
+        nl = raw.find(b"\n")
+        if nl != -1:
+            raw = raw[nl + 1:]
+        return raw.decode("utf-8", errors="replace"), True
+    except OSError:
+        return "", False
+
+
+def get_task(cfg, task_id, config_path=None, max_log_bytes=None):
     d = task_dir(cfg, task_id, config_path)
     status = json.loads((d / "status.json").read_text(encoding="utf-8"))
 
     def read(name):
         try:
-            return (d / name).read_text(encoding="utf-8")
+            return (d / name).read_text(encoding="utf-8", errors="replace")
         except OSError:
             return ""
 
-    return {"dir": str(d), "status": status, "brief": read("brief.md"),
-            "acceptance": read("acceptance.md"), "log": read("log.txt")}
+    if max_log_bytes is not None:
+        log_text, log_truncated = _read_tail_text(d / "log.txt", max_log_bytes)
+    else:
+        log_text, log_truncated = read("log.txt"), False
+
+    res = {"dir": str(d), "status": status, "brief": read("brief.md"),
+           "acceptance": read("acceptance.md"), "log": log_text}
+    if max_log_bytes is not None:
+        res["logTruncated"] = log_truncated
+    return res
 
 
 def list_tasks(cfg, config_path=None):
@@ -857,13 +930,19 @@ def list_tasks(cfg, config_path=None):
     if not root.exists():
         return []
     out = []
-    for child in root.iterdir():
-        if not child.is_dir():
-            continue
-        try:
-            out.append(json.loads((child / "status.json").read_text(encoding="utf-8")))
-        except (OSError, ValueError):
-            continue
+    try:
+        with os.scandir(root) as it:
+            for entry in it:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                status_file = os.path.join(entry.path, "status.json")
+                try:
+                    with open(status_file, "r", encoding="utf-8") as f:
+                        out.append(json.load(f))
+                except (OSError, ValueError):
+                    continue
+    except OSError:
+        return []
     out.sort(key=lambda s: (bool(s.get("pinned")), str(s.get("createdAt"))),
              reverse=True)
     return out
@@ -931,7 +1010,7 @@ def build_supervisor_prompt(task_dir_path, executor, max_rounds, cfg=None):
 
 
 def parse_verdict(output):
-    matches = re.findall(r"\b(PASS|FAIL)\b", str(output or ""))
+    matches = _RE_VERDICT.findall(str(output or ""))
     return matches[-1].lower() if matches else None
 
 
@@ -943,93 +1022,103 @@ def run_task(cfg, task_id, config_path=None, on_log=None):
     不触发换人。
     """
     d = task_dir(cfg, task_id, config_path)
-    status = get_task(cfg, task_id, config_path)["status"]
+    status = json.loads((d / "status.json").read_text(encoding="utf-8"))
     log_file = d / "log.txt"
+    log_lock = threading.Lock()
+    log_fh = open(log_file, "a", encoding="utf-8", buffering=1)
 
     def log(s):
         line = s if s.endswith("\n") else s + "\n"
-        with open(log_file, "a", encoding="utf-8") as f:
-            f.write(line)
-        if on_log:
-            on_log(line)
+        with log_lock:
+            log_fh.write(line)
+            if on_log:
+                on_log(line)
 
-    executor = get_employee(cfg, (cfg["roles"].get("executor") or {}).get("employeeId"))
-    if executor is None:
-        raise ValueError("执行工位没有配置员工")
-    sup_role = cfg["roles"].get("supervisor") or {}
-    candidates = []
-    for cid in [sup_role.get("employeeId")] + list(sup_role.get("fallback") or []):
-        if cid and cid not in candidates:
-            candidates.append(cid)
+    try:
+        executor = get_employee(cfg, (cfg["roles"].get("executor") or {}).get("employeeId"))
+        if executor is None:
+            raise ValueError("执行工位没有配置员工")
+        sup_role = cfg["roles"].get("supervisor") or {}
+        candidates = []
+        for cid in [sup_role.get("employeeId")] + list(sup_role.get("fallback") or []):
+            if cid and cid not in candidates:
+                candidates.append(cid)
 
-    mcp_path = write_mcp_json(cfg, d)
-    status["status"] = "running"
-    status["executorEmployeeId"] = executor["id"]
-    write_status(d, status)
-    log(f"[{_now_iso()}] 开始运行。执行员工={executor['id']}，监工候选={' -> '.join(candidates)}")
-    if mcp_path:
-        log(f"已写入 MCP 配置: {mcp_path.name}（{len(mcp_config_dict(cfg)['mcpServers'])} 个服务器）")
-
-    last_error = ""
-    for i, candidate_id in enumerate(candidates):
-        sup = get_employee(cfg, candidate_id)
-        if sup is None:
-            log(f"监工候选 {candidate_id} 不存在，跳过")
-            continue
-        prompt = build_supervisor_prompt(str(d), executor, cfg["settings"]["maxRounds"], cfg)
-        (d / "supervisor-prompt.txt").write_text(prompt, encoding="utf-8")
-        attempt = {
-            "supervisor": sup["id"], "executor": executor["id"],
-            "startedAt": _now_iso(), "endedAt": None,
-            "code": None, "verdict": None, "timedOut": False,
-        }
-        status["supervisorEmployeeId"] = sup["id"]
+        mcp_data = mcp_config_dict(cfg)
+        mcp_path = None
+        if mcp_data["mcpServers"]:
+            mcp_path = d / "mcp.json"
+            mcp_path.write_text(json.dumps(mcp_data, ensure_ascii=False, indent=2) + "\n",
+                                encoding="utf-8")
+        status["status"] = "running"
+        status["executorEmployeeId"] = executor["id"]
         write_status(d, status)
-        log(f"--- 监工尝试 {i + 1}/{len(candidates)}: {sup['id']} ({sup.get('name')}) ---")
+        log(f"[{_now_iso()}] 开始运行。执行员工={executor['id']}，监工候选={' -> '.join(candidates)}")
+        if mcp_path:
+            log(f"已写入 MCP 配置: {mcp_path.name}（{len(mcp_data['mcpServers'])} 个服务器）")
 
-        r = run_employee(
-            sup, prompt, cwd=str(d), timeout_ms=cfg["settings"]["taskTimeoutMs"],
-            on_output=lambda s: log(s.rstrip("\n")),
-        )
-        attempt["endedAt"] = _now_iso()
-        attempt["code"] = r["code"]
-        attempt["timedOut"] = r["timedOut"]
-        attempt["command"] = r["command"]
-        output = f"{r['stdout']}\n{r['stderr']}"
-        attempt["verdict"] = parse_verdict(output)
-        status["attempts"].append(attempt)
-        status["report"] = output.strip()[-4000:]
-        log(f"--- 监工 {sup['id']} 结束: exit={r['code']} timedOut={r['timedOut']} "
-            f"verdict={attempt['verdict'] or '无'} 耗时={round(r['durationMs'] / 1000)}s ---")
-
-        if r["code"] == 0 and attempt["verdict"] == "pass":
-            status["status"] = "pass"
-            write_status(d, status)
-            log("结果: PASS")
-            return status
-        if r["code"] == 0 and attempt["verdict"] == "fail":
-            status["status"] = "fail"
-            write_status(d, status)
-            log("结果: FAIL（验收不合格，不换人重试）")
-            return status
-
-        last_error = (r["stderr"] or r["stdout"] or "").strip()[-500:]
-        employee_fault = (r["timedOut"] or is_auth_quota_error(output)
-                          or sup.get("enabled") is False or sup.get("type") == "manual")
-        if employee_fault and i < len(candidates) - 1:
-            swap = {
-                "at": _now_iso(), "role": "supervisor",
-                "from": sup["id"], "to": candidates[i + 1],
-                "reason": "监工运行超时" if r["timedOut"] else "监工疑似登录/额度问题",
+        last_error = ""
+        for i, candidate_id in enumerate(candidates):
+            sup = get_employee(cfg, candidate_id)
+            if sup is None:
+                log(f"监工候选 {candidate_id} 不存在，跳过")
+                continue
+            prompt = build_supervisor_prompt(str(d), executor, cfg["settings"]["maxRounds"], cfg)
+            (d / "supervisor-prompt.txt").write_text(prompt, encoding="utf-8")
+            attempt = {
+                "supervisor": sup["id"], "executor": executor["id"],
+                "startedAt": _now_iso(), "endedAt": None,
+                "code": None, "verdict": None, "timedOut": False,
             }
-            status["swaps"].append(swap)
+            status["supervisorEmployeeId"] = sup["id"]
             write_status(d, status)
-            log(f"自动换人: 监工 {swap['from']} -> {swap['to']}（{swap['reason']}）")
-            continue
-        break
+            log(f"--- 监工尝试 {i + 1}/{len(candidates)}: {sup['id']} ({sup.get('name')}) ---")
 
-    status["status"] = "error"
-    status["report"] = last_error or status.get("report", "")
-    write_status(d, status)
-    log(f"结果: ERROR {last_error}")
-    return status
+            r = run_employee(
+                sup, prompt, cwd=str(d), timeout_ms=cfg["settings"]["taskTimeoutMs"],
+                on_output=lambda s: log(s.rstrip("\n")),
+            )
+            attempt["endedAt"] = _now_iso()
+            attempt["code"] = r["code"]
+            attempt["timedOut"] = r["timedOut"]
+            attempt["command"] = r["command"]
+            output = f"{r['stdout']}\n{r['stderr']}"
+            attempt["verdict"] = parse_verdict(output)
+            status["attempts"].append(attempt)
+            status["report"] = output.strip()[-4000:]
+            log(f"--- 监工 {sup['id']} 结束: exit={r['code']} timedOut={r['timedOut']} "
+                f"verdict={attempt['verdict'] or '无'} 耗时={round(r['durationMs'] / 1000)}s ---")
+
+            if r["code"] == 0 and attempt["verdict"] == "pass":
+                status["status"] = "pass"
+                write_status(d, status)
+                log("结果: PASS")
+                return status
+            if r["code"] == 0 and attempt["verdict"] == "fail":
+                status["status"] = "fail"
+                write_status(d, status)
+                log("结果: FAIL（验收不合格，不换人重试）")
+                return status
+
+            last_error = (r["stderr"] or r["stdout"] or "").strip()[-500:]
+            employee_fault = (r["timedOut"] or is_auth_quota_error(output)
+                              or sup.get("enabled") is False or sup.get("type") == "manual")
+            if employee_fault and i < len(candidates) - 1:
+                swap = {
+                    "at": _now_iso(), "role": "supervisor",
+                    "from": sup["id"], "to": candidates[i + 1],
+                    "reason": "监工运行超时" if r["timedOut"] else "监工疑似登录/额度问题",
+                }
+                status["swaps"].append(swap)
+                write_status(d, status)
+                log(f"自动换人: 监工 {swap['from']} -> {swap['to']}（{swap['reason']}）")
+                continue
+            break
+
+        status["status"] = "error"
+        status["report"] = last_error or status.get("report", "")
+        write_status(d, status)
+        log(f"结果: ERROR {last_error}")
+        return status
+    finally:
+        log_fh.close()
