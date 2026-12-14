@@ -9,7 +9,7 @@ import sys
 
 from PyQt5.QtCore import (QEasingCurve, QEvent, QObject, QPropertyAnimation,
                           Qt, QThread, QTimer, pyqtSignal)
-from PyQt5.QtGui import QColor, QFont, QPainter
+from PyQt5.QtGui import QColor, QFont, QIcon, QPainter
 from PyQt5.QtWidgets import (
     QAction, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QInputDialog,
@@ -2579,6 +2579,13 @@ def main():
             pass
     app.setStyleSheet(STYLE)
     app.setFont(body_font(13))
+    try:
+        from pathlib import Path as _P
+        _icon = _P(getattr(sys, "_MEIPASS", _P(__file__).resolve().parent)) / "icon.ico"
+        if _icon.exists():
+            app.setWindowIcon(QIcon(str(_icon)))
+    except Exception:
+        pass
     window = MainWindow()
     window.show()
     apply_dark_titlebar(window)
