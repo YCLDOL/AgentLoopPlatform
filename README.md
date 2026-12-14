@@ -12,7 +12,7 @@
 
 | 工位 | 主员工 | 替补队列 |
 |---|---|---|
-| 规划 | 外部规划（奶娃/人工把派活单投进任务文件夹） | OpenAI 兼容 API（未启用） |
+| 规划 | 外部规划（Muse/人工把派活单投进任务文件夹） | OpenAI 兼容 API（未启用） |
 | 监工 | 反重力 Antigravity（`agy -p … --effort low --dangerously-skip-permissions --mode auto`） | OpenAI 兼容 API（未启用） |
 | 执行 | WorkBuddy（`Get-Content executor-prompt.txt -Raw \| codebuddy -p -y --model deepseek-v4.1-flash --effort low`） | 无（建议尽快配一位） |
 

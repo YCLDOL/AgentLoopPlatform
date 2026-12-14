@@ -42,7 +42,7 @@ DEFAULT_CONFIG = {
     "employees": [
         {
             "id": "manual",
-            "name": "外部规划（奶娃 / 人工投递派活单）",
+            "name": "外部规划（Muse / 人工投递派活单）",
             "type": "manual",
             "enabled": True,
             "command": "",
@@ -51,7 +51,7 @@ DEFAULT_CONFIG = {
             "effort": "",
             "healthCheck": "",
             "expiryDate": "",
-            "notes": "规划工位默认员工：派活单由 Muse（奶娃）或人工写好后投进任务文件夹，平台不调用任何模型。",
+            "notes": "规划工位默认员工：派活单由 Muse或人工写好后投进任务文件夹，平台不调用任何模型。",
         },
         {
             "id": "agy",
