@@ -13,7 +13,7 @@ import sys
 
 from PyQt5.QtCore import (QEasingCurve, QEvent, QObject, QPropertyAnimation,
                           Qt, QThread, QTimer, pyqtSignal)
-from PyQt5.QtGui import QColor, QFont, QIcon, QPainter
+from PyQt5.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter
 from PyQt5.QtWidgets import (
     QAction, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QInputDialog,
@@ -56,13 +56,13 @@ class FButton(PushButton if FLUENT else QPushButton):
                 f"PushButton:focus {{ border: 1px solid {ACCENT}; }}"
                 f"PushButton:disabled {{ color: {GRAY}; background: {SURFACE}; }}"
                 "PushButton#settingsBtn { text-align: left; padding: 8px 12px; }"
-                f"PushButton#dangerBtn {{ background: {DANGER_BG}; color: #FFFFFF; "
+                f"PushButton#dangerBtn {{ background: {DANGER_BG}; color: {ON_ACCENT}; "
                 f"font-weight: bold; border-color: {DANGER_BORDER}; padding: 6px 14px; }}"
                 f"PushButton#dangerBtn:hover {{ background: {DANGER_HOVER}; }}"
                 f"PushButton#dangerBtn:pressed {{ background: {DANGER_PRESSED}; }}"
                 f"PushButton#secondaryActionBtn {{ background: {PRIMARY_SURFACE}; "
                 "font-weight: bold; padding: 6px 14px; }"
-                f"PushButton#sendBtn {{ background: {ACCENT_STRONG}; color: #FFFFFF; "
+                f"PushButton#sendBtn {{ background: {ACCENT_STRONG}; color: {ON_ACCENT}; "
                 f"border-color: {ACCENT}; font-weight: bold; padding: 6px 16px; }}"
                 f"PushButton#sendBtn:hover {{ background: {ACCENT_HOVER}; }}"
                 f"PushButton#sendBtn:pressed {{ background: {ACCENT_PRESSED}; }}"
@@ -93,7 +93,7 @@ class FPrimaryButton(PrimaryPushButton if FLUENT else QPushButton):
         super().__init__(*args, **kwargs)
         if FLUENT:
             self.setStyleSheet(
-                f"PrimaryPushButton {{ background: {ACCENT_STRONG}; color: #FFFFFF; "
+                f"PrimaryPushButton {{ background: {ACCENT_STRONG}; color: {ON_ACCENT}; "
                 f"border: 1px solid {ACCENT_STRONG}; border-radius: 10px; "
                 "font-weight: bold; padding: 7px 16px; }"
                 f"PrimaryPushButton:hover {{ background: {ACCENT_HOVER}; "
@@ -274,44 +274,214 @@ import engine
 # ---- 设计令牌（ui-ux-pro-max：Dark Mode OLED / midnight blue）----
 # App Shell + 高密度 dashboard：扫描速度优先，1px 发丝边框，
 # 状态一律「色点 + 文字」双通道；绿色主操作降饱和，避免刺眼亮按钮。
-INK = "#0B1220"        # 侧栏底：比主区更深一层，建立纵深
-BG_MAIN = "#0F172A"    # 主区底（midnight blue）
-BG_SIDEBAR = INK
-SURFACE = "#1B2336"    # 卡片面
-BG_CARD = SURFACE
-PRIMARY_SURFACE = "#1E293B"  # composer / KPI 内卡等抬升面
-SECONDARY = "#334155"        # 次级面 / 滚动条
-MUTED = "#272F42"            # 选中与悬停的 muted surface
-BG_HOVER = MUTED
-BG_COMPOSER = PRIMARY_SURFACE
-BORDER = "#2E3A52"           # 发丝边框
-BORDER_STRONG = "#475569"    # 仅 focus / hover / 抬升容器
-TEXT = "#F8FAFC"
-TEXT_DIM = "#94A3B8"         # 对 BG_MAIN/SURFACE 对比度 6.96/6.11
-ACCENT = "#35A06F"           # 降饱和 run-green：进度、焦点、选中指示
-ACCENT_STRONG = "#2E7D5B"    # 主按钮面：白字对比度 5.00
-ACCENT_HOVER = "#338A64"
-ACCENT_PRESSED = "#276B4E"
-ACCENT_SOFT = MUTED          # 选中底改 muted surface，靠左侧 accent 条定位
-INFO = "#6E93B8"             # 次级信息蓝灰
-INFO_TEXT = "#8FB3D9"
-GREEN = ACCENT
-GREEN_TEXT = "#5FBF8F"       # 深底上的成功文字（对比度 >= 6.97）
-RED = "#E5534B"
-RED_TEXT = "#F08A84"         # 深底上的失败文字（对比度 >= 6.47）
-AMBER = "#D9A441"
-AMBER_TEXT = "#E8B45A"
-PURPLE_TEXT = "#C4B5FD"
-CYAN_TEXT = "#7DD3FC"
-DANGER_BG = "#7F1D1D"        # 深暗红按钮底：白字对比度 8.3:1
-DANGER_HOVER = "#991B1B"
-DANGER_PRESSED = "#6B1717"
-DANGER_BORDER = "#B91C1C"
-WARN_SURFACE = "#251E14"     # 审批警示暗底：AMBER_TEXT 对比度 8.6:1
-WARN_BORDER = "#8A6526"
-BLOCK_SURFACE = "#28151B"    # 阻塞警示暗底：RED_TEXT 对比度 7.1:1
-BLOCK_BORDER = "#9B3333"
-GRAY = "#7C8DA6"
+def _rgba(hex_color, alpha):
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i:i+2], 16) for i in (0, 2, 4))
+    return f"rgba({r}, {g}, {b}, {alpha})"
+
+
+def _glass_tokens(t):
+    """玻璃层叠色由基础令牌派生，任一主题自动协调。"""
+    return {
+        "main_bg": (f"qlineargradient(x1:0, y1:0, x2:1, y2:1, "
+                    f"stop:0 {t['SURFACE']}, stop:0.55 {t['BG_MAIN']}, "
+                    f"stop:1 {t['INK']})"),
+        "sidebar_bg": _rgba(t["INK"], 218),
+        "card": _rgba(t["SURFACE"], 216),
+        "inner_card": _rgba(t["PRIMARY_SURFACE"], 224),
+        "hover": _rgba(t["MUTED"], 232),
+        "composer_bg": _rgba(t["PRIMARY_SURFACE"], 238),
+        "border": _rgba(t["BORDER_STRONG"], 105),
+        "highlight": _rgba(t["TEXT_DIM"], 64),
+        "dialog_bg": t["SURFACE"],
+        "popup_bg": _rgba(t["SURFACE"], 250),
+    }
+
+
+# ---- 多色调主题（结构不动，只换色板；低调深色系 + 一版灰白）----
+# 每版含全部语义令牌 + pill 三元组；饱和度整体压低，不刺眼。
+THEMES = {
+    "midnight": {  # 午夜蓝（原有，不变，默认）
+        "label": "午夜蓝", "dark": True,
+        "INK": "#0B1220", "BG_MAIN": "#0F172A", "SURFACE": "#1B2336",
+        "PRIMARY_SURFACE": "#1E293B", "SECONDARY": "#334155", "MUTED": "#272F42",
+        "BORDER": "#2E3A52", "BORDER_STRONG": "#475569",
+        "TEXT": "#F8FAFC", "TEXT_DIM": "#94A3B8",
+        "ACCENT": "#35A06F", "ACCENT_STRONG": "#2E7D5B",
+        "ACCENT_HOVER": "#338A64", "ACCENT_PRESSED": "#276B4E",
+        "INFO": "#6E93B8", "INFO_TEXT": "#8FB3D9", "GREEN_TEXT": "#5FBF8F",
+        "RED": "#E5534B", "RED_TEXT": "#F08A84",
+        "AMBER": "#D9A441", "AMBER_TEXT": "#E8B45A",
+        "PURPLE_TEXT": "#C4B5FD", "CYAN_TEXT": "#7DD3FC",
+        "DANGER_BG": "#7F1D1D", "DANGER_HOVER": "#991B1B",
+        "DANGER_PRESSED": "#6B1717", "DANGER_BORDER": "#B91C1C",
+        "WARN_SURFACE": "#251E14", "WARN_BORDER": "#8A6526",
+        "BLOCK_SURFACE": "#28151B", "BLOCK_BORDER": "#9B3333",
+        "GRAY": "#7C8DA6", "ON_ACCENT": "#FFFFFF",
+        "PILL": {"green": ("#5FBF8F", "#14301F", "#256B45"),
+                 "amber": ("#E8B45A", "#33270F", "#8A6526"),
+                 "red": ("#F08A84", "#3A1A1A", "#8C3A36"),
+                 "blue": ("#8FB3D9", "#1B2A3F", "#35506E"),
+                 "gray": ("#94A3B8", "#232B3D", "#3A465E")},
+        "GLASS": {  # 原玻璃值逐字保留，午夜蓝观感不变
+            "main_bg": ("qlineargradient(x1:0, y1:0, x2:1, y2:1, "
+                        "stop:0 #111C33, stop:0.55 #0F172A, stop:1 #0B1220)"),
+            "sidebar_bg": "rgba(8, 15, 30, 218)",
+            "card": "rgba(27, 35, 54, 216)",
+            "inner_card": "rgba(30, 41, 59, 224)",
+            "hover": "rgba(39, 47, 66, 232)",
+            "composer_bg": "rgba(30, 41, 59, 238)",
+            "border": "rgba(71, 85, 105, 105)",
+            "highlight": "rgba(148, 163, 184, 64)",
+            "dialog_bg": "#111A2E",
+            "popup_bg": "rgba(27, 35, 54, 250)"},
+    },
+    "graphite": {  # 石墨：中性深灰，accent 低饱和灰蓝
+        "label": "石墨", "dark": True,
+        "INK": "#111214", "BG_MAIN": "#17181A", "SURFACE": "#1F2023",
+        "PRIMARY_SURFACE": "#26272B", "SECONDARY": "#34353A", "MUTED": "#2B2C30",
+        "BORDER": "#333439", "BORDER_STRONG": "#4A4B51",
+        "TEXT": "#F2F3F5", "TEXT_DIM": "#A6A9B0",
+        "ACCENT": "#7A8CA3", "ACCENT_STRONG": "#5B6B80",
+        "ACCENT_HOVER": "#67788E", "ACCENT_PRESSED": "#4E5D70",
+        "INFO": "#7A8CA3", "INFO_TEXT": "#A9BACD", "GREEN_TEXT": "#8FBE9F",
+        "RED": "#D96A63", "RED_TEXT": "#E89A94",
+        "AMBER": "#C9A35C", "AMBER_TEXT": "#DDBB7E",
+        "PURPLE_TEXT": "#BDB2D9", "CYAN_TEXT": "#9CC3D6",
+        "DANGER_BG": "#7A2A28", "DANGER_HOVER": "#8F3330",
+        "DANGER_PRESSED": "#662220", "DANGER_BORDER": "#A84542",
+        "WARN_SURFACE": "#29241A", "WARN_BORDER": "#7A6535",
+        "BLOCK_SURFACE": "#2B1E1E", "BLOCK_BORDER": "#8A4542",
+        "GRAY": "#8E9299", "ON_ACCENT": "#FFFFFF",
+        "PILL": {"green": ("#8FBE9F", "#1E2B22", "#3E5C48"),
+                 "amber": ("#DDBB7E", "#2E281A", "#7A6535"),
+                 "red": ("#E89A94", "#332020", "#7A4542"),
+                 "blue": ("#A9BACD", "#232A33", "#46586B"),
+                 "gray": ("#A6A9B0", "#26272B", "#45464C")},
+    },
+    "slate": {  # 紫灰深空：低饱和紫灰，accent 柔紫
+        "label": "紫灰深空", "dark": True,
+        "INK": "#12101A", "BG_MAIN": "#171423", "SURFACE": "#201B30",
+        "PRIMARY_SURFACE": "#282140", "SECONDARY": "#3A3258", "MUTED": "#2E2747",
+        "BORDER": "#37304F", "BORDER_STRONG": "#50476E",
+        "TEXT": "#F4F2FA", "TEXT_DIM": "#A79FC0",
+        "ACCENT": "#9A8AC2", "ACCENT_STRONG": "#6E5F9E",
+        "ACCENT_HOVER": "#7D6DAD", "ACCENT_PRESSED": "#5F518A",
+        "INFO": "#8B93C4", "INFO_TEXT": "#B3BCE0", "GREEN_TEXT": "#8FC7A8",
+        "RED": "#D96A7A", "RED_TEXT": "#EC9AA6",
+        "AMBER": "#C9A35C", "AMBER_TEXT": "#DDBB7E",
+        "PURPLE_TEXT": "#C9BDF0", "CYAN_TEXT": "#A5C8E0",
+        "DANGER_BG": "#7A2A3A", "DANGER_HOVER": "#8F3347",
+        "DANGER_PRESSED": "#662231", "DANGER_BORDER": "#A8455C",
+        "WARN_SURFACE": "#29231A", "WARN_BORDER": "#7A6535",
+        "BLOCK_SURFACE": "#2C1C26", "BLOCK_BORDER": "#8A4560",
+        "GRAY": "#948DAE", "ON_ACCENT": "#FFFFFF",
+        "PILL": {"green": ("#8FC7A8", "#1E2B26", "#3E5C4E"),
+                 "amber": ("#DDBB7E", "#2E281A", "#7A6535"),
+                 "red": ("#EC9AA6", "#33202A", "#7A4558"),
+                 "blue": ("#B3BCE0", "#252A40", "#4A5578"),
+                 "gray": ("#A79FC0", "#282140", "#4A4266")},
+    },
+    "pine": {  # 墨绿：深墨绿灰，accent 柔绿
+        "label": "墨绿", "dark": True,
+        "INK": "#0D1512", "BG_MAIN": "#121D18", "SURFACE": "#1A2921",
+        "PRIMARY_SURFACE": "#22352A", "SECONDARY": "#31493A", "MUTED": "#283E32",
+        "BORDER": "#2E4638", "BORDER_STRONG": "#476354",
+        "TEXT": "#F0F5F1", "TEXT_DIM": "#9DB4A6",
+        "ACCENT": "#6FA287", "ACCENT_STRONG": "#4A7A5F",
+        "ACCENT_HOVER": "#578A6B", "ACCENT_PRESSED": "#3E6850",
+        "INFO": "#7FA3A0", "INFO_TEXT": "#AACCC8", "GREEN_TEXT": "#8FC7A0",
+        "RED": "#D96A63", "RED_TEXT": "#E89A94",
+        "AMBER": "#C9A35C", "AMBER_TEXT": "#DDBB7E",
+        "PURPLE_TEXT": "#BDB2D9", "CYAN_TEXT": "#9CCFC4",
+        "DANGER_BG": "#7A2A28", "DANGER_HOVER": "#8F3330",
+        "DANGER_PRESSED": "#662220", "DANGER_BORDER": "#A84542",
+        "WARN_SURFACE": "#28241A", "WARN_BORDER": "#7A6535",
+        "BLOCK_SURFACE": "#2B201E", "BLOCK_BORDER": "#8A4542",
+        "GRAY": "#8AA294", "ON_ACCENT": "#FFFFFF",
+        "PILL": {"green": ("#8FC7A0", "#1C2E22", "#3E5C48"),
+                 "amber": ("#DDBB7E", "#2E281A", "#7A6535"),
+                 "red": ("#E89A94", "#332020", "#7A4542"),
+                 "blue": ("#AACCC8", "#21322E", "#47665E"),
+                 "gray": ("#9DB4A6", "#22352A", "#42584A")},
+    },
+    "porcelain": {  # 灰白：浅灰白系，深灰文字，accent 低饱和蓝
+        "label": "灰白", "dark": False,
+        "INK": "#ECEEF1", "BG_MAIN": "#F5F6F8", "SURFACE": "#FFFFFF",
+        "PRIMARY_SURFACE": "#EEF0F3", "SECONDARY": "#D8DDE6", "MUTED": "#E3E7EE",
+        "BORDER": "#D5DAE2", "BORDER_STRONG": "#B6BECB",
+        "TEXT": "#23272F", "TEXT_DIM": "#5B6472",
+        "ACCENT": "#4A7CA5", "ACCENT_STRONG": "#3D6B94",
+        "ACCENT_HOVER": "#35607F", "ACCENT_PRESSED": "#2E5470",
+        "INFO": "#5B7FA6", "INFO_TEXT": "#38618C", "GREEN_TEXT": "#1E7A4C",
+        "RED": "#C0453E", "RED_TEXT": "#B3372F",
+        "AMBER": "#B07E28", "AMBER_TEXT": "#8A5A00",
+        "PURPLE_TEXT": "#6B5CA5", "CYAN_TEXT": "#0E7490",
+        "DANGER_BG": "#B3372F", "DANGER_HOVER": "#9E2F28",
+        "DANGER_PRESSED": "#8A2822", "DANGER_BORDER": "#9E2F28",
+        "WARN_SURFACE": "#FBF3E2", "WARN_BORDER": "#D9B36A",
+        "BLOCK_SURFACE": "#FBEAEA", "BLOCK_BORDER": "#D99A94",
+        "GRAY": "#6B7280", "ON_ACCENT": "#FFFFFF",
+        "PILL": {"green": ("#1E7A4C", "#E3F2E8", "#A9D3B8"),
+                 "amber": ("#8A5A00", "#FBF0D8", "#E0C288"),
+                 "red": ("#B3372F", "#FBE7E5", "#E8B3AE"),
+                 "blue": ("#38618C", "#E5EDF5", "#B3C9DE"),
+                 "gray": ("#5B6472", "#ECEEF1", "#CBD2DC")},
+    },
+}
+THEME_ORDER = ["midnight", "graphite", "slate", "pine", "porcelain"]
+CURRENT_THEME = "midnight"
+GLASS_TOKENS = {}
+
+
+def apply_theme(name):
+    """把主题色板写进模块级令牌；未知名字回退午夜蓝。返回实际主题名。"""
+    global CURRENT_THEME, GLASS_TOKENS
+    name = name if name in THEMES else "midnight"
+    t = THEMES[name]
+    CURRENT_THEME = name
+    for key, value in t.items():
+        if key in ("label", "dark", "PILL", "GLASS"):
+            continue
+        globals()[key] = value
+    globals()["BG_SIDEBAR"] = t["INK"]
+    globals()["BG_CARD"] = t["SURFACE"]
+    globals()["BG_HOVER"] = t["MUTED"]
+    globals()["BG_COMPOSER"] = t["PRIMARY_SURFACE"]
+    globals()["ACCENT_SOFT"] = t["MUTED"]
+    globals()["GREEN"] = t["ACCENT"]
+    GLASS_TOKENS = t.get("GLASS") or _glass_tokens(t)
+    globals()["STATUS_COLORS"] = {
+        "pass": t["GREEN_TEXT"], "fail": t["RED_TEXT"], "error": t["RED_TEXT"],
+        "running": t["AMBER_TEXT"], "created": t["GRAY"],
+        "interrupted": t["AMBER_TEXT"], "waiting_approval": t["AMBER_TEXT"],
+        "rejected": t["RED_TEXT"], "blocked": t["RED_TEXT"]}
+    globals()["ROLE_COLORS"] = {
+        "系统": t["TEXT_DIM"], "规划": t["INFO_TEXT"], "监工": t["PURPLE_TEXT"],
+        "执行": t["GREEN_TEXT"], "审查": t["CYAN_TEXT"], "老板": t["AMBER_TEXT"]}
+    globals()["STATIONS"] = [
+        ("planner", "规划", t["INFO_TEXT"]),
+        ("supervisor", "监工", t["PURPLE_TEXT"]),
+        ("executor", "执行", t["GREEN_TEXT"]),
+        ("reviewer", "审查", t["CYAN_TEXT"])]
+    globals()["PILL_STYLES"] = dict(t["PILL"])
+    try:
+        build_style.cache_clear()
+    except Exception:
+        pass
+    return name
+
+
+def resolve_theme_name(cfg):
+    """env AGENT_LOOP_THEME 覆盖 config settings.theme（截图预览用）。"""
+    env = (os.environ.get("AGENT_LOOP_THEME") or "").strip()
+    if env in THEMES:
+        return env
+    name = ((cfg or {}).get("settings") or {}).get("theme")
+    return name if name in THEMES else "midnight"
+
+
+apply_theme("midnight")
 # 苹果式圆角层级（连续圆角感 = 大半径 + 内边距配合，内外半径差≈间距）：
 # 外层卡片/面板 16，横幅/菜单 14，内层区域 12，
 # 按钮/输入/列表项 10，pill/进度条全圆。全局只用这五档。
@@ -322,11 +492,64 @@ RADIUS_CONTROL = 10
 RADIUS_PILL = 999
 # 字阶（dashboard 密度 8）：标题 15-16 / 正文 13 / 次要 12 / 微标签 11。
 # 标题、数字、状态标签走等宽字体；正文走无衬线，中文回退微软雅黑 UI。
-BODY_FAMILIES = ["IBM Plex Sans", "Microsoft YaHei UI", "Segoe UI", "sans-serif"]
-MONO_FAMILIES = ["JetBrains Mono", "Cascadia Mono", "Consolas",
-                 "Microsoft YaHei UI", "monospace"]
+DEFAULT_BODY_FAMILIES = ["IBM Plex Sans", "Microsoft YaHei UI", "Segoe UI",
+                         "sans-serif"]
+DEFAULT_MONO_FAMILIES = ["JetBrains Mono", "Cascadia Mono", "Consolas",
+                         "Microsoft YaHei UI", "monospace"]
+BODY_FAMILIES = list(DEFAULT_BODY_FAMILIES)
+MONO_FAMILIES = list(DEFAULT_MONO_FAMILIES)
 FONT = ", ".join(f'"{name}"' for name in BODY_FAMILIES)
 FONT_MONO = ", ".join(f'"{name}"' for name in MONO_FAMILIES)
+# 设置下拉里优先排前的常用字体（仅当系统已安装时出现；不打包字体文件）
+COMMON_BODY_FONTS = ["Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC",
+                     "Source Han Sans SC", "思源黑体", "Noto Sans SC",
+                     "IBM Plex Sans", "Segoe UI"]
+COMMON_MONO_FONTS = ["JetBrains Mono", "Cascadia Code", "Cascadia Mono",
+                     "Consolas", "Source Code Pro", "Fira Code",
+                     "Microsoft YaHei UI"]
+
+
+def installed_font_families():
+    try:
+        return list(QFontDatabase().families())
+    except Exception:
+        return []
+
+
+def _valid_font(name, installed=None):
+    """config 字体未安装则回退默认（返回空），不崩溃。"""
+    name = (name or "").strip()
+    if not name:
+        return ""
+    installed = installed_font_families() if installed is None else installed
+    for fam in installed:
+        if fam.lower() == name.lower():
+            return fam
+    return ""
+
+
+def apply_fonts(body_family="", mono_family=""):
+    """界面/等宽字体写入全局字体链；空或未安装 = 系统默认链。"""
+    global BODY_FAMILIES, MONO_FAMILIES, FONT, FONT_MONO
+    installed = installed_font_families()
+    body = _valid_font(body_family, installed)
+    mono = _valid_font(mono_family, installed)
+    BODY_FAMILIES = ([body] if body else []) + [
+        f for f in DEFAULT_BODY_FAMILIES if f != body]
+    MONO_FAMILIES = ([mono] if mono else []) + [
+        f for f in DEFAULT_MONO_FAMILIES if f != mono]
+    FONT = ", ".join(f'"{name}"' for name in BODY_FAMILIES)
+    FONT_MONO = ", ".join(f'"{name}"' for name in MONO_FAMILIES)
+    body_font.cache_clear()
+    mono_font.cache_clear()
+    try:
+        build_style.cache_clear()
+    except Exception:
+        pass
+    app = QApplication.instance()
+    if app is not None:
+        app.setFont(body_font(13))
+    return body, mono
 
 
 @lru_cache(maxsize=16)
@@ -352,28 +575,13 @@ def mono_font(pixel_size=12, bold=False, letter_spacing=0.0):
 ROLE_SHORT = {"manual": "Muse / 人工", "agy": "Antigravity",
               "codebuddy": "WorkBuddy", "openai-compat": "API 员工"}
 
-STATUS_COLORS = {"pass": GREEN_TEXT, "fail": RED_TEXT, "error": RED_TEXT,
-                 "running": AMBER_TEXT, "created": GRAY, "interrupted": AMBER_TEXT,
-                 "waiting_approval": AMBER_TEXT, "rejected": RED_TEXT, "blocked": RED_TEXT}
 STATUS_LABELS = {"pass": "PASS", "fail": "FAIL", "error": "出错",
                  "running": "运行中", "created": "待运行", "interrupted": "已中断",
                  "waiting_approval": "待审批", "rejected": "已拒绝", "blocked": "已阻塞"}
-ROLE_COLORS = {"系统": TEXT_DIM, "规划": INFO_TEXT, "监工": PURPLE_TEXT,
-               "执行": GREEN_TEXT, "审查": CYAN_TEXT, "老板": AMBER_TEXT}
 
-# ---- 四工位视图（Batch 2 UI）----
-STATIONS = [("planner", "规划", INFO_TEXT), ("supervisor", "监工", PURPLE_TEXT),
-            ("executor", "执行", GREEN_TEXT), ("reviewer", "审查", CYAN_TEXT)]
+# ---- 四工位视图（Batch 2 UI，STATIONS 由 apply_theme 生成）----
 
-# 状态 pill：语义色深底 + 亮字（ui-ux-pro-max: 不只靠颜色，文字本身也表意；
-# 深底为语义色低明度染色，亮字对比度均 >= 4.5:1）
-PILL_STYLES = {
-    "green": (GREEN_TEXT, "#14301F", "#256B45"),
-    "amber": (AMBER_TEXT, "#33270F", "#8A6526"),
-    "red": (RED_TEXT, "#3A1A1A", "#8C3A36"),
-    "blue": (INFO_TEXT, "#1B2A3F", "#35506E"),
-    "gray": (TEXT_DIM, "#232B3D", "#3A465E"),
-}
+# 状态 pill：语义色底 + 字（PILL_STYLES 由 apply_theme 按主题生成）
 
 
 def _pill_kind(state_text):
@@ -447,17 +655,16 @@ def build_style(glass=True):
     midnight-blue 令牌；窗口保持不透明，确保文字对比度稳定。
     """
     if glass:
-        main_bg = ("qlineargradient(x1:0, y1:0, x2:1, y2:1, "
-                   "stop:0 #111C33, stop:0.55 #0F172A, stop:1 #0B1220)")
-        sidebar_bg = "rgba(8, 15, 30, 218)"
-        card = "rgba(27, 35, 54, 216)"
-        inner_card = "rgba(30, 41, 59, 224)"
-        hover = "rgba(39, 47, 66, 232)"
-        composer_bg = "rgba(30, 41, 59, 238)"
-        border = "rgba(71, 85, 105, 105)"
-        highlight = "rgba(148, 163, 184, 64)"
-        dialog_bg = "#111A2E"
-        popup_bg = "rgba(27, 35, 54, 250)"
+        main_bg = GLASS_TOKENS["main_bg"]
+        sidebar_bg = GLASS_TOKENS["sidebar_bg"]
+        card = GLASS_TOKENS["card"]
+        inner_card = GLASS_TOKENS["inner_card"]
+        hover = GLASS_TOKENS["hover"]
+        composer_bg = GLASS_TOKENS["composer_bg"]
+        border = GLASS_TOKENS["border"]
+        highlight = GLASS_TOKENS["highlight"]
+        dialog_bg = GLASS_TOKENS["dialog_bg"]
+        popup_bg = GLASS_TOKENS["popup_bg"]
     else:
         main_bg = BG_MAIN
         sidebar_bg = BG_SIDEBAR
@@ -502,7 +709,7 @@ QLabel {{ color: {TEXT}; background: transparent; }}
 .QPushButton:focus {{ border: 1px solid {ACCENT}; outline: none; }}
 .QPushButton:disabled {{ color: {GRAY}; background: {card}; }}
 QPushButton#newTask, QPushButton#runBtn {{ background: {ACCENT_STRONG};
-    color: #FFFFFF; font-weight: bold; border: 1px solid {ACCENT_STRONG};
+    color: {ON_ACCENT}; font-weight: bold; border: 1px solid {ACCENT_STRONG};
     border-radius: 10px; padding: 8px 16px; }}
 QPushButton#newTask {{ text-align: left; padding: 9px 12px; }}
 QPushButton#newTask:hover, QPushButton#runBtn:hover {{
@@ -641,7 +848,7 @@ QFrame#approvalBanner {{ background: {WARN_SURFACE}; border: 1px solid {WARN_BOR
     border-left: 3px solid {AMBER}; border-radius: 14px; }}
 QFrame#blockedBanner {{ background: {BLOCK_SURFACE}; border: 1px solid {BLOCK_BORDER};
     border-left: 3px solid {RED}; border-radius: 14px; }}
-QPushButton#dangerBtn, PushButton#dangerBtn {{ background: {DANGER_BG}; color: #FFFFFF; font-weight: bold;
+QPushButton#dangerBtn, PushButton#dangerBtn {{ background: {DANGER_BG}; color: {ON_ACCENT}; font-weight: bold;
     border: 1px solid {DANGER_BORDER}; border-radius: 10px; padding: 6px 14px; }}
 QPushButton#dangerBtn:hover, PushButton#dangerBtn:hover {{ background: {DANGER_HOVER}; border-color: {RED}; }}
 QPushButton#dangerBtn:pressed, PushButton#dangerBtn:pressed {{ background: {DANGER_PRESSED}; }}
@@ -656,7 +863,7 @@ QPushButton#secondaryActionBtn:pressed, PushButton#secondaryActionBtn:pressed {{
 QPushButton#secondaryActionBtn:focus, PushButton#secondaryActionBtn:focus {{ border: 1px solid {ACCENT}; }}
 QPushButton#secondaryActionBtn:disabled, PushButton#secondaryActionBtn:disabled {{ background: {card}; color: {TEXT_DIM};
     border-color: {border}; }}
-QPushButton#sendBtn, PushButton#sendBtn {{ background: {ACCENT_STRONG}; color: #FFFFFF;
+QPushButton#sendBtn, PushButton#sendBtn {{ background: {ACCENT_STRONG}; color: {ON_ACCENT};
     border: 1px solid {ACCENT}; border-radius: 10px; padding: 6px 16px; font-weight: bold; }}
 QPushButton#sendBtn:hover, PushButton#sendBtn:hover {{ background: {ACCENT_HOVER}; }}
 QPushButton#sendBtn:pressed, PushButton#sendBtn:pressed {{ background: {ACCENT_PRESSED}; }}
@@ -1015,6 +1222,37 @@ class SettingsDialog(QDialog):
         lay.addWidget(_dim_label("运行节奏与外观。改完点保存，下一轮任务生效。"))
         settings = self.cfg["settings"]
 
+        lay.addWidget(QLabel("界面主题（低调深色系 / 灰白）"))
+        self.g_theme = FComboBox()
+        for key in THEME_ORDER:
+            self.g_theme.addItem(THEMES[key]["label"], key)
+            if key == (settings.get("theme") or "midnight"):
+                self.g_theme.setCurrentIndex(self.g_theme.count() - 1)
+        lay.addWidget(self.g_theme)
+        lay.addWidget(_dim_label("保存后全局样式即时切换；已有控件的组件级样式"
+                                 "重启后完全一致。"))
+
+        def font_combo(common, current):
+            combo = FComboBox()
+            installed = installed_font_families()
+            combo.addItem("系统默认", "")
+            ordered = [f for f in common
+                       if any(f.lower() == i.lower() for i in installed)]
+            ordered += [f for f in installed if f not in ordered]
+            for fam in ordered:
+                combo.addItem(fam, fam)
+                if fam == (current or ""):
+                    combo.setCurrentIndex(combo.count() - 1)
+            return combo
+
+        lay.addWidget(QLabel("界面字体（仅系统已安装字体）"))
+        self.g_font = font_combo(COMMON_BODY_FONTS, settings.get("fontFamily"))
+        lay.addWidget(self.g_font)
+        lay.addWidget(QLabel("等宽字体（标题/数字/状态/事件流）"))
+        self.g_mono_font = font_combo(COMMON_MONO_FONTS,
+                                      settings.get("monoFontFamily"))
+        lay.addWidget(self.g_mono_font)
+
         self.g_glass = FSwitch("液态玻璃效果（半透明层叠 + 高光描边）")
         self.g_glass.setChecked(settings.get("glassEffect") is True)
         self.g_glass.stateChanged.connect(self._on_glass_toggled)
@@ -1076,6 +1314,9 @@ class SettingsDialog(QDialog):
         settings["taskTimeoutMs"] = self.g_task_timeout.value() * 60000
         settings["healthTimeoutMs"] = self.g_health_timeout.value() * 1000
         settings["glassEffect"] = self.g_glass.isChecked()
+        settings["theme"] = self.g_theme.currentData() or "midnight"
+        settings["fontFamily"] = self.g_font.currentData() or ""
+        settings["monoFontFamily"] = self.g_mono_font.currentData() or ""
         for role, combo in (("supervisor", self.g_sup_effort),
                             ("executor", self.g_exec_effort)):
             emp = engine.get_employee(
@@ -1083,8 +1324,14 @@ class SettingsDialog(QDialog):
             if emp is not None:
                 emp["effort"] = combo.currentData()
         engine.save_config(self.cfg)
+        apply_theme(resolve_theme_name(self.cfg))
+        apply_fonts(settings.get("fontFamily"), settings.get("monoFontFamily"))
+        self.window._applied_glass = None
         self.window.apply_glass_effect()
-        QMessageBox.information(self, "已保存", "通用设置已保存，立即生效。")
+        QMessageBox.information(
+            self, "已保存",
+            "通用设置已保存。主题与字体已即时应用到全局样式；"
+            "个别已有控件重启后完全一致。")
 
     # ---- 工位与员工 ----
     def _page_roles(self):
@@ -2099,6 +2346,13 @@ class MainWindow(QMainWindow):
         super().__init__()
         engine.ensure_config()
         self.cfg = engine.load_config()
+        _settings = self.cfg.setdefault("settings", {})
+        _settings.setdefault("theme", "midnight")
+        _settings.setdefault("fontFamily", "")
+        _settings.setdefault("monoFontFamily", "")
+        apply_theme(resolve_theme_name(self.cfg))
+        apply_fonts(_settings.get("fontFamily"),
+                    _settings.get("monoFontFamily"))
         try:
             engine.reconcile_tasks(self.cfg)
         except Exception:
@@ -3381,8 +3635,8 @@ class MainWindow(QMainWindow):
     def apply_glass_effect(self):
         """按 settings.glassEffect 重刷全局样式表 + DWM 背景，切换即时生效。"""
         glass = self.glass_enabled()
-        if self._applied_glass != glass:
-            self._applied_glass = glass
+        if self._applied_glass != (glass, CURRENT_THEME):
+            self._applied_glass = (glass, CURRENT_THEME)
             app = QApplication.instance()
             if app is not None:
                 app.setStyleSheet(build_style(glass))
@@ -3401,7 +3655,7 @@ def apply_dark_titlebar(window):
     try:
         import ctypes
         hwnd = int(window.winId())
-        value = ctypes.c_int(1)
+        value = ctypes.c_int(1 if THEMES[CURRENT_THEME]["dark"] else 0)
         for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 2004+ / 旧版)
             ctypes.windll.dwmapi.DwmSetWindowAttribute(
                 hwnd, attr, ctypes.byref(value), ctypes.sizeof(value))
@@ -3456,11 +3710,20 @@ def apply_dark_palette(app):
 
 def main():
     app = QApplication(sys.argv)
+    try:
+        engine.ensure_config()
+        _cfg = engine.load_config()
+    except Exception:
+        _cfg = {}
+    _settings = (_cfg.get("settings") or {})
+    apply_theme(resolve_theme_name(_cfg))
+    apply_fonts(_settings.get("fontFamily"), _settings.get("monoFontFamily"))
     apply_dark_palette(app)
     if FLUENT:
-        # Fluent 深色主题 + 降饱和 run-green 主色（白字对比度达标，不刺眼）
+        # Fluent 明暗跟随主题（灰白版用 LIGHT），主色用主题 accent
         try:
-            setTheme(Theme.DARK)
+            setTheme(Theme.DARK if THEMES[CURRENT_THEME]["dark"]
+                     else Theme.LIGHT)
             setThemeColor(ACCENT_STRONG)
         except Exception:  # noqa: BLE001 - 主题设置失败不挡启动
             pass
