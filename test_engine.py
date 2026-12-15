@@ -549,6 +549,150 @@ def main():
               and big_ver[0]["hashSkipped"] is True
               and bool(big_ver[0].get("hashSkipReason")))
 
+        # 13. Batch 2 第三片：原子留言消费 inbox
+        sup_capture = fake_employee(
+            tmp, "sup-capture",
+            "import json, os\n"
+            "from pathlib import Path\n"
+            "p = Path('captured_prompts.json')\n"
+            "items = json.loads(p.read_text(encoding='utf-8')) if p.exists() else []\n"
+            "items.append(os.environ.get('AGENT_LOOP_PROMPT', ''))\n"
+            "p.write_text(json.dumps(items, ensure_ascii=False), encoding='utf-8')\n"
+            "print('PASS')\n"
+            "print('ok')\n",
+        )
+        inbox_cfg, inbox_path = make_cfg(tmp, [manual, exec_fake, sup_capture], "sup-capture", [])
+        inbox_task = engine.create_task(inbox_cfg, "留言任务", "orig brief", "orig acceptance", inbox_path)
+        inbox_dir = engine.task_dir(inbox_cfg, inbox_task["id"], inbox_path)
+        check("任务创建自动生成 inbox/ 子目录", (inbox_dir / "inbox").is_dir())
+
+        m1 = engine.add_inbox_message(inbox_dir, "supervisor", "第一条监工指令：改用方案 B")
+        time.sleep(0.005)
+        m2 = engine.add_inbox_message(inbox_dir, "all", "第二条全员广播：输出摘要", author="boss-liu")
+        time.sleep(0.005)
+        m_exec = engine.add_inbox_message(inbox_dir, "executor", "只给执行的留言")
+        m_plan = engine.add_inbox_message(inbox_dir, "planner", "只给规划的留言")
+
+        m1_file = inbox_dir / "inbox" / f"{m1}.json"
+        m1_data = json.loads(m1_file.read_text(encoding="utf-8"))
+        check("add_inbox_message 原子落盘 pending 且 messageId 唯一可排序",
+              m1_file.exists()
+              and len({m1, m2, m_exec, m_plan}) == 4
+              and m1 < m2 < m_exec
+              and m1_data["schema"] == 1
+              and m1_data["messageId"] == m1
+              and m1_data["role"] == "supervisor"
+              and m1_data["author"] == "boss"
+              and m1_data["text"] == "第一条监工指令：改用方案 B"
+              and bool(m1_data.get("createdAt"))
+              and m1_data["status"] == "pending")
+
+        inbox_done = engine.run_task(inbox_cfg, inbox_task["id"], inbox_path, heartbeat_interval=0)
+        captured = json.loads((inbox_dir / "captured_prompts.json").read_text(encoding="utf-8"))
+        prompt_att1 = captured[0]
+        m1_after = json.loads(m1_file.read_text(encoding="utf-8"))
+        m2_after = json.loads((inbox_dir / "inbox" / f"{m2}.json").read_text(encoding="utf-8"))
+        m_exec_after = json.loads((inbox_dir / "inbox" / f"{m_exec}.json").read_text(encoding="utf-8"))
+        m_plan_after = json.loads((inbox_dir / "inbox" / f"{m_plan}.json").read_text(encoding="utf-8"))
+        inbox_events = engine.read_events(inbox_dir, limit=None)
+        consumed_evs = [e for e in inbox_events if e["type"] == "message_consumed"]
+
+        check("attempt 启动消费匹配留言进 prompt 且文件变 consumed 带 attemptId",
+              inbox_done["status"] == "pass"
+              and m1_file.exists()
+              and m1_after["status"] == "consumed"
+              and m1_after.get("consumedAttemptId") == "attempt_001"
+              and bool(m1_after.get("consumedAt"))
+              and m2_after["status"] == "consumed"
+              and m2_after.get("consumedAttemptId") == "attempt_001"
+              and len(consumed_evs) == 2
+              and [e["data"]["messageId"] for e in consumed_evs] == [m1, m2]
+              and all(e["data"]["attemptId"] == "attempt_001" and e["role"] == "supervisor"
+                      for e in consumed_evs)
+              and "===== BEGIN BOSS INBOX MESSAGES =====" in prompt_att1
+              and "===== END BOSS INBOX MESSAGES =====" in prompt_att1
+              and "老板留言（本轮必须处理）" in prompt_att1
+              and "acceptance.md" in prompt_att1
+              and m1 in prompt_att1 and "第一条监工指令：改用方案 B" in prompt_att1
+              and m2 in prompt_att1 and "第二条全员广播：输出摘要" in prompt_att1
+              and prompt_att1.index(m1) < prompt_att1.index(m2))
+
+        check("role 不匹配的留言保持 pending 且不进入监工 prompt",
+              m_exec_after["status"] == "pending"
+              and "consumedAttemptId" not in m_exec_after
+              and m_plan_after["status"] == "pending"
+              and m_exec not in prompt_att1
+              and "只给执行的留言" not in prompt_att1
+              and m_plan not in prompt_att1)
+
+        # 下一轮 attempt（无新留言 & 有新留言）：已消费留言绝不重复进 prompt
+        inbox_done2 = engine.run_task(inbox_cfg, inbox_task["id"], inbox_path, heartbeat_interval=0)
+        captured2 = json.loads((inbox_dir / "captured_prompts.json").read_text(encoding="utf-8"))
+        prompt_att2 = captured2[1]
+        consumed_evs2 = [e for e in engine.read_events(inbox_dir, limit=None)
+                         if e["type"] == "message_consumed"]
+        check("已消费留言不重复进入下一轮 prompt",
+              inbox_done2["status"] == "pass"
+              and m1 not in prompt_att2
+              and m2 not in prompt_att2
+              and "老板留言（本轮必须处理）" not in prompt_att2
+              and len(consumed_evs2) == 2)
+
+        # 崩溃恢复：status=consumed 但对应 attempt 没有 attempt_finished -> message_consumed_unconfirmed
+        crash_task = engine.create_task(inbox_cfg, "崩溃留言任务", "b", "a", inbox_path)
+        crash_dir = engine.task_dir(inbox_cfg, crash_task["id"], inbox_path)
+        m_crash = engine.add_inbox_message(crash_dir, "supervisor", "崩溃前已消费但未执行完的指令")
+        engine.consume_inbox_messages(crash_dir, "supervisor", "attempt_001", task_id=crash_task["id"])
+        # 模拟进程在 attempt_finished 前崩溃
+        dead_p2 = subprocess.Popen([PY, "-c", "pass"])
+        dead_pid2 = dead_p2.pid
+        dead_p2.wait(timeout=10)
+        crash_st = json.loads((crash_dir / "status.json").read_text(encoding="utf-8"))
+        crash_st["status"] = "running"
+        crash_st["heartbeatAt"] = "2020-01-01T00:00:00Z"
+        crash_st["pid"] = dead_pid2
+        crash_st["attemptId"] = "attempt_001"
+        engine.write_status(crash_dir, crash_st)
+
+        engine.reconcile_tasks(inbox_cfg, inbox_path)
+        crash_events = engine.read_events(crash_dir, limit=None)
+        unconf_evs = [e for e in crash_events if e["type"] == "message_consumed_unconfirmed"]
+        crash_log = (crash_dir / "log.txt").read_text(encoding="utf-8")
+        m_crash_data = json.loads((crash_dir / "inbox" / f"{m_crash}.json").read_text(encoding="utf-8"))
+        check("reconcile 标注 consumed 未确认留言且不重投不删文件",
+              len(unconf_evs) == 1
+              and unconf_evs[0]["data"]["messageId"] == m_crash
+              and unconf_evs[0]["data"]["attemptId"] == "attempt_001"
+              and "message_consumed_unconfirmed" in crash_log
+              and m_crash in crash_log
+              and m_crash_data["status"] == "consumed")
+
+        # 再次 reconcile 和 run_task：幂等不重复标注，且绝不自动重投进 prompt
+        engine.reconcile_tasks(inbox_cfg, inbox_path)
+        engine.run_task(inbox_cfg, crash_task["id"], inbox_path, heartbeat_interval=0)
+        crash_events_after = engine.read_events(crash_dir, limit=None)
+        unconf_after = [e for e in crash_events_after if e["type"] == "message_consumed_unconfirmed"]
+        crash_prompts = json.loads((crash_dir / "captured_prompts.json").read_text(encoding="utf-8"))
+        check("未确认留言标注幂等且下次 run 不自动重投",
+              len(unconf_after) == 1
+              and m_crash not in crash_prompts[0]
+              and "崩溃前已消费但未执行完的指令" not in crash_prompts[0])
+
+        # 未经 reconcile 直接 run_task 时同样会标注 message_consumed_unconfirmed
+        direct_task = engine.create_task(inbox_cfg, "直跑未确认任务", "b", "a", inbox_path)
+        direct_dir = engine.task_dir(inbox_cfg, direct_task["id"], inbox_path)
+        m_direct = engine.add_inbox_message(direct_dir, "supervisor", "直跑前已消费未完成")
+        engine.consume_inbox_messages(direct_dir, "supervisor", "attempt_099", task_id=direct_task["id"])
+        engine.run_task(inbox_cfg, direct_task["id"], inbox_path, heartbeat_interval=0)
+        direct_unconf = [e for e in engine.read_events(direct_dir, limit=None)
+                         if e["type"] == "message_consumed_unconfirmed"]
+        direct_prompts = json.loads((direct_dir / "captured_prompts.json").read_text(encoding="utf-8"))
+        check("下次 run_task 启动时也能标注未确认留言且不重投",
+              len(direct_unconf) == 1
+              and direct_unconf[0]["data"]["messageId"] == m_direct
+              and direct_unconf[0]["data"]["attemptId"] == "attempt_099"
+              and m_direct not in direct_prompts[0])
+
     failed = [n for n, ok in PASSED if not ok]
     print(f"\n{len(PASSED) - len(failed)}/{len(PASSED)} 通过")
     sys.exit(1 if failed else 0)

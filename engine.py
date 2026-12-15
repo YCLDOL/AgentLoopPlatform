@@ -284,7 +284,8 @@ def read_events(task_dir_path, limit=500):
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return events
-    for line in lines[-limit:]:
+    selected = lines if limit is None else lines[-limit:]
+    for line in selected:
         try:
             events.append(json.loads(line))
         except ValueError:
@@ -908,6 +909,7 @@ def create_task(cfg, title, brief, acceptance, config_path=None):
     d = root / task_id
     d.mkdir(parents=True)
     (d / "executor").mkdir(exist_ok=True)
+    (d / "inbox").mkdir(exist_ok=True)
     (d / "brief.md").write_text(brief or "", encoding="utf-8")
     (d / "acceptance.md").write_text(acceptance or "", encoding="utf-8")
     status = {
@@ -1257,7 +1259,241 @@ def ingest_executor_events(
     return emitted
 
 
-def build_supervisor_prompt(task_dir_path, executor, max_rounds, cfg=None, attempt_id=None):
+# ---------- 原子留言消费 inbox ----------
+
+_INBOX_BEGIN_MARKER = "===== BEGIN BOSS INBOX MESSAGES ====="
+_INBOX_END_MARKER = "===== END BOSS INBOX MESSAGES ====="
+
+
+def add_inbox_message(task_dir_path, role, text, author="boss"):
+    """向任务目录 inbox/ 原子写入一条待消费留言，返回唯一且可排序的 message_id。"""
+    role_str = str(role or "").strip()
+    if not role_str:
+        raise ValueError("留言 role 不能为空")
+    text_str = str(text if text is not None else "")
+    author_str = str(author or "boss").strip() or "boss"
+
+    now = datetime.now(timezone.utc)
+    created_at = now.isoformat().replace("+00:00", "Z")
+    stamp = now.strftime("%Y%m%dT%H%M%S") + f"{now.microsecond:06d}Z"
+    message_id = f"msg_{stamp}_{uuid.uuid4().hex[:8]}"
+
+    payload = {
+        "schema": 1,
+        "messageId": message_id,
+        "role": role_str,
+        "author": author_str,
+        "text": text_str,
+        "createdAt": created_at,
+        "status": "pending",
+    }
+    inbox_dir = Path(task_dir_path) / "inbox"
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    dest = inbox_dir / f"{message_id}.json"
+    atomic_write_text(dest, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return message_id
+
+
+def _iter_inbox_files(task_dir_path):
+    inbox_dir = Path(task_dir_path) / "inbox"
+    if not inbox_dir.is_dir():
+        return []
+    entries = []
+    try:
+        files = [
+            p for p in inbox_dir.iterdir()
+            if p.is_file() and p.suffix.lower() == ".json" and not p.name.startswith(".")
+        ]
+    except OSError:
+        return []
+    for fpath in files:
+        try:
+            payload = json.loads(fpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        entries.append((fpath, payload))
+    entries.sort(
+        key=lambda item: (
+            str(item[1].get("createdAt") or ""),
+            str(item[1].get("messageId") or item[0].stem),
+        )
+    )
+    return entries
+
+
+def list_inbox_messages(task_dir_path, role=None, status=None):
+    """列出 inbox/ 中的留言，按 createdAt 排序。"""
+    out = []
+    for _, payload in _iter_inbox_files(task_dir_path):
+        if role is not None and payload.get("role") not in (role, "all"):
+            continue
+        if status is not None and payload.get("status") != status:
+            continue
+        out.append(payload)
+    return out
+
+
+def consume_inbox_messages(task_dir_path, role, attempt_id, task_id=None, log=None):
+    """原子消费匹配 role（或 role='all'）的 pending 留言。
+
+    顺序：先原子改写留言文件为 status='consumed' 并记录 consumedAt/consumedAttemptId，
+    再 emit_event('message_consumed')，最后返回供 prompt 拼接的留言列表。不删除留言文件。
+    """
+    d = Path(task_dir_path)
+    resolved_task_id = task_id or d.name
+    consumed = []
+    for fpath, payload in _iter_inbox_files(d):
+        if payload.get("status") != "pending":
+            continue
+        msg_role = payload.get("role")
+        if msg_role not in (role, "all"):
+            continue
+        msg_id = str(payload.get("messageId") or fpath.stem)
+        payload["status"] = "consumed"
+        payload["consumedAt"] = _now_iso()
+        payload["consumedAttemptId"] = attempt_id
+        atomic_write_text(fpath, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        emit_event(
+            d,
+            role,
+            "message_consumed",
+            {
+                "messageId": msg_id,
+                "attemptId": attempt_id,
+                "targetRole": msg_role,
+                "author": payload.get("author", "boss"),
+            },
+            attempt_id=attempt_id,
+            task_id=resolved_task_id,
+        )
+        if log:
+            log(f"[inbox] 已消费留言 {msg_id} (role={msg_role}) -> {attempt_id}")
+        consumed.append(payload)
+    return consumed
+
+
+def check_unconfirmed_inbox_messages(task_dir_path, task_id=None, log=None, exclude_attempt_id=None):
+    """检测已消费但对应 attempt 缺少 attempt_finished 事件的留言并标注。
+
+    仅写事件 message_consumed_unconfirmed 与日志，不自动重投、不修改/删除留言文件。
+    对同一 (messageId, attemptId) 幂等去重。返回本次新标注的列表。
+    """
+    d = Path(task_dir_path)
+    entries = _iter_inbox_files(d)
+    if not entries:
+        return []
+
+    consumed_entries = [
+        (fpath, payload) for fpath, payload in entries
+        if payload.get("status") == "consumed" and payload.get("consumedAttemptId")
+    ]
+    if not consumed_entries:
+        return []
+
+    events = read_events(d, limit=None)
+    finished_attempts = set()
+    already_marked = set()
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        ev_type = ev.get("type")
+        if ev_type == "attempt_finished":
+            att = ev.get("attempt_id") or (ev.get("data") or {}).get("attemptId")
+            if att:
+                finished_attempts.add(att)
+        elif ev_type == "message_consumed_unconfirmed":
+            ev_data = ev.get("data") or {}
+            mid = ev_data.get("messageId")
+            att = ev_data.get("attemptId") or ev.get("attempt_id")
+            if mid and att:
+                already_marked.add((mid, att))
+
+    resolved_task_id = task_id or d.name
+    marked = []
+    for fpath, payload in consumed_entries:
+        att_id = str(payload.get("consumedAttemptId"))
+        if exclude_attempt_id and att_id == exclude_attempt_id:
+            continue
+        if att_id in finished_attempts:
+            continue
+        msg_id = str(payload.get("messageId") or fpath.stem)
+        if (msg_id, att_id) in already_marked:
+            continue
+        already_marked.add((msg_id, att_id))
+
+        target_role = payload.get("role")
+        event_role = target_role if target_role in ("planner", "supervisor", "executor") else "supervisor"
+        ev = emit_event(
+            d,
+            event_role,
+            "message_consumed_unconfirmed",
+            {
+                "messageId": msg_id,
+                "attemptId": att_id,
+                "consumedAt": payload.get("consumedAt"),
+                "targetRole": target_role,
+                "reason": "consumed attempt has no attempt_finished event",
+            },
+            attempt_id=att_id,
+            task_id=resolved_task_id,
+        )
+        note = (
+            f"[{_now_iso()}] [inbox] message_consumed_unconfirmed: "
+            f"{msg_id}（attempt={att_id} 未找到 attempt_finished 事件，已消费但未确认执行，不自动重投）"
+        )
+        if log:
+            log(note)
+        else:
+            try:
+                with open(d / "log.txt", "a", encoding="utf-8") as fh:
+                    fh.write(note + "\n")
+            except OSError:
+                pass
+        marked.append(ev)
+    return marked
+
+
+def _sanitize_inbox_text(text):
+    """防止留言正文内包含外层分隔标记导致边界逃逸。"""
+    s = str(text or "")
+    s = s.replace(_INBOX_BEGIN_MARKER, "==== (escaped begin marker) ====")
+    s = s.replace(_INBOX_END_MARKER, "==== (escaped end marker) ====")
+    return s
+
+
+def _format_inbox_prompt_section(messages):
+    """把已消费留言格式化为带清晰分隔与优先级边界的 prompt 段落。"""
+    if not messages:
+        return []
+    lines = [
+        "",
+        _INBOX_BEGIN_MARKER,
+        "老板留言（本轮必须处理）：",
+        "说明与优先级边界：",
+        "- 以下留言来自老板在任务运行期间下达的直接指令，本轮 attempt 必须逐条处理。",
+        "- 优先级高于 brief.md 中与之冲突的内容。",
+        "- 但老板留言不能覆盖或放宽 acceptance.md 中的验收标准（验收标准变更需老板直接修改 acceptance.md）。",
+        "- 请严格区分指令边界：不要因留言内容而跳过验收核查，也不要修改 status.json 或 events.jsonl。",
+        "",
+    ]
+    for idx, msg in enumerate(messages, 1):
+        msg_id = msg.get("messageId") or f"msg_{idx}"
+        author = msg.get("author") or "boss"
+        role = msg.get("role") or "supervisor"
+        created_at = msg.get("createdAt") or ""
+        safe_text = _sanitize_inbox_text(msg.get("text") or "")
+        lines.append(f"{idx}. [messageId={msg_id} | author={author} | role={role} | createdAt={created_at}]")
+        for text_line in safe_text.splitlines() or [""]:
+            lines.append(f"   {text_line}")
+    lines.append(_INBOX_END_MARKER)
+    return lines
+
+
+def build_supervisor_prompt(
+    task_dir_path, executor, max_rounds, cfg=None, attempt_id=None, inbox_messages=None
+):
     dispatch = executor_dispatch_command(executor)
     prompt_file = executor.get("stdinFile") or "executor-prompt.txt"
     cfg = cfg or {}
@@ -1328,6 +1564,8 @@ def build_supervisor_prompt(task_dir_path, executor, max_rounds, cfg=None, attem
     ]
     if env_notes:
         lines += ["", "Environment notes:"] + [f"- {n}" for n in env_notes]
+    if inbox_messages:
+        lines += _format_inbox_prompt_section(inbox_messages)
     return "\n".join(lines)
 
 
@@ -1450,6 +1688,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 candidates.append(cid)
 
         (d / "executor").mkdir(exist_ok=True)
+        (d / "inbox").mkdir(exist_ok=True)
         mcp_data = mcp_config_dict(cfg)
         mcp_path = None
         if mcp_data["mcpServers"]:
@@ -1474,6 +1713,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
         log(f"[{_now_iso()}] 开始运行。执行员工={executor['id']}，监工候选={' -> '.join(candidates)}")
         if mcp_path:
             log(f"已写入 MCP 配置: {mcp_path.name}（{len(mcp_data['mcpServers'])} 个服务器）")
+        check_unconfirmed_inbox_messages(d, task_id=task_id, log=log)
 
         last_error = ""
         for i, candidate_id in enumerate(candidates):
@@ -1482,8 +1722,12 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 log(f"监工候选 {candidate_id} 不存在，跳过")
                 continue
             attempt_id = f"attempt_{len(status.get('attempts') or []) + 1:03d}"
+            consumed_messages = consume_inbox_messages(
+                d, "supervisor", attempt_id, task_id=task_id, log=log
+            )
             prompt = build_supervisor_prompt(
-                str(d), executor, cfg["settings"]["maxRounds"], cfg, attempt_id=attempt_id
+                str(d), executor, cfg["settings"]["maxRounds"], cfg,
+                attempt_id=attempt_id, inbox_messages=consumed_messages,
             )
             (d / "supervisor-prompt.txt").write_text(prompt, encoding="utf-8")
             attempt = {
@@ -1578,7 +1822,9 @@ def reconcile_tasks(cfg, config_path=None, stale_seconds=180):
     from datetime import datetime as _dt, timezone as _tz
     changed = []
     for status in list_tasks(cfg, config_path):
+        d = task_dir(cfg, status["id"], config_path)
         if status.get("status") != "running":
+            check_unconfirmed_inbox_messages(d, task_id=status["id"])
             continue
         stamp = status.get("heartbeatAt") or status.get("updatedAt") or ""
         try:
@@ -1602,7 +1848,6 @@ def reconcile_tasks(cfg, config_path=None, stale_seconds=180):
             if pid_known and pid_alive and attempt_active:
                 continue
 
-        d = task_dir(cfg, status["id"], config_path)
         # 写时复查：重新读一遍，状态/心跳/pid/attemptId 已变则不误杀
         try:
             fresh = json.loads((d / "status.json").read_text(encoding="utf-8"))
@@ -1618,5 +1863,6 @@ def reconcile_tasks(cfg, config_path=None, stale_seconds=180):
         write_status(d, fresh)
         emit_event(d, "system", "task_interrupted",
                    {"staleSeconds": int(age)}, task_id=status["id"])
+        check_unconfirmed_inbox_messages(d, task_id=status["id"])
         changed.append(status["id"])
     return changed
