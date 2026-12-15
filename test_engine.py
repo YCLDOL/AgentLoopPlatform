@@ -101,7 +101,7 @@ def main():
 
         # 5. PASS 运行
         done = engine.run_task(cfg, status["id"], path)
-        check("PASS 任务状态", done["status"] == "pass" and len(done["attempts"]) == 1)
+        check("PASS 任务状态", done["status"] == "completed" and len(done["attempts"]) == 1)
         check("PASS 无换人", done["swaps"] == [])
 
         # 6. FAIL 结论不换人
@@ -111,7 +111,7 @@ def main():
                              "sup-fail", ["sup-backup"])
         st = engine.create_task(cfg, "fail-task", "b", "a", path)
         done = engine.run_task(cfg, st["id"], path)
-        check("FAIL 任务状态", done["status"] == "fail")
+        check("FAIL 任务状态", done["status"] == "failed")
         check("FAIL 不触发换人", done["swaps"] == [] and len(done["attempts"]) == 1)
 
         # 7. 监工登录/额度错误自动切替补
@@ -122,7 +122,7 @@ def main():
                              "sup-auth", ["sup-backup"])
         st = engine.create_task(cfg, "swap-task", "b", "a", path)
         done = engine.run_task(cfg, st["id"], path)
-        check("自动换人后 PASS", done["status"] == "pass")
+        check("自动换人后 PASS", done["status"] == "completed")
         check("换人记录落盘", len(done["swaps"]) == 1
               and done["swaps"][0]["from"] == "sup-auth"
               and done["swaps"][0]["to"] == "sup-backup")
@@ -382,7 +382,7 @@ def main():
         hb_dir = engine.task_dir(hb_cfg, hb_task["id"], hb_path)
         hb_obs = json.loads((hb_dir / "hb_seen.json").read_text(encoding="utf-8"))
         check("心跳线程周期更新 heartbeatAt/pid/attemptId",
-              hb_done["status"] == "pass"
+              hb_done["status"] == "completed"
               and len(hb_obs["seen"]) >= 2
               and os.getpid() in hb_obs["pids"]
               and "attempt_001" in hb_obs["attempts"])
@@ -394,7 +394,7 @@ def main():
         after_wait = json.loads((hb_dir / "status.json").read_text(encoding="utf-8"))
         check("任务结束后心跳线程停止且不覆盖最终状态",
               not hb_alive_after
-              and after_wait["status"] == "pass"
+              and after_wait["status"] == "completed"
               and after_wait.get("heartbeatAt") == final_hb)
 
         alive_stale = engine.create_task(hb_cfg, "存活长任务", "b", "a", hb_path)
@@ -490,7 +490,7 @@ def main():
         rep_evs = [e for e in proto_events if e["type"] == "executor_reported"]
         inv_evs = [e for e in proto_events if e["type"] == "executor_report_invalid"]
         check("合法 dispatch/report 转成 events.jsonl 事件",
-              proto_done["status"] == "pass"
+              proto_done["status"] == "completed"
               and len(disp_evs) == 1
               and disp_evs[0]["schema"] == 1
               and disp_evs[0]["role"] == "executor"
@@ -601,7 +601,7 @@ def main():
         consumed_evs = [e for e in inbox_events if e["type"] == "message_consumed"]
 
         check("attempt 启动消费匹配留言进 prompt 且文件变 consumed 带 attemptId",
-              inbox_done["status"] == "pass"
+              inbox_done["status"] == "completed"
               and m1_file.exists()
               and m1_after["status"] == "consumed"
               and m1_after.get("consumedAttemptId") == "attempt_001"
@@ -635,7 +635,7 @@ def main():
         consumed_evs2 = [e for e in engine.read_events(inbox_dir, limit=None)
                          if e["type"] == "message_consumed"]
         check("已消费留言不重复进入下一轮 prompt",
-              inbox_done2["status"] == "pass"
+              inbox_done2["status"] == "completed"
               and m1 not in prompt_att2
               and m2 not in prompt_att2
               and "老板留言（本轮必须处理）" not in prompt_att2
@@ -785,7 +785,7 @@ def main():
         r_started = [e for e in revents if e["type"] == "review_started"]
         r_finished = [e for e in revents if e["type"] == "review_finished"]
         check("PASS 后跑 reviewer 且 prompt 含原文与产物清单但不含监工总结",
-              rdone["status"] == "pass"
+              rdone["status"] == "completed"
               and rdone["reviewRounds"] == 1
               and rdone["lastReviewVerdict"] == "PASS"
               and "UNIQUE_BRIEF_CONTENT_99" in rprompt
@@ -812,7 +812,7 @@ def main():
         rdone_fail = engine.run_task(rcfg, rtask_fail["id"], rpath, heartbeat_interval=0)
         rdir_fail = engine.task_dir(rcfg, rtask_fail["id"], rpath)
         check("监工 FAIL 时不跑 reviewer",
-              rdone_fail["status"] == "fail"
+              rdone_fail["status"] == "failed"
               and rdone_fail["reviewRounds"] == 0
               and not (rdir_fail / "rev_was_called.txt").exists()
               and not any(e["type"] == "review_started"
@@ -846,7 +846,7 @@ def main():
         rw_finished = [e for e in engine.read_events(rdir_rw, limit=None)
                        if e["type"] == "review_finished"]
         check("review.json NEEDS_REVISION 拼 findings 进下一轮监工 prompt 返工并 PASS",
-              rdone_rw["status"] == "pass"
+              rdone_rw["status"] == "completed"
               and rdone_rw["reviewRounds"] == 2
               and rdone_rw["lastReviewVerdict"] == "PASS"
               and len(rdone_rw["attempts"]) == 2
@@ -874,7 +874,7 @@ def main():
         rtask_rf = engine.create_task(rcfg, "审查否决任务", "b", "a", rpath)
         rdone_rf = engine.run_task(rcfg, rtask_rf["id"], rpath, heartbeat_interval=0)
         check("review.json FAIL 任务直接 fail",
-              rdone_rf["status"] == "fail"
+              rdone_rf["status"] == "failed"
               and rdone_rf["reviewRounds"] == 1
               and rdone_rf["lastReviewVerdict"] == "FAIL"
               and len(rdone_rf["attempts"]) == 1)
@@ -918,7 +918,7 @@ def main():
         rdone_fb = engine.run_task(rcfg, rtask_fb["id"], rpath, heartbeat_interval=0)
         rdir_fb = engine.task_dir(rcfg, rtask_fb["id"], rpath)
         check("review.json 坏 JSON 回退解析 stdout 首行",
-              rdone_fb["status"] == "pass"
+              rdone_fb["status"] == "completed"
               and rdone_fb["lastReviewVerdict"] == "PASS"
               and not any(e["type"] == "review_invalid"
                           for e in engine.read_events(rdir_fb, limit=None)))
@@ -947,7 +947,7 @@ def main():
         inv_rev_evs = [e for e in engine.read_events(rdir_inv, limit=None)
                        if e["type"] == "review_invalid"]
         check("review.json 与 stdout 均无效记 review_invalid 并按 NEEDS_REVISION 处理不崩溃",
-              rdone_inv["status"] == "pass"
+              rdone_inv["status"] == "completed"
               and rdone_inv["reviewRounds"] == 2
               and len(inv_rev_evs) == 1
               and inv_rev_evs[0]["role"] == "reviewer")
@@ -980,7 +980,7 @@ def main():
         rdir_api = engine.task_dir(rcfg, rtask_api["id"], rpath)
         api_log = (rdir_api / "log.txt").read_text(encoding="utf-8")
         check("reviewer 自动切换跳过 API 型替补并记 log",
-              rdone_api["status"] == "pass"
+              rdone_api["status"] == "completed"
               and len(rdone_api["swaps"]) == 1
               and rdone_api["swaps"][0]["role"] == "reviewer"
               and rdone_api["swaps"][0]["from"] == "rev-auth"
@@ -1067,7 +1067,7 @@ def main():
         lo_dir = engine.task_dir(gate_cfg, lo_task["id"], gate_path)
         lo_audit = json.loads((lo_dir / "audit.json").read_text(encoding="utf-8"))
         check("低风险 brief 直接跑通且不写 approval.json",
-              lo_res["status"] == "pass"
+              lo_res["status"] == "completed"
               and (lo_dir / "sup_calls.txt").read_text(encoding="utf-8") == "1"
               and not (lo_dir / "approval.json").exists()
               and lo_audit["riskLevel"] == "low"
@@ -1084,7 +1084,7 @@ def main():
               and hi_ap_disk["approver"] == "boss-alice"
               and bool(hi_ap_disk["approvedAt"])
               and hi_ap_disk["approvedBriefHash"] == hi_approval["briefHash"]
-              and hi_after_approve["status"] == "pass"
+              and hi_after_approve["status"] == "completed"
               and (hi_dir / "sup_calls.txt").read_text(encoding="utf-8") == "1"
               and hi_audit["riskLevel"] == "high"
               and hi_audit["approvalStatus"] == "approved")
@@ -1147,7 +1147,7 @@ def main():
         audit_data = json.loads((audit_dir / "audit.json").read_text(encoding="utf-8"))
         audit_evs = [e for e in engine.read_events(audit_dir, limit=None) if e["type"] == "audit_written"]
         check("audit.json 生成且各维度计数精确并触发 audit_written 事件",
-              audit_done["status"] == "pass"
+              audit_done["status"] == "completed"
               and audit_data["schema"] == 1
               and audit_data["taskId"] == audit_task["id"]
               and audit_data["attempts"] == 1
@@ -1177,7 +1177,7 @@ def main():
         ng_dir = engine.task_dir(nogate_cfg, ng_task["id"], nogate_path)
         ng_audit = json.loads((ng_dir / "audit.json").read_text(encoding="utf-8"))
         check("approvalGate 关闭时跳过闸门直接运行但仍写 audit.json",
-              ng_res["status"] == "pass"
+              ng_res["status"] == "completed"
               and (ng_dir / "sup_calls.txt").read_text(encoding="utf-8") == "1"
               and not (ng_dir / "approval.json").exists()
               and ng_audit["riskLevel"] == "high"
@@ -1233,8 +1233,8 @@ def main():
         hb_conc_res = engine.run_task(hb_conc_cfg, hb_conc_task["id"], hb_conc_path, heartbeat_interval=0.05)
         hb_conc_disk = json.loads((hb_conc_dir / "status.json").read_text(encoding="utf-8"))
         check("心跳与主状态及外部并发写不互相覆盖",
-              hb_conc_res["status"] == "pass"
-              and hb_conc_disk["status"] == "pass"
+              hb_conc_res["status"] == "completed"
+              and hb_conc_disk["status"] == "completed"
               and hb_conc_disk.get("pinned") is True
               and hb_conc_disk.get("title") == "并发改名"
               and hb_conc_disk.get("extTag") == "kept"
@@ -1306,8 +1306,106 @@ def main():
         hb_to_res = engine.run_task(hb_to_cfg, hb_to_task["id"], hb_to_path, heartbeat_interval=0.05)
         hb_to_disk = json.loads((hb_to_dir / "status.json").read_text(encoding="utf-8"))
         check("心跳线程拿锁超时跳过本轮心跳且不拖垮任务",
-              hb_to_res["status"] == "pass"
-              and hb_to_disk["status"] == "pass")
+              hb_to_res["status"] == "completed"
+              and hb_to_disk["status"] == "completed")
+
+        # 17. v2.2 统一状态机
+        # 17.1 合法转换 + 状态元数据 + state_changed 事件落盘
+        sm_task = engine.create_task(hb_to_cfg, "状态机合法转换", "测试状态机", "通过", hb_to_path)
+        sm_dir = engine.task_dir(hb_to_cfg, sm_task["id"], hb_to_path)
+        check("新建任务初始状态为 idle", sm_task["status"] == "idle")
+        st1 = engine.transition_status(sm_dir, "running", "start", "system", detail="init")
+        st2 = engine.transition_status(sm_dir, "paused", "task_paused", "boss")
+        st3 = engine.transition_status(sm_dir, "running", "resume", "boss")
+        st4 = engine.transition_status(sm_dir, "reviewing", "review_started", "system")
+        st5 = engine.transition_status(sm_dir, "completed", "review_passed", "system")
+        sm_events = [e for e in engine.read_events(sm_dir, limit=None) if e["type"] == "state_changed"]
+        check("合法状态转换记录 prevStatus/event/actor/changedAt 且落盘 state_changed",
+              st1["status"] == "running" and st1["prevStatus"] == "idle"
+              and st2["status"] == "paused" and st2["statusActor"] == "boss"
+              and st3["status"] == "running" and st3["statusEvent"] == "resume"
+              and st4["status"] == "reviewing"
+              and st5["status"] == "completed" and st5["prevStatus"] == "reviewing"
+              and bool(st5.get("statusChangedAt"))
+              and len(sm_events) == 5
+              and sm_events[0]["data"]["from"] == "idle"
+              and sm_events[0]["data"]["to"] == "running"
+              and sm_events[0]["data"]["event"] == "start"
+              and sm_events[0]["data"]["actor"] == "system"
+              and sm_events[-1]["data"]["from"] == "reviewing"
+              and sm_events[-1]["data"]["to"] == "completed")
+
+        # 17.2 非法转换抛 InvalidTransition 且不写盘、不发事件
+        before_raw = (sm_dir / "status.json").read_text(encoding="utf-8")
+        before_ev_cnt = len(engine.read_events(sm_dir, limit=None))
+        invalid_raised = False
+        try:
+            engine.transition_status(sm_dir, "reviewing", "illegal", "system")
+        except engine.InvalidTransition as ex:
+            invalid_raised = (ex.from_state == "completed" and ex.to_state == "reviewing")
+        after_raw = (sm_dir / "status.json").read_text(encoding="utf-8")
+        after_ev_cnt = len(engine.read_events(sm_dir, limit=None))
+        check("非法转换抛 InvalidTransition 且不写盘不发事件",
+              invalid_raised and before_raw == after_raw and before_ev_cnt == after_ev_cnt)
+
+        # 17.3 旧值兼容映射（pass/fail/error/created -> 新值，写出用新值）
+        legacy_cases = [
+            ("pass", "completed", None),
+            ("fail", "failed", None),
+            ("error", "failed", "unrecoverable"),
+            ("created", "idle", None),
+        ]
+        legacy_ok = True
+        for raw_st, expected_st, expected_fk in legacy_cases:
+            lt = engine.create_task(hb_to_cfg, f"旧值-{raw_st}", "旧状态兼容", "通过", hb_to_path)
+            ld = engine.task_dir(hb_to_cfg, lt["id"], hb_to_path)
+            disk_st = json.loads((ld / "status.json").read_text(encoding="utf-8"))
+            disk_st["status"] = raw_st
+            (ld / "status.json").write_text(json.dumps(disk_st, ensure_ascii=False), encoding="utf-8")
+            got = engine.get_task(hb_to_cfg, lt["id"], hb_to_path)["status"]
+            if got["status"] != expected_st:
+                legacy_ok = False
+            if expected_fk and got.get("failureKind") != expected_fk:
+                legacy_ok = False
+            after_tr = engine.transition_status(ld, "running", "retry" if expected_st != "idle" else "start", "system")
+            disk_after = json.loads((ld / "status.json").read_text(encoding="utf-8"))
+            if after_tr["prevStatus"] != expected_st or disk_after["status"] != "running":
+                legacy_ok = False
+        check("旧 status 值自动映射且写出使用新值", legacy_ok)
+
+        # 17.4 额度耗尽类错误（429/rate limit/quota）-> blocked + external_unavailable + quota_exhausted
+        sup_quota = fake_employee(
+            tmp, "sup-quota-429",
+            "import sys\n"
+            "sys.stderr.write('HTTP 429 Too Many Requests: rate limit exceeded / quota exhausted\\n')\n"
+            "sys.exit(1)\n",
+        )
+        q_cfg, q_path = make_cfg(tmp, [manual, exec_fake, sup_quota], "sup-quota-429", [])
+        q_task = engine.create_task(q_cfg, "额度耗尽阻塞任务", "测试 429", "通过", q_path)
+        q_res = engine.run_task(q_cfg, q_task["id"], q_path, heartbeat_interval=0)
+        q_dir = engine.task_dir(q_cfg, q_task["id"], q_path)
+        q_evs = [e for e in engine.read_events(q_dir, limit=None) if e["type"] == "state_changed"]
+        check("额度耗尽错误转 blocked 且标注 external_unavailable + quota_exhausted",
+              q_res["status"] == "blocked"
+              and q_res.get("failureKind") == "external_unavailable"
+              and q_res.get("blockCause") == "quota_exhausted"
+              and q_evs[-1]["data"]["to"] == "blocked"
+              and q_evs[-1]["data"]["event"] == "quota_exhausted")
+
+        # 17.5 其余运行错误 -> failed + unrecoverable
+        sup_crash = fake_employee(
+            tmp, "sup-crash-err",
+            "import sys\n"
+            "sys.stderr.write('unexpected segmentation fault\\n')\n"
+            "sys.exit(2)\n",
+        )
+        err_cfg, err_path = make_cfg(tmp, [manual, exec_fake, sup_crash], "sup-crash-err", [])
+        err_task = engine.create_task(err_cfg, "普通运行错误任务", "测试失败", "通过", err_path)
+        err_res = engine.run_task(err_cfg, err_task["id"], err_path, heartbeat_interval=0)
+        check("其余运行错误转 failed 且默认 unrecoverable",
+              err_res["status"] == "failed"
+              and err_res.get("failureKind") == "unrecoverable"
+              and bool(err_res.get("failureReason")))
 
     check("fill_template prompt quoted", ('"$env:AGENT_LOOP_PROMPT"' in engine.fill_template("agy -p {prompt}", {"model":"","effort":""})) if engine.IS_WIN else True)
     failed = [n for n, ok in PASSED if not ok]

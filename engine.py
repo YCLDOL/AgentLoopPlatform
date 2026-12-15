@@ -47,9 +47,168 @@ _ROLLUP_CACHE = {"key": None, "result": None}
 
 AUTH_QUOTA_RE = re.compile(
     r"(auth|login|sign[ -]?in|unauthori[sz]ed|forbidden|\b401\b|\b403\b|quota|"
-    r"rate[ -]?limit|insufficient|expired|membership|登录|授权|额度|会员|到期|余额不足)",
+    r"rate[ -]?limit|\b429\b|too\s+many\s+requests|insufficient|expired|membership|登录|授权|额度|会员|到期|余额不足)",
     re.IGNORECASE,
 )
+
+# 统一任务状态机（v2.2）
+TASK_STATES = (
+    "idle",
+    "running",
+    "paused",
+    "blocked",
+    "waiting_approval",
+    "reviewing",
+    "completed",
+    "failed",
+    "interrupted",
+    "rejected",
+)
+
+# 旧 status.json 状态值兼容映射（读取时自动归一化，写出统一使用新值）
+LEGACY_STATUS_MAP = {
+    "created": "idle",
+    "pass": "completed",
+    "fail": "failed",
+    "error": "failed",
+}
+
+STATUS_LABELS = {
+    "idle": "待运行",
+    "running": "运行中",
+    "paused": "已暂停",
+    "blocked": "已阻塞",
+    "waiting_approval": "待审批",
+    "reviewing": "复核中",
+    "completed": "已完成",
+    "failed": "已失败",
+    "interrupted": "已中断",
+    "rejected": "已拒绝",
+}
+
+# 状态转换表：{from_state: {to_state: default_event}}
+TRANSITIONS = {
+    "idle": {
+        "running": "start",
+        "waiting_approval": "approval_requested",
+        "rejected": "approval_rejected",
+    },
+    "waiting_approval": {
+        "running": "approval_granted",
+        "rejected": "approval_rejected",
+        "idle": "reset",
+    },
+    "running": {
+        "reviewing": "review_started",
+        "blocked": "task_blocked",
+        "paused": "task_paused",
+        "waiting_approval": "approval_requested",
+        "completed": "run_completed",
+        "failed": "run_failed",
+        "interrupted": "task_interrupted",
+    },
+    "reviewing": {
+        "completed": "review_passed",
+        "running": "review_rework",
+        "blocked": "review_max_rounds",
+        "failed": "review_failed",
+        "interrupted": "task_interrupted",
+    },
+    "blocked": {
+        "running": "resume",
+        "failed": "fail_blocked",
+        "idle": "reset",
+    },
+    "paused": {
+        "running": "resume",
+        "idle": "reset",
+    },
+    "interrupted": {
+        "running": "retry",
+        "idle": "reset",
+    },
+    "completed": {
+        "running": "retry",
+        "idle": "reset",
+    },
+    "failed": {
+        "running": "retry",
+        "idle": "reset",
+    },
+    "rejected": {
+        "running": "retry",
+        "idle": "reset",
+    },
+}
+
+# 异常四分类
+FAILURE_KINDS = (
+    "recoverable",
+    "unrecoverable",
+    "needs_human",
+    "external_unavailable",
+)
+
+QUOTA_EXHAUSTED_RE = re.compile(
+    r"(quota|rate[ -]?limit|\b429\b|too\s+many\s+requests|额度|余额不足|insufficient[_\s-]*quota)",
+    re.IGNORECASE,
+)
+
+
+class InvalidTransition(ValueError):
+    """非法状态转换异常：抛出时不写盘、不发射事件。"""
+
+    def __init__(self, from_state, to_state, event="", actor=""):
+        self.from_state = from_state
+        self.to_state = to_state
+        self.event = event
+        self.actor = actor
+        super().__init__(
+            f"非法状态转换: {from_state!r} -> {to_state!r} (event={event!r}, actor={actor!r})"
+        )
+
+
+def normalize_status(raw_status):
+    """将旧 status 值映射到 v2.2 统一状态名；空值默认为 idle。"""
+    if not raw_status:
+        return "idle"
+    key = str(raw_status).strip()
+    return LEGACY_STATUS_MAP.get(key, key)
+
+
+def normalize_status_dict(status):
+    """原地归一化 status dict 中的旧 status 值，保留其余字段。"""
+    if not isinstance(status, dict):
+        return status
+    raw = status.get("status")
+    mapped = normalize_status(raw)
+    if raw != mapped:
+        status["status"] = mapped
+        if raw == "error" and not status.get("failureKind"):
+            status["failureKind"] = "unrecoverable"
+    return status
+
+
+def classify_failure(error_text, timed_out=False):
+    """对运行异常进行四分类，返回 (failureKind, blockCause, reason)。"""
+    text = str(error_text or "")
+    if QUOTA_EXHAUSTED_RE.search(text):
+        return (
+            "external_unavailable",
+            "quota_exhausted",
+            "检测到额度耗尽/限流错误（quota/rate limit/429）",
+        )
+    if timed_out:
+        return (
+            "unrecoverable",
+            None,
+            "执行超时且无可用替补，按 unrecoverable 处理",
+        )
+    return (
+        "unrecoverable",
+        None,
+        "无法判定异常类别，默认按 unrecoverable 处理",
+    )
 
 # 开跑前高风险信号规则表（可维护，覆盖中英文关键词）
 RISK_RULES = (
@@ -1031,7 +1190,7 @@ def create_task(cfg, title, brief, acceptance, config_path=None):
     (d / "brief.md").write_text(brief or "", encoding="utf-8")
     (d / "acceptance.md").write_text(acceptance or "", encoding="utf-8")
     status = {
-        "id": task_id, "title": title or task_id, "status": "created",
+        "id": task_id, "title": title or task_id, "status": "idle",
         "createdAt": _now_iso(), "updatedAt": _now_iso(),
         "supervisorEmployeeId": None, "executorEmployeeId": None,
         "reviewerEmployeeId": None, "reviewRounds": 0, "lastReviewVerdict": None,
@@ -1125,6 +1284,7 @@ def update_status(task_dir_path, mutator, timeout=5, touch_updated_at=True):
     with status_file_lock(d, timeout=timeout):
         if status_path.exists():
             status = json.loads(status_path.read_text(encoding="utf-8"))
+            normalize_status_dict(status)
         else:
             status = {}
         result = mutator(status)
@@ -1134,6 +1294,76 @@ def update_status(task_dir_path, mutator, timeout=5, touch_updated_at=True):
             status = result
         _write_status_unlocked(d, status, touch_updated_at=touch_updated_at)
         return status
+
+
+def transition_status(
+    task_dir_path,
+    to,
+    event,
+    actor,
+    detail=None,
+    *,
+    extra_fields=None,
+    guard=None,
+    task_id=None,
+    timeout=5,
+):
+    """唯一状态转换入口：校验转换表 -> 原子更新 status.json -> 发射 state_changed 事件。
+
+    非法转换抛出 InvalidTransition 且不写盘、不发事件。
+    若传入 guard(fresh) 且返回 False，则取消本次转换并返回 None。
+    """
+    if to not in TASK_STATES:
+        raise InvalidTransition(None, to, event=event, actor=actor)
+    d = Path(task_dir_path)
+    meta = {"applied": False, "from": None, "task_id": task_id}
+
+    def _mutate(st):
+        if not st:
+            st = {}
+        normalize_status_dict(st)
+        if guard is not None and not guard(st):
+            return False
+        from_state = normalize_status(st.get("status"))
+        allowed = TRANSITIONS.get(from_state, {})
+        if to not in allowed:
+            raise InvalidTransition(from_state, to, event=event, actor=actor)
+        st["status"] = to
+        st["prevStatus"] = from_state
+        st["statusEvent"] = event
+        st["statusActor"] = actor
+        st["statusChangedAt"] = _now_iso()
+        if detail is not None:
+            st["statusDetail"] = detail
+        if extra_fields:
+            for k, v in extra_fields.items():
+                if k != "status":
+                    st[k] = v
+        meta["applied"] = True
+        meta["from"] = from_state
+        if not meta["task_id"]:
+            meta["task_id"] = st.get("id") or d.name
+        return st
+
+    written = update_status(d, _mutate, timeout=timeout)
+    if not meta["applied"]:
+        return None
+    ev_data = {
+        "from": meta["from"],
+        "to": to,
+        "event": event,
+        "actor": actor,
+    }
+    if detail is not None:
+        ev_data["detail"] = detail
+    emit_event(
+        d,
+        actor or "system",
+        "state_changed",
+        ev_data,
+        task_id=meta["task_id"],
+    )
+    return written
 
 
 def task_dir(cfg, task_id, config_path=None):
@@ -1169,7 +1399,9 @@ def _read_tail_text(path, max_bytes):
 
 def get_task(cfg, task_id, config_path=None, max_log_bytes=None):
     d = task_dir(cfg, task_id, config_path)
-    status = json.loads((d / "status.json").read_text(encoding="utf-8"))
+    status = normalize_status_dict(
+        json.loads((d / "status.json").read_text(encoding="utf-8"))
+    )
 
     def read(name):
         try:
@@ -1203,7 +1435,7 @@ def list_tasks(cfg, config_path=None):
                 status_file = os.path.join(entry.path, "status.json")
                 try:
                     with open(status_file, "r", encoding="utf-8") as f:
-                        out.append(json.load(f))
+                        out.append(normalize_status_dict(json.load(f)))
                 except (OSError, ValueError):
                     continue
     except OSError:
@@ -2169,12 +2401,17 @@ def reject_task(task_dir_path, approver="boss", reason=""):
     status_path = d / "status.json"
     if status_path.exists():
         try:
-            def _mark_rejected(st):
-                if not st:
-                    return False
-                st["status"] = "rejected"
-
-            update_status(d, _mark_rejected)
+            cur = normalize_status_dict(
+                json.loads(status_path.read_text(encoding="utf-8"))
+            )
+            if cur and cur.get("status") != "rejected":
+                transition_status(
+                    d,
+                    "rejected",
+                    "approval_rejected",
+                    approver or "boss",
+                    detail=reason or None,
+                )
         except (OSError, ValueError):
             pass
     emit_event(
@@ -2276,7 +2513,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
     """
     d = task_dir(cfg, task_id, config_path)
     status_path = d / "status.json"
-    status = json.loads(status_path.read_text(encoding="utf-8"))
+    status = normalize_status_dict(json.loads(status_path.read_text(encoding="utf-8")))
     log_file = d / "log.txt"
     log_lock = threading.Lock()
     log_fh = open(log_file, "a", encoding="utf-8", buffering=1)
@@ -2314,6 +2551,22 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
         with status_lock:
             _save_status_locked()
 
+    def _transition(to, event, actor="system", detail=None, extra_fields=None):
+        with status_lock:
+            written = transition_status(
+                d,
+                to,
+                event,
+                actor,
+                detail=detail,
+                extra_fields=extra_fields,
+                task_id=task_id,
+            )
+            if isinstance(written, dict):
+                status.clear()
+                status.update(written)
+            return written
+
     def stop_heartbeat():
         hb_stop.set()
         if hb_thread is not None and hb_thread.is_alive():
@@ -2330,7 +2583,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                     stop_flag = {"stop": False}
 
                     def _beat(fresh):
-                        if not fresh or fresh.get("status") != "running":
+                        if not fresh or fresh.get("status") not in ("running", "reviewing"):
                             stop_flag["stop"] = True
                             return False
                         fresh["heartbeatAt"] = _now_iso()
@@ -2366,8 +2619,9 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             approval = _read_approval(d)
             if isinstance(approval, dict) and approval.get("status") == "rejected":
                 if status.get("status") != "rejected":
-                    status["status"] = "rejected"
-                    save_status()
+                    if status.get("status") not in ("idle", "waiting_approval"):
+                        _transition("idle", "reset", "system", detail="reset before rejected")
+                    _transition("rejected", "approval_rejected", "system")
                 log(f"[{_now_iso()}] 审批已拒绝，任务不启动")
                 return status
 
@@ -2389,8 +2643,15 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                     d / "approval.json",
                     json.dumps(approval_payload, ensure_ascii=False, indent=2) + "\n",
                 )
-                status["status"] = "waiting_approval"
-                save_status()
+                if status.get("status") != "waiting_approval":
+                    if status.get("status") not in ("idle", "running"):
+                        _transition("idle", "reset", "system", detail="brief changed before re-run")
+                    _transition(
+                        "waiting_approval",
+                        "approval_requested",
+                        "system",
+                        detail=f"high risk ({len(risk['hits'])} hits)",
+                    )
                 emit_event(
                     d,
                     "system",
@@ -2423,14 +2684,21 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             mcp_path = d / "mcp.json"
             mcp_path.write_text(json.dumps(mcp_data, ensure_ascii=False, indent=2) + "\n",
                                 encoding="utf-8")
-        status["status"] = "running"
-        status["executorEmployeeId"] = executor["id"]
-        status["heartbeatAt"] = _now_iso()
-        status["pid"] = pid
-        status["attemptId"] = None
-        status["reviewRounds"] = 0
-        status["lastReviewVerdict"] = None
-        save_status()
+        cur_st = normalize_status(status.get("status"))
+        start_event = (TRANSITIONS.get(cur_st) or {}).get("running", "start")
+        _transition(
+            "running",
+            start_event,
+            "system",
+            extra_fields={
+                "executorEmployeeId": executor["id"],
+                "heartbeatAt": _now_iso(),
+                "pid": pid,
+                "attemptId": None,
+                "reviewRounds": 0,
+                "lastReviewVerdict": None,
+            },
+        )
         if heartbeat_interval is not None and heartbeat_interval > 0:
             hb_thread = threading.Thread(
                 target=_heartbeat_loop,
@@ -2448,6 +2716,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
         review_max_rounds = int((cfg.get("settings") or {}).get("reviewMaxRounds", 2))
         pending_review_findings = None
         last_error = ""
+        last_timed_out = False
 
         while True:
             sup_passed = False
@@ -2515,8 +2784,13 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                     break
                 if r["code"] == 0 and attempt["verdict"] == "fail":
                     stop_heartbeat()
-                    status["status"] = "fail"
-                    save_status()
+                    _transition(
+                        "failed",
+                        "run_failed",
+                        "system",
+                        detail="supervisor verdict FAIL",
+                        extra_fields={"failureKind": "unrecoverable"},
+                    )
                     emit_event(d, "system", "run_finished", {"verdict": "fail"},
                                attempt_id=attempt_id, task_id=task_id)
                     write_task_audit(
@@ -2527,6 +2801,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                     return status
 
                 last_error = (r["stderr"] or r["stdout"] or "").strip()[-500:]
+                last_timed_out = bool(r["timedOut"])
                 employee_fault = (r["timedOut"] or is_auth_quota_error(output)
                                   or sup.get("enabled") is False or sup.get("type") == "manual")
                 if employee_fault and i < len(candidates) - 1:
@@ -2568,8 +2843,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             if not rev_candidates:
                 log("[reviewer] 无可用非 API reviewer 员工，跳过独立复核，直接按监工 PASS 完成")
                 stop_heartbeat()
-                status["status"] = "pass"
-                save_status()
+                _transition("completed", "run_completed", "system", detail="no reviewer; supervisor PASS")
                 emit_event(d, "system", "run_finished", {"verdict": "pass"},
                            attempt_id=passed_attempt_id, task_id=task_id)
                 write_task_audit(
@@ -2580,6 +2854,13 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 return status
 
             review_round = int(status.get("reviewRounds") or 0) + 1
+            _transition(
+                "reviewing",
+                "review_started",
+                "system",
+                detail=f"round {review_round}",
+                extra_fields={"heartbeatAt": _now_iso()},
+            )
             rev_prompt = build_reviewer_prompt(str(d), attempt_id=passed_attempt_id, cfg=cfg)
             (d / "reviewer-prompt.txt").write_text(rev_prompt, encoding="utf-8")
 
@@ -2626,6 +2907,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                     break
 
                 last_error = (rr["stderr"] or rr["stdout"] or "").strip()[-500:]
+                last_timed_out = bool(rr["timedOut"])
                 rev_fault = (rr["timedOut"] or is_auth_quota_error(rev_output)
                              or rev.get("enabled") is False)
                 if rev_fault and j < len(rev_candidates) - 1:
@@ -2667,8 +2949,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
 
             if verdict == "PASS":
                 stop_heartbeat()
-                status["status"] = "pass"
-                save_status()
+                _transition("completed", "review_passed", "system")
                 emit_event(d, "system", "run_finished", {"verdict": "pass"},
                            attempt_id=passed_attempt_id, task_id=task_id)
                 write_task_audit(
@@ -2680,8 +2961,13 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
 
             if verdict == "FAIL":
                 stop_heartbeat()
-                status["status"] = "fail"
-                save_status()
+                _transition(
+                    "failed",
+                    "review_failed",
+                    "system",
+                    detail="reviewer verdict FAIL",
+                    extra_fields={"failureKind": "unrecoverable"},
+                )
                 emit_event(d, "system", "run_finished", {"verdict": "fail"},
                            attempt_id=passed_attempt_id, task_id=task_id)
                 write_task_audit(
@@ -2694,9 +2980,13 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             # NEEDS_REVISION
             if status["reviewRounds"] >= review_max_rounds:
                 stop_heartbeat()
-                status["status"] = "blocked"
-                status["blockCause"] = "review_max_rounds"
-                save_status()
+                _transition(
+                    "blocked",
+                    "review_max_rounds",
+                    "system",
+                    detail=f"review rounds {status['reviewRounds']}/{review_max_rounds}",
+                    extra_fields={"blockCause": "review_max_rounds"},
+                )
                 emit_event(d, "reviewer", "review_blocked",
                            {"attemptId": passed_attempt_id,
                             "reviewRounds": status["reviewRounds"],
@@ -2713,18 +3003,73 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 log(f"结果: BLOCKED（Reviewer 返工已达上限 {review_max_rounds} 轮，等待老板仲裁）")
                 return status
 
+            _transition(
+                "running",
+                "review_rework",
+                "system",
+                detail=f"round {status['reviewRounds']}/{review_max_rounds}",
+            )
             pending_review_findings = findings if findings else [
                 "Reviewer 判定 NEEDS_REVISION，但未提供具体 findings，请对照 brief.md 和 acceptance.md 全面复查并修复。"
             ]
             log(f"[reviewer] 判定 NEEDS_REVISION（第 {status['reviewRounds']}/{review_max_rounds} 轮），将 {len(findings)} 条 findings 拼入下一轮监工 prompt 返工")
 
         stop_heartbeat()
-        status["status"] = "error"
-        status["report"] = last_error or status.get("report", "")
-        save_status()
-        emit_event(d, "system", "run_finished",
-                   {"verdict": "error", "error": last_error[-300:]}, task_id=task_id)
-        log(f"结果: ERROR {last_error}")
+        failure_kind, block_cause, failure_reason = classify_failure(
+            last_error, timed_out=last_timed_out
+        )
+        final_report = last_error or status.get("report", "")
+        if failure_kind == "external_unavailable" and block_cause == "quota_exhausted":
+            _transition(
+                "blocked",
+                "quota_exhausted",
+                "system",
+                detail=failure_reason,
+                extra_fields={
+                    "failureKind": failure_kind,
+                    "blockCause": block_cause,
+                    "failureReason": failure_reason,
+                    "report": final_report,
+                },
+            )
+            emit_event(
+                d,
+                "system",
+                "run_finished",
+                {
+                    "verdict": "blocked",
+                    "failureKind": failure_kind,
+                    "blockCause": block_cause,
+                    "error": last_error[-300:],
+                },
+                task_id=task_id,
+            )
+            log(f"结果: BLOCKED（额度耗尽/限流） {last_error}")
+            return status
+
+        _transition(
+            "failed",
+            "run_failed",
+            "system",
+            detail=failure_reason,
+            extra_fields={
+                "failureKind": failure_kind,
+                "failureReason": failure_reason,
+                "report": final_report,
+            },
+        )
+        emit_event(
+            d,
+            "system",
+            "run_finished",
+            {
+                "verdict": "failed",
+                "failureKind": failure_kind,
+                "error": last_error[-300:],
+            },
+            task_id=task_id,
+        )
+        log(f"结果: FAILED ({failure_kind}) {last_error}")
         return status
     finally:
         stop_heartbeat()
@@ -2737,7 +3082,7 @@ def reconcile_tasks(cfg, config_path=None, stale_seconds=180):
     changed = []
     for status in list_tasks(cfg, config_path):
         d = task_dir(cfg, status["id"], config_path)
-        if status.get("status") != "running":
+        if status.get("status") not in ("running", "reviewing"):
             check_unconfirmed_inbox_messages(d, task_id=status["id"])
             continue
         stamp = status.get("heartbeatAt") or status.get("updatedAt") or ""
@@ -2763,24 +3108,29 @@ def reconcile_tasks(cfg, config_path=None, stale_seconds=180):
                 continue
 
         # 写时复查：在文件锁内重新读一遍，状态/心跳/pid/attemptId 已变则不误杀
-        marked = {"ok": False}
-
-        def _mark_interrupted(fresh):
-            if (not fresh
-                    or fresh.get("status") != "running"
-                    or fresh.get("heartbeatAt") != status.get("heartbeatAt")
-                    or fresh.get("pid") != status.get("pid")
-                    or fresh.get("attemptId") != status.get("attemptId")):
-                return False
-            fresh["status"] = "interrupted"
-            fresh["blockCause"] = "interrupted"
-            marked["ok"] = True
+        def _guard(fresh):
+            return bool(
+                fresh
+                and fresh.get("status") in ("running", "reviewing")
+                and fresh.get("heartbeatAt") == status.get("heartbeatAt")
+                and fresh.get("pid") == status.get("pid")
+                and fresh.get("attemptId") == status.get("attemptId")
+            )
 
         try:
-            update_status(d, _mark_interrupted)
+            updated = transition_status(
+                d,
+                "interrupted",
+                "task_interrupted",
+                "system",
+                detail=f"stale {int(age)}s",
+                extra_fields={"blockCause": "interrupted"},
+                guard=_guard,
+                task_id=status["id"],
+            )
         except (OSError, ValueError):
             continue
-        if not marked["ok"]:
+        if updated is None:
             continue
         emit_event(d, "system", "task_interrupted",
                    {"staleSeconds": int(age)}, task_id=status["id"])

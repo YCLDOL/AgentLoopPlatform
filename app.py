@@ -457,8 +457,9 @@ def apply_theme(name):
     globals()["GREEN"] = t["ACCENT"]
     GLASS_TOKENS = _glass_tokens(t)
     globals()["STATUS_COLORS"] = {
-        "pass": t["GREEN_TEXT"], "fail": t["RED_TEXT"], "error": t["RED_TEXT"],
-        "running": t["AMBER_TEXT"], "created": t["GRAY"],
+        "completed": t["GREEN_TEXT"], "failed": t["RED_TEXT"],
+        "running": t["AMBER_TEXT"], "idle": t["GRAY"],
+        "paused": t["AMBER_TEXT"], "reviewing": t["CYAN_TEXT"],
         "interrupted": t["AMBER_TEXT"], "waiting_approval": t["AMBER_TEXT"],
         "rejected": t["RED_TEXT"], "blocked": t["RED_TEXT"]}
     globals()["ROLE_COLORS"] = {
@@ -621,9 +622,7 @@ def mono_font(pixel_size=12, bold=False, letter_spacing=0.0):
 ROLE_SHORT = {"manual": "Muse / 人工", "agy": "Antigravity",
               "codebuddy": "WorkBuddy", "openai-compat": "API 员工"}
 
-STATUS_LABELS = {"pass": "PASS", "fail": "FAIL", "error": "出错",
-                 "running": "运行中", "created": "待运行", "interrupted": "已中断",
-                 "waiting_approval": "待审批", "rejected": "已拒绝", "blocked": "已阻塞"}
+STATUS_LABELS = engine.STATUS_LABELS
 
 # ---- 四工位视图（Batch 2 UI，STATIONS 由 apply_theme 生成）----
 
@@ -634,9 +633,9 @@ def _pill_kind(state_text):
     t = str(state_text or "")
     if any(k in t for k in ("PASS", "已汇报", "已规划", "已完成")):
         return "green"
-    if any(k in t for k in ("运行中", "执行中", "审查中", "待审批", "已中断", "已派发")):
+    if any(k in t for k in ("运行中", "执行中", "审查中", "复核中", "待审批", "已中断", "已暂停", "已派发")):
         return "amber"
-    if any(k in t for k in ("FAIL", "阻塞", "拒绝", "出错", "NEEDS_REVISION")):
+    if any(k in t for k in ("FAIL", "阻塞", "拒绝", "出错", "已失败", "NEEDS_REVISION")):
         return "red"
     if t in ("", "—", "待运行"):
         return "gray"
@@ -1491,9 +1490,10 @@ class SettingsDialog(QDialog):
         for status in engine.list_tasks(self.cfg):
             if not status.get("archived"):
                 continue
+            st = engine.normalize_status(status.get("status"))
             item = QListWidgetItem(
                 f"{status.get('title') or status['id']}  ·  "
-                f"{STATUS_LABELS.get(status['status'], status['status'])}  ·  {status['id']}")
+                f"{STATUS_LABELS.get(st, st)}  ·  {status['id']}")
             item.setData(Qt.UserRole, status["id"])
             self.archived_list.addItem(item)
         if self.archived_list.count() == 0:
@@ -2937,19 +2937,21 @@ class MainWindow(QMainWindow):
         return ROLE_SHORT.get(emp_id) or emp.get("name") or emp_id
 
     def _station_state(self, role, status, evs):
-        st = (status or {}).get("status") or ""
+        raw_st = (status or {}).get("status")
+        st = engine.normalize_status(raw_st) if raw_st else ""
         types = [str(e.get("type") or "") for e in evs]
         if role == "planner":
             return {"waiting_approval": "待审批", "blocked": "已阻塞",
                     "rejected": "已拒绝"}.get(st, "已规划" if evs else "—")
         if role == "supervisor":
-            return {"running": "运行中", "pass": "PASS", "fail": "FAIL",
+            return {"running": "运行中", "completed": "已完成", "failed": "已失败",
+                    "reviewing": "复核中", "paused": "已暂停",
                     "blocked": "已阻塞", "waiting_approval": "待审批"}.get(st, STATUS_LABELS.get(st, "—"))
         if role == "executor":
             if "executor_reported" in types:
                 return "已汇报"
             if "executor_dispatched" in types:
-                return "执行中" if st == "running" else "已派发"
+                return "执行中" if st in ("running", "reviewing") else "已派发"
             return "—"
         verdict = (status or {}).get("lastReviewVerdict")
         rounds = (status or {}).get("reviewRounds") or 0
@@ -2977,7 +2979,8 @@ class MainWindow(QMainWindow):
             return
         if status is None:
             try:
-                status = json.loads((d / "status.json").read_text(encoding="utf-8"))
+                status = engine.normalize_status_dict(
+                    json.loads((d / "status.json").read_text(encoding="utf-8")))
             except Exception:
                 status = {}
         try:
@@ -3049,7 +3052,7 @@ class MainWindow(QMainWindow):
         self.inbox_list_label.setText("\n".join(lines) or "暂无留言")
 
     def _update_banners(self, status, d):
-        st = (status or {}).get("status")
+        st = engine.normalize_status((status or {}).get("status"))
         if st == "waiting_approval":
             hits = []
             try:
@@ -3124,7 +3127,8 @@ class MainWindow(QMainWindow):
         # 空闲时只更新心跳秒数，避免每秒重读事件流/留言造成闪烁
         try:
             d = engine.task_dir(self.cfg, self.current_task_id)
-            status = json.loads((d / "status.json").read_text(encoding="utf-8"))
+            status = engine.normalize_status_dict(
+                json.loads((d / "status.json").read_text(encoding="utf-8")))
             self.heartbeat_label.setText(_heartbeat_text(status))
         except Exception:
             pass
@@ -3507,15 +3511,16 @@ class MainWindow(QMainWindow):
                 lay = QHBoxLayout(row)
                 lay.setContentsMargins(SP_XS, SP_XS, SP_XS, SP_XS)
                 lay.setSpacing(SP_SM)
-                lay.addWidget(dot_label(STATUS_COLORS.get(status["status"], GRAY)))
+                st = engine.normalize_status(status.get("status"))
+                lay.addWidget(dot_label(STATUS_COLORS.get(st, GRAY)))
                 prefix = "★ " if status.get("pinned") else ""
                 suffix = "（已归档）" if status.get("archived") else ""
                 title = QLabel(prefix + (status.get("title") or status["id"]) + suffix)
                 title.setStyleSheet(
                     f"color: {TEXT}; font-size: {scaled_font_px(13)}px; background: transparent;")
                 lay.addWidget(title, 1)
-                state = QLabel(STATUS_LABELS.get(status["status"], status["status"]))
-                state_color = STATUS_COLORS.get(status["status"], TEXT_DIM)
+                state = QLabel(STATUS_LABELS.get(st, st))
+                state_color = STATUS_COLORS.get(st, TEXT_DIM)
                 state.setStyleSheet(
                     f"color: {state_color}; font-family: {FONT_MONO}; "
                     f"font-size: {scaled_font_px(11)}px; font-weight: bold; background: transparent;")
@@ -3625,9 +3630,10 @@ class MainWindow(QMainWindow):
         status = task["status"]
         self.task_title.setText(status.get("title") or task_id)
         self.clear_messages()
+        st = engine.normalize_status(status.get("status"))
         self.append_message(
             "系统",
-            f"任务 {task_id} · 状态 {STATUS_LABELS.get(status['status'], status['status'])}"
+            f"任务 {task_id} · 状态 {STATUS_LABELS.get(st, st)}"
             f" · 监工 {status.get('supervisorEmployeeId') or '-'}"
             f" · 执行 {status.get('executorEmployeeId') or '-'}"
             + (f" · 自动换人 {len(status['swaps'])} 次" if status.get("swaps") else ""))
@@ -3705,7 +3711,8 @@ class MainWindow(QMainWindow):
         self.sup_combo.setEnabled(True)
         self.exec_combo.setEnabled(True)
         self.refresh_tasks(select_id=task_id)
-        verdict = STATUS_LABELS.get(status["status"], status["status"])
+        st = engine.normalize_status(status.get("status"))
+        verdict = STATUS_LABELS.get(st, st)
         swaps = len(status.get("swaps") or [])
         self.append_message(
             "系统",
