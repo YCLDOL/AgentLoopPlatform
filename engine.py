@@ -203,7 +203,8 @@ DEFAULT_CONFIG = {
             "name": "反重力 Antigravity (agy CLI)",
             "type": "cli",
             "enabled": True,
-            "command": "agy -p {prompt} --model {model} --dangerously-skip-permissions --mode auto",
+            "command": "agy --model {model} --effort {effort} --dangerously-skip-permissions --mode auto",
+            "stdinFile": "supervisor-prompt.txt",
             "stdinFile": "",
             "model": "gemini-4-neon-low",
             "effort": "low",
@@ -294,6 +295,10 @@ def merge_config_defaults(cfg):
             base.update(value)
             roles[role] = base
     cfg["roles"] = roles
+    for _e in cfg.get("employees", []):
+        if _e.get("id") == "agy" and "-p {prompt}" in (_e.get("command") or ""):
+            _e["command"] = "agy --model {model} --effort {effort} --dangerously-skip-permissions --mode auto"
+            _e["stdinFile"] = "supervisor-prompt.txt"
     cfg.setdefault("version", 1)
     return cfg
 
