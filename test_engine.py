@@ -423,6 +423,132 @@ def main():
               dead_stale["id"] in reconciled_dead
               and engine.get_task(hb_cfg, dead_stale["id"], hb_path)["status"]["status"] == "interrupted")
 
+        # 12. Batch 2 第二片：执行者事件协议 + 产物核验
+        import hashlib
+
+        proto_prompt = engine.build_supervisor_prompt(
+            "/tmp/task", {"id": "codebuddy", "name": "CodeBuddy", "command": "cb"},
+            2, prompt_cfg, attempt_id="attempt_007"
+        )
+        check("监工提示词含执行者事件协议与禁改状态约束",
+              "executor/dispatch-attempt_007-<seq>.json" in proto_prompt
+              and "executor/report-attempt_007-<seq>.json" in proto_prompt
+              and "executor_dispatched" in proto_prompt
+              and "executor_reported" in proto_prompt
+              and "claimedArtifacts" in proto_prompt
+              and "status.json" in proto_prompt
+              and "events.jsonl" in proto_prompt)
+
+        abs_artifact = Path(tmp) / "abs-artifact.txt"
+        abs_artifact.write_bytes(b"abs-content-123")
+        abs_sha = hashlib.sha256(b"abs-content-123").hexdigest()
+        rel_sha = hashlib.sha256(b"rel-hello").hexdigest()
+
+        sup_proto = fake_employee(
+            tmp, "sup-proto",
+            "import json\n"
+            "from pathlib import Path\n"
+            "Path('rel_out.txt').write_bytes(b'rel-hello')\n"
+            "ex = Path('executor')\n"
+            "ex.mkdir(exist_ok=True)\n"
+            "dispatch = {\n"
+            "    'schema': 1, 'type': 'executor_dispatched',\n"
+            "    'attemptId': 'attempt_001', 'seq': 1,\n"
+            "    'executorEmployeeId': 'exec-fake',\n"
+            "    'briefSummary': 'write rel_out.txt',\n"
+            "    'dispatchedAt': '2026-12-15T00:00:00Z',\n"
+            "}\n"
+            "(ex / 'dispatch-attempt_001-1.json').write_text(json.dumps(dispatch), encoding='utf-8')\n"
+            "report = {\n"
+            "    'schema': 1, 'type': 'executor_reported',\n"
+            "    'attemptId': 'attempt_001', 'seq': 1,\n"
+            "    'status': 'done', 'summary': 'all written',\n"
+            "    'claimedArtifacts': [\n"
+            "        {'path': 'rel_out.txt', 'description': 'relative output'},\n"
+            f"        {{'path': {str(abs_artifact)!r}, 'description': 'absolute output'}},\n"
+            "        {'path': 'missing.txt', 'description': 'does not exist'},\n"
+            "    ],\n"
+            "    'reportedAt': '2026-12-15T00:01:00Z',\n"
+            "}\n"
+            "(ex / 'report-attempt_001-1.json').write_text(json.dumps(report), encoding='utf-8')\n"
+            "(ex / 'bad-json.json').write_text('{not valid json', encoding='utf-8')\n"
+            "(ex / 'missing-fields.json').write_text(json.dumps({'schema': 1, 'type': 'executor_reported'}), encoding='utf-8')\n"
+            "print('PASS')\n"
+            "print('verified')\n",
+        )
+        proto_cfg, proto_path = make_cfg(tmp, [manual, exec_fake, sup_proto], "sup-proto", [])
+        proto_task = engine.create_task(proto_cfg, "协议任务", "b", "a", proto_path)
+        proto_dir = engine.task_dir(proto_cfg, proto_task["id"], proto_path)
+        check("任务创建自动生成 executor/ 子目录", (proto_dir / "executor").is_dir())
+
+        proto_done = engine.run_task(proto_cfg, proto_task["id"], proto_path, heartbeat_interval=0)
+        proto_events = engine.get_task(proto_cfg, proto_task["id"], proto_path)["events"]
+        disp_evs = [e for e in proto_events if e["type"] == "executor_dispatched"]
+        rep_evs = [e for e in proto_events if e["type"] == "executor_reported"]
+        inv_evs = [e for e in proto_events if e["type"] == "executor_report_invalid"]
+        check("合法 dispatch/report 转成 events.jsonl 事件",
+              proto_done["status"] == "pass"
+              and len(disp_evs) == 1
+              and disp_evs[0]["schema"] == 1
+              and disp_evs[0]["role"] == "executor"
+              and disp_evs[0]["attempt_id"] == "attempt_001"
+              and disp_evs[0]["data"]["executorEmployeeId"] == "exec-fake"
+              and len(rep_evs) == 1
+              and rep_evs[0]["schema"] == 1
+              and rep_evs[0]["role"] == "executor"
+              and rep_evs[0]["data"]["status"] == "done")
+
+        rep_data = rep_evs[0]["data"]
+        claimed = rep_data["claimedArtifacts"]
+        verified = rep_data["verifiedArtifacts"]
+        v_by_path = {v["path"]: v for v in verified}
+        check("claimed 与 verified 分开且核验存在/大小/mtime/sha256/不存在",
+              len(claimed) == 3 and len(verified) == 3
+              and "sha256" not in claimed[0]
+              and v_by_path["rel_out.txt"]["exists"] is True
+              and v_by_path["rel_out.txt"]["size"] == 9
+              and bool(v_by_path["rel_out.txt"].get("mtime"))
+              and v_by_path["rel_out.txt"]["sha256"] == rel_sha
+              and v_by_path["rel_out.txt"]["hashSkipped"] is False
+              and v_by_path[str(abs_artifact)]["exists"] is True
+              and v_by_path[str(abs_artifact)]["sha256"] == abs_sha
+              and v_by_path["missing.txt"]["exists"] is False)
+
+        inv_files = {e["data"]["file"] for e in inv_evs}
+        check("坏 JSON 与缺字段不崩溃并记 executor_report_invalid",
+              inv_files == {"bad-json.json", "missing-fields.json"}
+              and all(e["role"] == "executor" and e["schema"] == 1 for e in inv_evs))
+
+        before_count = len(proto_events)
+        again = engine.ingest_executor_events(proto_dir, attempt_id="attempt_001", task_id=proto_task["id"])
+        after_events = engine.read_events(proto_dir)
+        check("重复扫描不重复发事件", again == [] and len(after_events) == before_count)
+
+        (proto_dir / "executor" / "dispatch-attempt_001-2.json").write_text(json.dumps({
+            "schema": 1, "type": "executor_dispatched",
+            "attemptId": "attempt_001", "seq": 2,
+            "executorEmployeeId": "exec-fake",
+            "briefSummary": "second run",
+            "dispatchedAt": "2026-12-15T00:02:00Z",
+        }), encoding="utf-8")
+        new_evs = engine.ingest_executor_events(proto_dir, attempt_id="attempt_001", task_id=proto_task["id"])
+        check("新增文件仅发射增量事件",
+              len(new_evs) == 1 and new_evs[0]["type"] == "executor_dispatched"
+              and new_evs[0]["data"]["seq"] == 2)
+
+        big_file = proto_dir / "big.bin"
+        big_file.write_bytes(b"x" * 64)
+        big_ver = engine.verify_claimed_artifacts(
+            proto_dir, [{"path": "big.bin", "description": "oversized"}], max_hash_bytes=32
+        )
+        check("超大产物只记大小不算哈希并标注",
+              len(big_ver) == 1
+              and big_ver[0]["exists"] is True
+              and big_ver[0]["size"] == 64
+              and big_ver[0]["sha256"] is None
+              and big_ver[0]["hashSkipped"] is True
+              and bool(big_ver[0].get("hashSkipReason")))
+
     failed = [n for n, ok in PASSED if not ok]
     print(f"\n{len(PASSED) - len(failed)}/{len(PASSED)} 通过")
     sys.exit(1 if failed else 0)

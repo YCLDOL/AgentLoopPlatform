@@ -12,6 +12,7 @@
 """
 import copy
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 import re
@@ -906,6 +907,7 @@ def create_task(cfg, title, brief, acceptance, config_path=None):
         suffix += 1
     d = root / task_id
     d.mkdir(parents=True)
+    (d / "executor").mkdir(exist_ok=True)
     (d / "brief.md").write_text(brief or "", encoding="utf-8")
     (d / "acceptance.md").write_text(acceptance or "", encoding="utf-8")
     status = {
@@ -1026,13 +1028,265 @@ def delete_task(cfg, task_id, config_path=None):
     shutil.rmtree(d)
 
 
-def build_supervisor_prompt(task_dir_path, executor, max_rounds, cfg=None):
+ARTIFACT_HASH_MAX_BYTES = 50 * 1024 * 1024  # 50 MB
+
+
+def _sha256_file(path, chunk_size=1024 * 1024):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_claimed_artifacts(task_dir_path, claimed_artifacts, max_hash_bytes=ARTIFACT_HASH_MAX_BYTES):
+    """核验执行者自述产物：存在性、大小、mtime 与 sha256（大文件跳过哈希并标注）。
+
+    相对路径按任务目录解析，绝对路径原样核验。永不抛异常。
+    """
+    base = Path(task_dir_path)
+    verified = []
+    if not isinstance(claimed_artifacts, list):
+        return verified
+    for item in claimed_artifacts:
+        if isinstance(item, dict):
+            raw_path = item.get("path")
+        elif isinstance(item, str):
+            raw_path = item
+        else:
+            verified.append({"path": "", "exists": False, "error": "invalid artifact entry"})
+            continue
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            verified.append({"path": str(raw_path or ""), "exists": False, "error": "missing path"})
+            continue
+        raw_path = raw_path.strip()
+        p = Path(raw_path)
+        target = p if p.is_absolute() else (base / p)
+        entry = {"path": raw_path, "resolvedPath": str(target), "exists": False}
+        try:
+            if not target.exists():
+                verified.append(entry)
+                continue
+            st = target.stat()
+            entry["exists"] = True
+            entry["mtime"] = datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat().replace("+00:00", "Z")
+            if target.is_dir():
+                entry["isDir"] = True
+                entry["size"] = None
+                entry["sha256"] = None
+                entry["hashSkipped"] = True
+                entry["hashSkipReason"] = "directory"
+            else:
+                entry["size"] = st.st_size
+                if st.st_size > max_hash_bytes:
+                    entry["sha256"] = None
+                    entry["hashSkipped"] = True
+                    entry["hashSkipReason"] = f"file exceeds {max_hash_bytes} bytes"
+                else:
+                    entry["sha256"] = _sha256_file(target)
+                    entry["hashSkipped"] = False
+        except OSError as err:
+            entry["error"] = str(err)
+        verified.append(entry)
+    return verified
+
+
+def _executor_file_sort_key(path):
+    name = path.name
+    m = re.match(r"^(dispatch|report)-(.+)-(\d+)\.json$", name)
+    if m:
+        kind, att, seq = m.group(1), m.group(2), int(m.group(3))
+        return (0, att, seq, 0 if kind == "dispatch" else 1, name)
+    return (1, "", 0, 2, name)
+
+
+def _validate_executor_payload(payload):
+    """校验 executor/ 下 JSON 文件结构，返回 (event_type, error_reason)。"""
+    if not isinstance(payload, dict):
+        return None, "JSON 根节点必须是对象"
+    if payload.get("schema") != 1:
+        return None, f"schema 必须为 1，实际为 {payload.get('schema')!r}"
+    ev_type = payload.get("type")
+    if ev_type == "executor_dispatched":
+        required = ("attemptId", "seq", "executorEmployeeId", "briefSummary", "dispatchedAt")
+        missing = [k for k in required if k not in payload or payload[k] is None]
+        if missing:
+            return None, f"dispatch 缺少必填字段: {', '.join(missing)}"
+        if not isinstance(payload["attemptId"], str) or not payload["attemptId"].strip():
+            return None, "attemptId 必须是非空字符串"
+        if isinstance(payload["seq"], bool) or not isinstance(payload["seq"], int):
+            return None, "seq 必须是整数"
+        return ev_type, None
+    if ev_type == "executor_reported":
+        required = ("attemptId", "seq", "status", "summary", "claimedArtifacts", "reportedAt")
+        missing = [k for k in required if k not in payload or payload[k] is None]
+        if missing:
+            return None, f"report 缺少必填字段: {', '.join(missing)}"
+        if not isinstance(payload["attemptId"], str) or not payload["attemptId"].strip():
+            return None, "attemptId 必须是非空字符串"
+        if isinstance(payload["seq"], bool) or not isinstance(payload["seq"], int):
+            return None, "seq 必须是整数"
+        if payload["status"] not in ("done", "failed"):
+            return None, f"status 必须是 done 或 failed，实际为 {payload['status']!r}"
+        if not isinstance(payload["claimedArtifacts"], list):
+            return None, "claimedArtifacts 必须是数组"
+        return ev_type, None
+    return None, f"不支持的 type: {ev_type!r}"
+
+
+def ingest_executor_events(
+    task_dir_path,
+    attempt_id=None,
+    task_id=None,
+    status=None,
+    log=None,
+    max_hash_bytes=ARTIFACT_HASH_MAX_BYTES,
+):
+    """扫描任务目录下 executor/ 新 JSON 文件并转为 events.jsonl 事件。
+
+    按文件名去重（记录在 status['executorConsumed'] 中，避免重复发事件）。
+    坏 JSON / 缺字段不崩溃，记录 executor_report_invalid 事件。
+    返回本次新发射的事件列表。
+    """
+    d = Path(task_dir_path)
+    exec_dir = d / "executor"
+    if not exec_dir.is_dir():
+        return []
+
+    own_status = status is None
+    status_path = d / "status.json"
+    if own_status:
+        try:
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            status = {}
+
+    consumed_list = status.get("executorConsumed")
+    if not isinstance(consumed_list, list):
+        consumed_list = []
+        status["executorConsumed"] = consumed_list
+    consumed_set = set(consumed_list)
+
+    try:
+        files = [
+            p for p in exec_dir.iterdir()
+            if p.is_file() and p.suffix.lower() == ".json" and not p.name.startswith(".")
+        ]
+    except OSError:
+        return []
+    files.sort(key=_executor_file_sort_key)
+
+    emitted = []
+    dirty = False
+    resolved_task_id = task_id or status.get("id") or d.name
+
+    for fpath in files:
+        fname = fpath.name
+        if fname in consumed_set:
+            continue
+        consumed_set.add(fname)
+        consumed_list.append(fname)
+        dirty = True
+
+        try:
+            payload = json.loads(fpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as err:
+            reason = f"JSON 解析失败: {err}"
+            ev = emit_event(
+                d, "executor", "executor_report_invalid",
+                {"file": fname, "reason": reason},
+                attempt_id=attempt_id, task_id=resolved_task_id,
+            )
+            emitted.append(ev)
+            if log:
+                log(f"[executor] 忽略非法文件 {fname}: {reason}")
+            continue
+
+        ev_type, err_reason = _validate_executor_payload(payload)
+        if err_reason:
+            ev_attempt = payload.get("attemptId") if isinstance(payload, dict) and isinstance(payload.get("attemptId"), str) else attempt_id
+            ev = emit_event(
+                d, "executor", "executor_report_invalid",
+                {"file": fname, "reason": err_reason},
+                attempt_id=ev_attempt or attempt_id, task_id=resolved_task_id,
+            )
+            emitted.append(ev)
+            if log:
+                log(f"[executor] 忽略非法文件 {fname}: {err_reason}")
+            continue
+
+        ev_attempt = payload["attemptId"]
+        if ev_type == "executor_dispatched":
+            data = {
+                "file": fname,
+                "attemptId": ev_attempt,
+                "seq": payload["seq"],
+                "executorEmployeeId": payload["executorEmployeeId"],
+                "briefSummary": payload["briefSummary"],
+                "dispatchedAt": payload["dispatchedAt"],
+            }
+            ev = emit_event(
+                d, "executor", "executor_dispatched", data,
+                attempt_id=ev_attempt, task_id=resolved_task_id,
+            )
+            emitted.append(ev)
+        elif ev_type == "executor_reported":
+            claimed = payload["claimedArtifacts"]
+            verified = verify_claimed_artifacts(d, claimed, max_hash_bytes=max_hash_bytes)
+            data = {
+                "file": fname,
+                "attemptId": ev_attempt,
+                "seq": payload["seq"],
+                "status": payload["status"],
+                "summary": payload["summary"],
+                "claimedArtifacts": claimed,
+                "verifiedArtifacts": verified,
+                "reportedAt": payload["reportedAt"],
+            }
+            ev = emit_event(
+                d, "executor", "executor_reported", data,
+                attempt_id=ev_attempt, task_id=resolved_task_id,
+            )
+            emitted.append(ev)
+
+    if dirty and own_status and status_path.exists():
+        write_status(d, status)
+    return emitted
+
+
+def build_supervisor_prompt(task_dir_path, executor, max_rounds, cfg=None, attempt_id=None):
     dispatch = executor_dispatch_command(executor)
     prompt_file = executor.get("stdinFile") or "executor-prompt.txt"
     cfg = cfg or {}
     safety = cfg.get("safety") or {}
     delete_rule = ("do not delete anything; " if safety.get("forbidDelete", True)
                    else "deleting files is allowed only when brief.md explicitly requires it; ")
+    att_id = attempt_id or "attempt_001"
+    exec_id = executor.get("id") or "executor"
+    dispatch_example = json.dumps({
+        "schema": 1,
+        "type": "executor_dispatched",
+        "attemptId": att_id,
+        "seq": 1,
+        "executorEmployeeId": exec_id,
+        "briefSummary": "One-sentence summary of what the executor is asked to do",
+        "dispatchedAt": "2026-01-01T00:00:00Z",
+    }, ensure_ascii=False)
+    report_example = json.dumps({
+        "schema": 1,
+        "type": "executor_reported",
+        "attemptId": att_id,
+        "seq": 1,
+        "status": "done",
+        "summary": "Short summary of executor result",
+        "claimedArtifacts": [
+            {"path": "output.txt", "description": "Generated result file"},
+        ],
+        "reportedAt": "2026-01-01T00:00:00Z",
+    }, ensure_ascii=False)
     env_notes = []
     if cfg:
         env_notes.append(browser_note(cfg))
@@ -1052,12 +1306,23 @@ def build_supervisor_prompt(task_dir_path, executor, max_rounds, cfg=None):
         "Steps:",
         "1. Read brief.md and acceptance.md in the current directory.",
         f"2. Write the executor task (from brief.md, in your own clear wording) into {prompt_file} in the current directory.",
-        f"3. Dispatch the executor by running exactly this command in the current directory: {dispatch}",
+        f"3. Before dispatching run #<seq> (starting from 1), write a structured dispatch JSON file to executor/dispatch-{att_id}-<seq>.json.",
+        f"   Dispatch the executor by running exactly this command in the current directory: {dispatch}",
         "   Wait for it to finish. It may take a few minutes.",
+        f"   Immediately after the executor finishes run #<seq>, write a structured report JSON file to executor/report-{att_id}-<seq>.json.",
         "4. Verify every acceptance criterion yourself with evidence (read the output files, run the produced code if acceptance.md says so).",
-        f"5. If any criterion fails, append the specific failures to {prompt_file} and dispatch the executor again (maximum {max_rounds} executor runs total), then verify again.",
-        f"6. Safety rules: stay inside the current directory; {delete_rule}do not edit the executor output files yourself; do not install anything unless brief.md explicitly says so.",
+        f"5. If any criterion fails, append the specific failures to {prompt_file} and dispatch the executor again (maximum {max_rounds} executor runs total; increment <seq> to 2, 3, ... and write executor/dispatch-{att_id}-<seq>.json & executor/report-{att_id}-<seq>.json for each run), then verify again.",
+        f"6. Safety rules: stay inside the current directory; {delete_rule}do not edit the executor output files yourself; do not install anything unless brief.md explicitly says so; ONLY write JSON files under executor/ - NEVER modify status.json or events.jsonl.",
         '7. Final report in Simplified Chinese, short: first line must be exactly "PASS" or "FAIL", then how many executor runs were used, then the evidence for each acceptance criterion.',
+        "",
+        "Executor event protocol (current attemptId: " + att_id + "):",
+        f"- Dispatch file path: executor/dispatch-{att_id}-<seq>.json",
+        "  Fields: schema (1), type (\"executor_dispatched\"), attemptId, seq (int >= 1), executorEmployeeId, briefSummary, dispatchedAt (ISO-8601 UTC).",
+        f"  Example: {dispatch_example}",
+        f"- Report file path: executor/report-{att_id}-<seq>.json",
+        "  Fields: schema (1), type (\"executor_reported\"), attemptId, seq (int >= 1), status (\"done\" or \"failed\"), summary, claimedArtifacts ([{path, description}]), reportedAt (ISO-8601 UTC).",
+        f"  Example: {report_example}",
+        "- Only write these JSON files inside executor/. Do NOT edit status.json or events.jsonl.",
         "",
         f"Task directory: {task_dir_path}",
     ]
@@ -1184,6 +1449,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             if cid and cid not in candidates:
                 candidates.append(cid)
 
+        (d / "executor").mkdir(exist_ok=True)
         mcp_data = mcp_config_dict(cfg)
         mcp_path = None
         if mcp_data["mcpServers"]:
@@ -1215,9 +1481,11 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             if sup is None:
                 log(f"监工候选 {candidate_id} 不存在，跳过")
                 continue
-            prompt = build_supervisor_prompt(str(d), executor, cfg["settings"]["maxRounds"], cfg)
-            (d / "supervisor-prompt.txt").write_text(prompt, encoding="utf-8")
             attempt_id = f"attempt_{len(status.get('attempts') or []) + 1:03d}"
+            prompt = build_supervisor_prompt(
+                str(d), executor, cfg["settings"]["maxRounds"], cfg, attempt_id=attempt_id
+            )
+            (d / "supervisor-prompt.txt").write_text(prompt, encoding="utf-8")
             attempt = {
                 "id": attempt_id,
                 "supervisor": sup["id"], "executor": executor["id"],
@@ -1250,6 +1518,8 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             status["attempts"].append(attempt)
             status["report"] = output.strip()[-4000:]
             status["heartbeatAt"] = _now_iso()
+            ingest_executor_events(d, attempt_id=attempt_id, task_id=task_id, status=status, log=log)
+            save_status()
             emit_event(d, "supervisor", "attempt_finished",
                        {"supervisor": sup["id"], "executor": executor["id"],
                         "code": r["code"], "timedOut": r["timedOut"],
