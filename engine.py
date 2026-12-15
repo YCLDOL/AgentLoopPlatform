@@ -1464,6 +1464,8 @@ def create_task(cfg, title, brief, acceptance, config_path=None):
     status = {
         "id": task_id, "title": title or task_id, "status": "idle",
         "createdAt": _now_iso(), "updatedAt": _now_iso(),
+        "briefHash": _sha256_text(brief or ""),
+        "acceptanceHash": _sha256_text(acceptance or ""),
         "supervisorEmployeeId": None, "executorEmployeeId": None,
         "reviewerEmployeeId": None, "reviewRounds": 0, "lastReviewVerdict": None,
         "attempts": [], "swaps": [], "report": "",
@@ -4817,3 +4819,440 @@ def write_attempt_context(
         "progress": str(progress_path),
         "failure_summary": str(failure_path),
     }
+
+
+# ── v2.7: Needs You 中心 + 决策卡 API ──────────────────────────────────────────
+
+_FRIENDLY_STATUS = {
+    "running": {"label": "工作中", "glyph": "spinner", "tone": "neutral"},
+    "reviewing": {"label": "审查中", "glyph": "spinner", "tone": "neutral"},
+    "waiting_approval": {"label": "等你批准", "glyph": "question", "tone": "amber"},
+    "blocked": {"label": "需要处理", "glyph": "question", "tone": "amber"},
+    "completed": {"label": "已完成", "glyph": "check", "tone": "green"},
+    "failed": {"label": "失败了", "glyph": "dot", "tone": "red"},
+    "paused": {"label": "已暂停", "glyph": "dot", "tone": "neutral"},
+    "interrupted": {"label": "已中断", "glyph": "dot", "tone": "amber"},
+    "idle": {"label": "待开始", "glyph": "dot", "tone": "neutral"},
+    "rejected": {"label": "已拒绝", "glyph": "dot", "tone": "red"},
+}
+
+
+def friendly_status(status, block_cause=None):
+    """内部状态 -> UI 友好文案/字形/色调。"""
+    st = normalize_status(status)
+    item = _FRIENDLY_STATUS.get(st)
+    if item is None:
+        return {"label": "状态未知", "glyph": "dot", "tone": "neutral"}
+    return dict(item)
+
+
+def _decision_item(task_id, task_name, kind, status, title, reason,
+                   recommended_action, actions, created_at, priority):
+    return {
+        "_priority": priority,
+        "item": {
+            "task_id": task_id,
+            "task_name": task_name,
+            "kind": kind,
+            "status": status,
+            "title": title,
+            "reason": reason,
+            "recommended_action": recommended_action,
+            "actions": actions,
+            "created_at": created_at,
+        },
+    }
+
+
+def needs_you_items(tasks_dir):
+    """扫描任务目录，收集需要老板处理的决策项，并按紧急度排序。"""
+    root = Path(tasks_dir)
+    if not root.is_dir():
+        return []
+    collected = []
+    try:
+        entries = sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: p.name)
+    except OSError:
+        return []
+    for d in entries:
+        status_path = d / "status.json"
+        if not status_path.is_file():
+            continue
+        try:
+            status = normalize_status_dict(
+                json.loads(status_path.read_text(encoding="utf-8"))
+            )
+        except (OSError, ValueError):
+            continue
+        if not isinstance(status, dict):
+            continue
+        if status.get("archived"):
+            continue
+        st = normalize_status(status.get("status"))
+        tid = status.get("id") or d.name
+        name = status.get("title") or tid
+        created_at = status.get("createdAt") or status.get("updatedAt") or ""
+
+        if st == "waiting_approval":
+            approval = _read_approval(d)
+            if isinstance(approval, dict) and approval.get("status") in ("approved", "rejected"):
+                continue
+            collected.append(_decision_item(
+                tid, name, "approval", st,
+                "任务需要你的批准",
+                "这项任务包含高风险操作，确认后才会开始执行。",
+                "approve",
+                [{"id": "approve", "label": "批准执行"},
+                 {"id": "reject", "label": "拒绝"}],
+                created_at, 0,
+            ))
+        elif st == "blocked":
+            cause = status.get("blockCause") or ""
+            if cause == "quota_exhausted":
+                collected.append(_decision_item(
+                    tid, name, "quota", st,
+                    "额度不足，任务暂停推进",
+                    "执行过程中遇到额度不足或限流，可换一位员工继续，或稍后再试。",
+                    "switch_employee",
+                    [{"id": "switch_employee", "label": "换替补员工"},
+                     {"id": "wait_quota", "label": "等待额度恢复"},
+                     {"id": "terminate", "label": "终止任务"}],
+                    created_at, 1,
+                ))
+            elif cause == "review_max_rounds":
+                collected.append(_decision_item(
+                    tid, name, "arbitration", st,
+                    "多轮审查未通过，需要你决定",
+                    "任务多次修改后仍未通过审查，请决定换人继续还是终止任务。",
+                    "switch_employee",
+                    [{"id": "switch_employee", "label": "换替补员工"},
+                     {"id": "terminate", "label": "终止任务"}],
+                    created_at, 2,
+                ))
+            else:
+                collected.append(_decision_item(
+                    tid, name, "blocked", st,
+                    "任务遇到阻碍，需要你处理",
+                    "任务目前无法自动继续，请查看详情后决定下一步。",
+                    "switch_employee",
+                    [{"id": "switch_employee", "label": "换替补员工"},
+                     {"id": "terminate", "label": "终止任务"}],
+                    created_at, 3,
+                ))
+        elif st == "failed":
+            if status.get("failureKind") == "needs_human":
+                continue
+            collected.append(_decision_item(
+                tid, name, "failed", st,
+                "任务执行失败，可以重试",
+                "任务没有顺利完成，你可以重新运行再试一次。",
+                "retry",
+                [{"id": "retry", "label": "重试任务"}],
+                created_at, 4,
+            ))
+        elif st == "interrupted":
+            collected.append(_decision_item(
+                tid, name, "interrupted", st,
+                "任务被中断，可以重新运行",
+                "任务运行过程中意外中断，可以重新运行继续完成。",
+                "retry",
+                [{"id": "retry", "label": "重新运行"}],
+                created_at, 5,
+            ))
+
+    collected.sort(key=lambda x: (x["_priority"], str(x["item"].get("created_at") or "")))
+    return [x["item"] for x in collected]
+
+
+def _resolve_config_arg(config):
+    if config is None:
+        return None
+    if isinstance(config, (str, Path)):
+        try:
+            return load_config(config)
+        except Exception:
+            return None
+    return config if isinstance(config, dict) else None
+
+
+def _retry_baseline_hashes(d, status):
+    """从 status / approval / checkpoint / audit / review 中取历史 brief/acceptance 哈希基线。"""
+    brief_hash = status.get("briefHash") or status.get("brief_hash")
+    acceptance_hash = status.get("acceptanceHash") or status.get("acceptance_hash")
+
+    approval = _read_approval(d)
+    if isinstance(approval, dict):
+        if not brief_hash:
+            brief_hash = approval.get("briefHash") or approval.get("approvedBriefHash")
+        if not acceptance_hash:
+            acceptance_hash = approval.get("acceptanceHash")
+
+    if not brief_hash or not acceptance_hash:
+        cp = read_attempt_checkpoint(d)
+        task_cp = (cp or {}).get("task") if isinstance(cp, dict) else None
+        if isinstance(task_cp, dict):
+            if not brief_hash:
+                brief_hash = task_cp.get("brief_hash")
+            if not acceptance_hash:
+                acceptance_hash = task_cp.get("acceptance_hash")
+
+    if not acceptance_hash:
+        audit_path = d / "audit.json"
+        if audit_path.is_file():
+            try:
+                audit = json.loads(audit_path.read_text(encoding="utf-8"))
+                if isinstance(audit, dict):
+                    acceptance_hash = audit.get("acceptanceHash")
+            except (OSError, ValueError):
+                pass
+    if not acceptance_hash:
+        review_path = d / "review.json"
+        if review_path.is_file():
+            try:
+                review = json.loads(review_path.read_text(encoding="utf-8"))
+                if isinstance(review, dict):
+                    acceptance_hash = review.get("acceptanceHash")
+            except (OSError, ValueError):
+                pass
+    return brief_hash, acceptance_hash
+
+
+def _decision_read_status(d):
+    status_path = d / "status.json"
+    if not status_path.is_file():
+        return None
+    try:
+        st = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(st, dict):
+        return None
+    normalize_status_dict(st)
+    return st
+
+
+def _decision_switch_employee(d, task_id, status, config, action_id):
+    if normalize_status(status.get("status")) != "blocked":
+        return {"ok": False, "detail": "只有被阻塞的任务才能换人继续"}
+    cfg = _resolve_config_arg(config)
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("roles"), dict):
+        return {"ok": False, "detail": "缺少有效的配置，无法换人"}
+
+    target = None
+    if ":" in action_id:
+        target = action_id.split(":", 1)[1].strip() or None
+
+    cause = status.get("blockCause") or ""
+    role_name = "reviewer" if cause == "review_max_rounds" else "supervisor"
+    role = cfg["roles"].get(role_name)
+    if not isinstance(role, dict):
+        return {"ok": False, "detail": f"未配置可用的 {role_name} 工位"}
+
+    current_id = status.get(f"{role_name}EmployeeId") or role.get("employeeId")
+    if target:
+        candidates = [target]
+    else:
+        candidates = []
+        for cid in [role.get("employeeId")] + list(role.get("fallback") or []):
+            if cid and cid != current_id and cid not in candidates:
+                candidates.append(cid)
+    if not candidates:
+        return {"ok": False, "detail": "没有可用的替补员工"}
+
+    chosen = None
+    last_err = ""
+    for cid in candidates:
+        if not target and cid == current_id:
+            continue
+        emp = get_employee(cfg, cid)
+        if emp is None:
+            last_err = f"员工不存在: {cid}"
+            continue
+        if emp.get("enabled") is False:
+            last_err = f"员工已停用: {cid}"
+            continue
+        try:
+            hc = health_check_employee(cfg, emp)
+        except Exception as exc:
+            last_err = f"{cid} 健康检查异常: {exc}"
+            continue
+        if hc.get("ok"):
+            chosen = cid
+            break
+        last_err = f"{cid} 健康检查未通过: {hc.get('detail') or '未知原因'}"
+    if chosen is None:
+        return {"ok": False, "detail": "换人失败：" + (last_err or "没有健康的替补员工")}
+
+    try:
+        swap_info = swap_role(cfg, role_name, chosen)
+    except Exception as exc:
+        return {"ok": False, "detail": f"换人失败：{exc}"}
+
+    swap_rec = {
+        "at": _now_iso(), "role": role_name,
+        "from": swap_info.get("from"), "to": chosen,
+        "reason": "老板决策换人",
+    }
+    extra = {
+        "blockCause": None,
+        "failureKind": None,
+        "heartbeatAt": _now_iso(),
+    }
+    extra[f"{role_name}EmployeeId"] = chosen
+    try:
+        updated = transition_status(
+            d, "running", "resume", "boss",
+            detail=f"switch_employee {swap_info.get('from')} -> {chosen}",
+            extra_fields=extra,
+            task_id=task_id,
+        )
+    except InvalidTransition as exc:
+        return {"ok": False, "detail": f"状态转换失败：{exc}"}
+    if not isinstance(updated, dict) or normalize_status(updated.get("status")) != "running":
+        return {"ok": False, "detail": "换人后状态未成功切换"}
+
+    def _record_swap(st):
+        swaps = list(st.get("swaps") or [])
+        swaps.append(swap_rec)
+        st["swaps"] = swaps
+
+    update_status(d, _record_swap)
+    emit_event(
+        d, "boss", "employee_switched",
+        {"role": role_name, "from": swap_info.get("from"), "to": chosen},
+        task_id=task_id,
+    )
+    return {"ok": True, "detail": f"已切换{role_name}为 {chosen}，任务继续运行"}
+
+
+def apply_decision(task_dir, action_id, config=None):
+    """执行老板决策动作；只有动作验真成功后才转换任务状态。"""
+    d = Path(task_dir)
+    status = _decision_read_status(d)
+    if status is None:
+        return {"ok": False, "detail": "任务状态文件不存在或无法读取"}
+    if not action_id:
+        return {"ok": False, "detail": "缺少决策动作"}
+    action_raw = str(action_id).strip()
+    action = action_raw.split(":", 1)[0].strip().lower()
+    task_id = status.get("id") or d.name
+    cur = normalize_status(status.get("status"))
+
+    if action == "approve":
+        if cur != "waiting_approval":
+            return {"ok": False, "detail": "当前任务不在等待审批，无法批准"}
+        try:
+            approve_task(d, approver="boss")
+        except Exception as exc:
+            return {"ok": False, "detail": f"审批失败：{exc}"}
+        brief_text, acceptance_text = _read_task_brief_acceptance(d)
+        brief_hash = _sha256_text(brief_text)
+        approval = _read_approval(d)
+        if not (isinstance(approval, dict)
+                and approval.get("status") == "approved"
+                and approval.get("approvedBriefHash") == brief_hash):
+            return {"ok": False, "detail": "审批结果校验失败"}
+        return {"ok": True, "detail": "已批准，任务可以开始执行"}
+
+    if action == "reject":
+        if cur != "waiting_approval":
+            return {"ok": False, "detail": "当前任务不在等待审批，无法拒绝"}
+        try:
+            reject_task(d, approver="boss", reason="老板拒绝执行")
+        except Exception as exc:
+            return {"ok": False, "detail": f"拒绝失败：{exc}"}
+        approval = _read_approval(d)
+        after = _decision_read_status(d) or {}
+        if not (isinstance(approval, dict)
+                and approval.get("status") == "rejected"
+                and normalize_status(after.get("status")) == "rejected"):
+            return {"ok": False, "detail": "拒绝结果校验失败"}
+        return {"ok": True, "detail": "已拒绝该任务"}
+
+    if action == "switch_employee":
+        return _decision_switch_employee(d, task_id, status, config, action_raw)
+
+    if action == "wait_quota":
+        if cur != "blocked":
+            return {"ok": False, "detail": "只有被阻塞的任务才能记录等待"}
+        now = _now_iso()
+
+        def _mutate(st):
+            st["quotaWaiting"] = True
+            st["quotaWaitCount"] = int(st.get("quotaWaitCount") or 0) + 1
+            st["lastQuotaWaitAt"] = now
+
+        updated = update_status(d, _mutate)
+        if normalize_status(updated.get("status")) != "blocked" or not updated.get("quotaWaiting"):
+            return {"ok": False, "detail": "记录等待失败"}
+        emit_event(d, "boss", "quota_wait_recorded",
+                   {"count": updated.get("quotaWaitCount"), "at": now},
+                   task_id=task_id)
+        return {"ok": True, "detail": "已记录等待，任务保持暂停"}
+
+    if action == "retry":
+        if cur not in ("failed", "interrupted"):
+            return {"ok": False, "detail": "当前任务状态不支持重试"}
+        brief_text, acceptance_text = _read_task_brief_acceptance(d)
+        brief_hash = _sha256_text(brief_text)
+        acceptance_hash = _sha256_text(acceptance_text)
+        base_brief, base_acceptance = _retry_baseline_hashes(d, status)
+        changed = []
+        if base_brief and base_brief != brief_hash:
+            changed.append("任务说明")
+        if base_acceptance and base_acceptance != acceptance_hash:
+            changed.append("验收标准")
+        confirmed = (
+            action_raw.lower() in ("retry:confirm", "retry_confirm", "confirm_retry")
+            or bool(status.get("retryConfirmed"))
+            or bool(status.get("confirmed"))
+            or (d / "retry_confirm.json").is_file()
+        )
+        if changed and not confirmed:
+            return {
+                "ok": False,
+                "detail": f"{'、'.join(changed)}已修改，请确认后再重试",
+            }
+        extra = {
+            "failureKind": None,
+            "failureReason": "",
+            "blockCause": None,
+            "retryRequestedAt": _now_iso(),
+            "briefHash": brief_hash,
+            "acceptanceHash": acceptance_hash,
+        }
+        try:
+            updated = transition_status(
+                d, "running", "retry", "boss",
+                detail="retry by boss" + (" (confirmed)" if confirmed and changed else ""),
+                extra_fields=extra,
+                task_id=task_id,
+            )
+        except InvalidTransition as exc:
+            return {"ok": False, "detail": f"状态转换失败：{exc}"}
+        if not isinstance(updated, dict) or normalize_status(updated.get("status")) != "running":
+            return {"ok": False, "detail": "重试状态切换失败"}
+        return {"ok": True, "detail": "已重新启动任务"}
+
+    if action == "terminate":
+        if cur != "blocked":
+            return {"ok": False, "detail": "只有被阻塞的任务才能人工终止"}
+        try:
+            updated = transition_status(
+                d, "failed", "fail_blocked", "boss",
+                detail="人工终止",
+                extra_fields={
+                    "failureKind": "needs_human",
+                    "failureReason": "老板人工终止任务",
+                },
+                task_id=task_id,
+            )
+        except InvalidTransition as exc:
+            return {"ok": False, "detail": f"状态转换失败：{exc}"}
+        if (not isinstance(updated, dict)
+                or normalize_status(updated.get("status")) != "failed"
+                or updated.get("failureKind") != "needs_human"):
+            return {"ok": False, "detail": "终止状态校验失败"}
+        return {"ok": True, "detail": "已终止该任务"}
+
+    return {"ok": False, "detail": f"未知决策动作: {action_raw}"}

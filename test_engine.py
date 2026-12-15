@@ -2012,6 +2012,244 @@ def main():
               and cp26.get("recovery", {}).get("session_id") == "sess_v26_rev_001")
 
     check("fill_template prompt quoted", ('"$env:AGENT_LOOP_PROMPT"' in engine.fill_template("agy -p {prompt}", {"model":"","effort":""})) if engine.IS_WIN else True)
+
+    with tempfile.TemporaryDirectory() as tmp27_root:
+        tmp27 = Path(tmp27_root)
+        # 22.1 friendly_status 全状态覆盖
+        expected_friendly = {
+            "running": ("工作中", "spinner", "neutral"),
+            "reviewing": ("审查中", "spinner", "neutral"),
+            "waiting_approval": ("等你批准", "question", "amber"),
+            "blocked": ("需要处理", "question", "amber"),
+            "completed": ("已完成", "check", "green"),
+            "failed": ("失败了", "dot", "red"),
+            "paused": ("已暂停", "dot", "neutral"),
+            "interrupted": ("已中断", "dot", "amber"),
+            "idle": ("待开始", "dot", "neutral"),
+            "rejected": ("已拒绝", "dot", "red"),
+        }
+        fs_ok = True
+        for st, (label, glyph, tone) in expected_friendly.items():
+            got = engine.friendly_status(st)
+            if (got.get("label"), got.get("glyph"), got.get("tone")) != (label, glyph, tone):
+                fs_ok = False
+        check("friendly_status 覆盖全部 10 个内部状态",
+              fs_ok and engine.friendly_status("blocked", "quota_exhausted")["label"] == "需要处理")
+
+        # 22.2 needs_you_items 收集、过滤与排序
+        ny_root = tmp27 / "needs_root"
+        ny_root.mkdir()
+
+        def _v27_task(root, tid, st, **fields):
+            d = root / tid
+            d.mkdir(parents=True)
+            payload = {
+                "id": tid, "title": fields.pop("title", tid), "status": st,
+                "createdAt": fields.pop("createdAt", "2026-12-15T00:00:00Z"),
+                "updatedAt": "2026-12-15T00:00:00Z",
+            }
+            payload.update(fields)
+            (d / "status.json").write_text(
+                json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+            )
+            return d
+
+        _v27_task(ny_root, "t-interrupted", "interrupted", createdAt="2026-12-15T00:05:00Z")
+        _v27_task(ny_root, "t-failed", "failed", failureKind="unrecoverable",
+                  createdAt="2026-12-15T00:04:00Z")
+        _v27_task(ny_root, "t-blocked", "blocked", blockCause="other_reason",
+                  createdAt="2026-12-15T00:03:00Z")
+        _v27_task(ny_root, "t-arb", "blocked", blockCause="review_max_rounds",
+                  createdAt="2026-12-15T00:02:00Z")
+        _v27_task(ny_root, "t-quota", "blocked", blockCause="quota_exhausted",
+                  createdAt="2026-12-15T00:01:30Z")
+        _v27_task(ny_root, "t-approval", "waiting_approval",
+                  createdAt="2026-12-15T00:01:00Z")
+        _v27_task(ny_root, "t-terminated", "failed", failureKind="needs_human")
+        _v27_task(ny_root, "t-done", "completed")
+        _v27_task(ny_root, "t-approved", "waiting_approval")
+        (ny_root / "t-approved" / "approval.json").write_text(
+            json.dumps({"status": "approved"}, ensure_ascii=False), encoding="utf-8"
+        )
+        ny_items = engine.needs_you_items(ny_root)
+        ny_kinds = [it["kind"] for it in ny_items]
+        ny_ids = [it["task_id"] for it in ny_items]
+        req_keys = {"task_id", "task_name", "kind", "status", "title", "reason",
+                    "recommended_action", "actions", "created_at"}
+        bad_tokens = ("waiting_approval", "blocked", "failed", "interrupted",
+                      "quota_exhausted", "review_max_rounds", "unrecoverable")
+        check("needs_you_items 收集全类型并按审批>额度>仲裁>失败>中断排序",
+              ny_ids == ["t-approval", "t-quota", "t-arb", "t-blocked", "t-failed", "t-interrupted"]
+              and ny_kinds == ["approval", "quota", "arbitration", "blocked", "failed", "interrupted"]
+              and len(ny_items) == 6)
+        check("needs_you_items 字段完整、文案友好不暴露内部状态名且带动作列表",
+              all(req_keys <= set(it.keys()) for it in ny_items)
+              and all(it["actions"] and all({"id", "label"} <= set(a.keys()) for a in it["actions"])
+                      for it in ny_items)
+              and all(it["recommended_action"] in [a["id"] for a in it["actions"]]
+                      for it in ny_items)
+              and all(not any(tok in (it["title"] + it["reason"]) for tok in bad_tokens)
+                      for it in ny_items)
+              and "额度" in ny_items[1]["reason"]
+              and "审查" in ny_items[2]["reason"])
+
+        # 22.3 决策动作：审批/拒绝 + 非审批任务失败不改状态
+        sup_bad = fake_employee(
+            tmp27, "sup-bad", "print('PASS')\n",
+            healthCheck=f'{CALL}"{PY}" -c "import sys; sys.exit(1)"',
+        )
+        sup_bad2 = fake_employee(
+            tmp27, "sup-bad2", "print('PASS')\n",
+            healthCheck=f'{CALL}"{PY}" -c "import sys; sys.exit(1)"',
+        )
+        sup_good = fake_employee(tmp27, "sup-good", "print('PASS')\n")
+        sup_good2 = fake_employee(tmp27, "sup-good2", "print('PASS')\n")
+        cfg27, cfg27_path = make_cfg(
+            tmp27, [manual, exec_fake, sup_bad, sup_bad2, sup_good, sup_good2],
+            "sup-bad", ["sup-good", "sup-good2"], executor="manual",
+        )
+        cfg27["roles"]["reviewer"] = {"label": "审查", "employeeId": "sup-bad",
+                                      "fallback": ["sup-good"]}
+        engine.save_config(cfg27, cfg27_path)
+
+        t_ap = engine.create_task(cfg27, "高风险审批任务", "删除所有历史文件", "确认清空", cfg27_path)
+        d_ap = engine.task_dir(cfg27, t_ap["id"], cfg27_path)
+        engine.transition_status(d_ap, "waiting_approval", "approval_requested", "system")
+        ap_res = engine.apply_decision(d_ap, "approve", cfg27)
+        ap_disk = json.loads((d_ap / "approval.json").read_text(encoding="utf-8"))
+        check("apply_decision approve 走审批 API 并验真，Needs You 不再展示",
+              ap_res["ok"] is True
+              and ap_disk["status"] == "approved"
+              and ap_disk["approvedBriefHash"] == engine._sha256_text("删除所有历史文件")
+              and all(it["task_id"] != t_ap["id"] for it in engine.needs_you_items(engine.tasks_root(cfg27, cfg27_path))))
+
+        t_rj = engine.create_task(cfg27, "高风险拒绝任务", "帮我转账 5000 元", "回执", cfg27_path)
+        d_rj = engine.task_dir(cfg27, t_rj["id"], cfg27_path)
+        engine.transition_status(d_rj, "waiting_approval", "approval_requested", "system")
+        rj_res = engine.apply_decision(d_rj, "reject", cfg27)
+        rj_disk = json.loads((d_rj / "approval.json").read_text(encoding="utf-8"))
+        rj_status = json.loads((d_rj / "status.json").read_text(encoding="utf-8"))
+        check("apply_decision reject 走审批 API 并验真为已拒绝",
+              rj_res["ok"] is True
+              and rj_disk["status"] == "rejected"
+              and rj_status["status"] == "rejected")
+
+        t_done = engine.create_task(cfg27, "已完成任务", "b", "a", cfg27_path)
+        d_done = engine.task_dir(cfg27, t_done["id"], cfg27_path)
+        engine.transition_status(d_done, "running", "start", "system")
+        engine.transition_status(d_done, "completed", "run_completed", "system")
+        fail_res = engine.apply_decision(d_done, "approve", cfg27)
+        unknown_res = engine.apply_decision(d_done, "no_such_action", cfg27)
+        check("apply_decision 动作不适用或未知时返回 ok=False 且状态不变",
+              fail_res["ok"] is False and fail_res["detail"]
+              and unknown_res["ok"] is False and unknown_res["detail"]
+              and json.loads((d_done / "status.json").read_text(encoding="utf-8"))["status"] == "completed")
+
+        # 22.4 switch_employee：健康检查通过才 blocked->running，失败不改状态
+        def _blocked_task(title, cause):
+            t = engine.create_task(cfg27, title, "b", "a", cfg27_path)
+            d = engine.task_dir(cfg27, t["id"], cfg27_path)
+            engine.transition_status(d, "running", "start", "system")
+            engine.transition_status(d, "blocked", "task_blocked", "system",
+                                     extra_fields={"blockCause": cause})
+            return t, d
+
+        t_sw, d_sw = _blocked_task("额度阻塞换人", "quota_exhausted")
+        sw_res = engine.apply_decision(d_sw, "switch_employee", cfg27)
+        sw_status = json.loads((d_sw / "status.json").read_text(encoding="utf-8"))
+        check("switch_employee 选健康替补并验真后 blocked->running",
+              sw_res["ok"] is True
+              and sw_status["status"] == "running"
+              and sw_status["supervisorEmployeeId"] == "sup-good"
+              and cfg27["roles"]["supervisor"]["employeeId"] == "sup-good"
+              and sw_status["swaps"][-1]["to"] == "sup-good"
+              and not sw_status.get("blockCause"))
+
+        cfg_bad = json.loads(json.dumps(cfg27))
+        cfg_bad["roles"]["supervisor"] = {"label": "监工", "employeeId": "sup-bad2",
+                                          "fallback": ["sup-bad"]}
+        t_swf, d_swf = _blocked_task("换人健康检查失败", "quota_exhausted")
+        sw_fail = engine.apply_decision(d_swf, "switch_employee", cfg_bad)
+        swf_status = json.loads((d_swf / "status.json").read_text(encoding="utf-8"))
+        check("switch_employee 全部替补健康检查失败时不改状态",
+              sw_fail["ok"] is False and sw_fail["detail"]
+              and swf_status["status"] == "blocked"
+              and cfg_bad["roles"]["supervisor"]["employeeId"] == "sup-bad2")
+
+        t_swt, d_swt = _blocked_task("指定替补换人", "review_max_rounds")
+        cfg27["roles"]["reviewer"]["fallback"] = ["sup-good", "sup-good2"]
+        sw_target = engine.apply_decision(d_swt, "switch_employee:sup-good2", cfg27)
+        swt_status = json.loads((d_swt / "status.json").read_text(encoding="utf-8"))
+        check("switch_employee 支持指定员工并更新对应工位",
+              sw_target["ok"] is True
+              and swt_status["status"] == "running"
+              and swt_status["reviewerEmployeeId"] == "sup-good2"
+              and cfg27["roles"]["reviewer"]["employeeId"] == "sup-good2")
+
+        # 22.5 wait_quota：保持 blocked 并记录等待
+        t_wq, d_wq = _blocked_task("额度等待", "quota_exhausted")
+        wq_res = engine.apply_decision(d_wq, "wait_quota", cfg27)
+        wq_status = json.loads((d_wq / "status.json").read_text(encoding="utf-8"))
+        wq_events = [e for e in engine.read_events(d_wq, limit=None)
+                     if e["type"] == "quota_wait_recorded"]
+        wq_fail = engine.apply_decision(d_done, "wait_quota", cfg27)
+        check("wait_quota 保持 blocked 且记录等待，非阻塞任务拒绝",
+              wq_res["ok"] is True
+              and wq_status["status"] == "blocked"
+              and wq_status.get("quotaWaiting") is True
+              and wq_status.get("quotaWaitCount") == 1
+              and bool(wq_status.get("lastQuotaWaitAt"))
+              and len(wq_events) == 1
+              and wq_fail["ok"] is False)
+
+        # 22.6 retry：哈希未变才放行；改动需确认；失败不改状态
+        t_rt = engine.create_task(cfg27, "失败重试", "原始说明", "原始验收", cfg27_path)
+        d_rt = engine.task_dir(cfg27, t_rt["id"], cfg27_path)
+        engine.transition_status(d_rt, "running", "start", "system")
+        engine.transition_status(d_rt, "failed", "run_failed", "system",
+                                 extra_fields={"failureKind": "unrecoverable"})
+        rt_res = engine.apply_decision(d_rt, "retry", cfg27)
+        rt_status = json.loads((d_rt / "status.json").read_text(encoding="utf-8"))
+        check("retry 哈希未变时 failed->running 并清理失败标记",
+              rt_res["ok"] is True
+              and rt_status["status"] == "running"
+              and not rt_status.get("failureKind")
+              and rt_status.get("briefHash") == engine._sha256_text("原始说明"))
+
+        t_rt2 = engine.create_task(cfg27, "中断改brief", "原始说明", "原始验收", cfg27_path)
+        d_rt2 = engine.task_dir(cfg27, t_rt2["id"], cfg27_path)
+        engine.transition_status(d_rt2, "running", "start", "system")
+        engine.transition_status(d_rt2, "interrupted", "task_interrupted", "system")
+        (d_rt2 / "brief.md").write_text("改过的说明", encoding="utf-8")
+        (d_rt2 / "acceptance.md").write_text("改过的验收", encoding="utf-8")
+        rt_mismatch = engine.apply_decision(d_rt2, "retry", cfg27)
+        rt2_status = json.loads((d_rt2 / "status.json").read_text(encoding="utf-8"))
+        rt_confirmed = engine.apply_decision(d_rt2, "retry:confirm", cfg27)
+        rt2_after = json.loads((d_rt2 / "status.json").read_text(encoding="utf-8"))
+        check("retry 检测 brief/acceptance 哈希变化拒绝且不改状态，确认后放行",
+              rt_mismatch["ok"] is False
+              and "任务说明" in rt_mismatch["detail"]
+              and "验收标准" in rt_mismatch["detail"]
+              and rt2_status["status"] == "interrupted"
+              and rt_confirmed["ok"] is True
+              and rt2_after["status"] == "running"
+              and rt2_after.get("briefHash") == engine._sha256_text("改过的说明")
+              and rt2_after.get("acceptanceHash") == engine._sha256_text("改过的验收"))
+
+        # 22.7 terminate：blocked->failed(needs_human)，非 blocked 拒绝
+        t_tm, d_tm = _blocked_task("人工终止", "review_max_rounds")
+        tm_res = engine.apply_decision(d_tm, "terminate", cfg27)
+        tm_status = json.loads((d_tm / "status.json").read_text(encoding="utf-8"))
+        tm_fail = engine.apply_decision(d_done, "terminate", cfg27)
+        check("terminate 将 blocked 转 failed 并标记 needs_human，非阻塞任务拒绝",
+              tm_res["ok"] is True
+              and tm_status["status"] == "failed"
+              and tm_status.get("failureKind") == "needs_human"
+              and tm_fail["ok"] is False
+              and json.loads((d_done / "status.json").read_text(encoding="utf-8"))["status"] == "completed")
+        check("人工终止后的任务不再出现在 Needs You 列表",
+              all(it["task_id"] != t_tm["id"]
+                  for it in engine.needs_you_items(engine.tasks_root(cfg27, cfg27_path))))
     failed = [n for n, ok in PASSED if not ok]
     print(f"\n{len(PASSED) - len(failed)}/{len(PASSED)} 通过")
     sys.exit(1 if failed else 0)

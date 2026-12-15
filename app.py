@@ -622,7 +622,61 @@ def mono_font(pixel_size=12, bold=False, letter_spacing=0.0):
 ROLE_SHORT = {"manual": "Muse / 人工", "agy": "Antigravity",
               "codebuddy": "WorkBuddy", "openai-compat": "API 员工"}
 
-STATUS_LABELS = engine.STATUS_LABELS
+STATUS_LABELS = dict(getattr(engine, "STATUS_LABELS", {}) or {})
+STATUS_LABELS.update({
+    "running": "工作中", "reviewing": "审查中",
+    "waiting_approval": "等你批准", "blocked": "需要处理",
+    "completed": "已完成", "failed": "失败了", "paused": "已暂停",
+    "interrupted": "已中断", "idle": "待开始", "rejected": "已拒绝"})
+
+# P0 状态语言：字形全界面统一，颜色只表达状态
+STATUS_GLYPHS = {"running": "◐", "reviewing": "◐", "waiting_approval": "?",
+                 "blocked": "?", "completed": "✓", "failed": "●",
+                 "paused": "●", "interrupted": "●", "idle": "●",
+                 "rejected": "●"}
+NEEDS_YOU_STATES = ("waiting_approval", "blocked")
+TASK_GROUPS = [
+    ("需要处理", NEEDS_YOU_STATES),
+    ("正在工作", ("running", "reviewing")),
+    ("最近完成", ("completed",)),
+    ("暂停或失败", ("paused", "failed", "interrupted", "rejected")),
+    ("历史任务", ("idle",)),
+]
+
+
+def _glyph_color(st):
+    if st in NEEDS_YOU_STATES:
+        return AMBER_TEXT
+    if st == "completed":
+        return GREEN_TEXT
+    if st in ("failed", "rejected", "interrupted"):
+        return RED_TEXT
+    if st in ("running", "reviewing"):
+        return INFO_TEXT
+    return TEXT_DIM
+
+
+def _task_meta_text(status, st):
+    parts = []
+    station = {"running": "监工/执行", "reviewing": "审查"}.get(st)
+    if status.get("reviewRounds"):
+        parts.append(f"审查 {status['reviewRounds']} 轮")
+    attempts = status.get("attempts") or []
+    if attempts:
+        parts.append(f"第 {len(attempts)} 次尝试")
+    if station:
+        parts.insert(0, station)
+    raw = status.get("startedAt") or status.get("createdAt")
+    if raw and st in ("running", "reviewing"):
+        try:
+            ts = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            secs = max(0, int((datetime.now(timezone.utc) - ts).total_seconds()))
+            parts.append(f"{secs // 60:02d}:{secs % 60:02d}")
+        except (ValueError, TypeError):
+            pass
+    return " · ".join(parts)
 
 # ---- 四工位视图（Batch 2 UI，STATIONS 由 apply_theme 生成）----
 
@@ -2634,6 +2688,10 @@ class MainWindow(QMainWindow):
         self.task_list.customContextMenuRequested.connect(self.on_task_context_menu)
         lay.addWidget(self.task_list, 1)
 
+        self.attention_btn = FButton("0 个任务 · 0 个需要你")
+        self.attention_btn.setObjectName("attentionBar")
+        self.attention_btn.clicked.connect(self._jump_needs_you)
+        lay.addWidget(self.attention_btn)
         settings_btn = FButton("设置")
         settings_btn.setObjectName("settingsBtn")
         settings_btn.clicked.connect(lambda: self.open_settings())
@@ -2739,9 +2797,29 @@ class MainWindow(QMainWindow):
         clay = QVBoxLayout(composer)
         clay.setContentsMargins(12, 8, 12, 12)
         clay.setSpacing(8)
+        quick_row = QHBoxLayout()
+        quick_row.setSpacing(SP_SM)
+        self.quick_edit = FLineEdit()
+        self.quick_edit.setPlaceholderText("一句话说清目标，例如：把报告转成 PDF 并按章节排序")
+        self.quick_edit.returnPressed.connect(self.on_quick_create)
+        quick_row.addWidget(self.quick_edit, 1)
+        self.quick_btn = FPrimaryButton("开始")
+        self.quick_btn.setObjectName("runBtn")
+        self.quick_btn.clicked.connect(self.on_quick_create)
+        quick_row.addWidget(self.quick_btn)
+        self.advanced_btn = FButton("高级配置 ▾")
+        self.advanced_btn.setCheckable(True)
+        self.advanced_btn.toggled.connect(self._toggle_advanced)
+        quick_row.addWidget(self.advanced_btn)
+        clay.addLayout(quick_row)
+        self.advanced_box = QWidget()
+        adv_lay = QVBoxLayout(self.advanced_box)
+        adv_lay.setContentsMargins(0, 0, 0, 0)
+        adv_lay.setSpacing(SP_SM)
+        clay.addWidget(self.advanced_box)
         self.title_edit = FLineEdit()
         self.title_edit.setPlaceholderText("给这个任务起个名字")
-        clay.addWidget(self.title_edit)
+        adv_lay.addWidget(self.title_edit)
         self.brief_edit = FTextEdit()
         self.brief_edit.setPlaceholderText("要做什么、产出什么、哪些不能碰。范围写清，监工就按这个范围派活。")
         self.brief_edit.setFixedHeight(84)
@@ -2769,7 +2847,7 @@ class MainWindow(QMainWindow):
         # QStackedWidget/QTabWidget 的 sizeHint 会把编辑区撑高；锁定实际高度，
         # 多余空间留给消息流，composer 只包住自己的内容。
         self.tabs.setFixedHeight(84 if FLUENT else 116)
-        clay.addWidget(self.tabs)
+        adv_lay.addWidget(self.tabs)
         btn_row = QHBoxLayout()
         self.hint_label = QLabel()
         hint = self.hint_label
@@ -2780,8 +2858,23 @@ class MainWindow(QMainWindow):
         self.run_btn.setObjectName("runBtn")
         self.run_btn.clicked.connect(self.on_run_composer)
         btn_row.addWidget(self.run_btn)
-        clay.addLayout(btn_row)
+        adv_lay.addLayout(btn_row)
+        self.advanced_box.setVisible(False)
         lay.addWidget(composer)
+        # 底部状态栏：额度小条 + 心跳 + 版本
+        status_bar = QHBoxLayout()
+        status_bar.setSpacing(SP_MD)
+        self.status_quota_label = QLabel("额度 —")
+        self.status_quota_label.setObjectName("dim")
+        status_bar.addWidget(self.status_quota_label)
+        self.status_heartbeat_label = QLabel("心跳 —")
+        self.status_heartbeat_label.setObjectName("dim")
+        status_bar.addWidget(self.status_heartbeat_label)
+        status_bar.addStretch(1)
+        ver = QLabel("v2.6")
+        ver.setObjectName("dim")
+        status_bar.addWidget(ver)
+        lay.addLayout(status_bar)
         return main
 
     # ---------- 四工位视图 ----------
@@ -3130,6 +3223,8 @@ class MainWindow(QMainWindow):
             status = engine.normalize_status_dict(
                 json.loads((d / "status.json").read_text(encoding="utf-8")))
             self.heartbeat_label.setText(_heartbeat_text(status))
+            if hasattr(self, "status_heartbeat_label"):
+                self.status_heartbeat_label.setText(_heartbeat_text(status))
         except Exception:
             pass
 
@@ -3499,42 +3594,106 @@ class MainWindow(QMainWindow):
         self.task_list.setUpdatesEnabled(False)
         try:
             self.task_list.clear()
-            for status in engine.list_tasks(self.cfg):
-                if status.get("archived"):
-                    continue  # 已归档会话在设置里管理
-                item = QListWidgetItem()
-                item.setData(Qt.UserRole, status["id"])
-                item.setData(Qt.UserRole + 1, status)
-                row = QWidget()
-                row.setObjectName("taskRow")
-                row.setStyleSheet("#taskRow { background: transparent; }")
-                lay = QHBoxLayout(row)
-                lay.setContentsMargins(SP_XS, SP_XS, SP_XS, SP_XS)
-                lay.setSpacing(SP_SM)
-                st = engine.normalize_status(status.get("status"))
-                lay.addWidget(dot_label(STATUS_COLORS.get(st, GRAY)))
-                prefix = "★ " if status.get("pinned") else ""
-                suffix = "（已归档）" if status.get("archived") else ""
-                title = QLabel(prefix + (status.get("title") or status["id"]) + suffix)
-                title.setStyleSheet(
-                    f"color: {TEXT}; font-size: {scaled_font_px(13)}px; background: transparent;")
-                lay.addWidget(title, 1)
-                state = QLabel(STATUS_LABELS.get(st, st))
-                state_color = STATUS_COLORS.get(st, TEXT_DIM)
-                state.setStyleSheet(
-                    f"color: {state_color}; font-family: {FONT_MONO}; "
-                    f"font-size: {scaled_font_px(11)}px; font-weight: bold; background: transparent;")
-                lay.addWidget(state)
-                item.setSizeHint(row.sizeHint())
-                self.task_list.addItem(item)
-                self.task_list.setItemWidget(item, row)
-                if status["id"] == select_id:
-                    self.task_list.setCurrentItem(item)
+            tasks = [t for t in engine.list_tasks(self.cfg)
+                     if not t.get("archived")]
+            needs = [t for t in tasks if engine.normalize_status(
+                t.get("status")) in NEEDS_YOU_STATES]
+            self._needs_you_ids = [t["id"] for t in needs]
+            if hasattr(self, "attention_btn"):
+                self.attention_btn.setText(
+                    f"{len(tasks)} 个任务 · {len(needs)} 个需要你")
+                color = AMBER_TEXT if needs else TEXT_DIM
+                self.attention_btn.setStyleSheet(
+                    f"color: {color}; font-weight: bold; background: transparent;")
+            grouped = {name: [] for name, _ in TASK_GROUPS}
+            for t in tasks:
+                st = engine.normalize_status(t.get("status"))
+                for name, states in TASK_GROUPS:
+                    if st in states:
+                        grouped[name].append(t)
+                        break
+                else:
+                    grouped["历史任务"].append(t)
+            for name, _states in TASK_GROUPS:
+                rows = grouped[name]
+                if not rows:
+                    continue
+                head = QListWidgetItem()
+                head.setFlags(Qt.NoItemFlags)
+                lab = QLabel(name)
+                lab.setObjectName("sidebarSection")
+                lab.setStyleSheet(
+                    f"color: {TEXT_DIM}; font-size: {scaled_font_px(11)}px;"
+                    " font-weight: bold; background: transparent;")
+                head.setSizeHint(lab.sizeHint())
+                self.task_list.addItem(head)
+                self.task_list.setItemWidget(head, lab)
+                for status in rows:
+                    st = engine.normalize_status(status.get("status"))
+                    item = QListWidgetItem()
+                    item.setData(Qt.UserRole, status["id"])
+                    item.setData(Qt.UserRole + 1, status)
+                    row = QWidget()
+                    row.setObjectName("taskRow")
+                    tint = {"waiting_approval": AMBER_TEXT, "blocked": AMBER_TEXT,
+                            "completed": GREEN_TEXT, "failed": RED_TEXT}.get(st)
+                    bg = "transparent"
+                    row.setStyleSheet(f"#taskRow {{ background: {bg}; }}")
+                    outer = QHBoxLayout(row)
+                    outer.setContentsMargins(SP_XS, SP_XS, SP_XS, SP_XS)
+                    outer.setSpacing(SP_SM)
+                    glyph = QLabel(STATUS_GLYPHS.get(st, "●"))
+                    glyph.setStyleSheet(
+                        f"color: {_glyph_color(st)}; font-size: {scaled_font_px(13)}px;"
+                        " font-weight: bold; background: transparent;")
+                    glyph.setAlignment(Qt.AlignCenter)
+                    glyph.setMinimumWidth(scaled_font_px(16))
+                    outer.addWidget(glyph)
+                    col = QVBoxLayout()
+                    col.setSpacing(0)
+                    line1 = QHBoxLayout()
+                    prefix = "★ " if status.get("pinned") else ""
+                    title = QLabel(prefix + (status.get("title") or status["id"]))
+                    title_color = tint or TEXT
+                    title.setStyleSheet(
+                        f"color: {title_color}; font-size: {scaled_font_px(13)}px;"
+                        " background: transparent;")
+                    line1.addWidget(title, 1)
+                    state = QLabel(STATUS_LABELS.get(st, st))
+                    state.setStyleSheet(
+                        f"color: {_glyph_color(st)}; font-size: {scaled_font_px(11)}px;"
+                        " font-weight: bold; background: transparent;")
+                    line1.addWidget(state)
+                    col.addLayout(line1)
+                    meta = _task_meta_text(status, st)
+                    if meta:
+                        mlab = QLabel(meta)
+                        mlab.setStyleSheet(
+                            f"color: {TEXT_DIM}; font-size: {scaled_font_px(11)}px;"
+                            " background: transparent;")
+                        col.addWidget(mlab)
+                    outer.addLayout(col, 1)
+                    item.setSizeHint(row.sizeHint())
+                    self.task_list.addItem(item)
+                    self.task_list.setItemWidget(item, row)
+                    if status["id"] == select_id:
+                        self.task_list.setCurrentItem(item)
         finally:
             self.task_list.setUpdatesEnabled(True)
             self.task_list.blockSignals(False)
             self._refreshing = False
             self._tasks_sig = known_sig if known_sig is not None else self._tasks_signature()
+
+    def _jump_needs_you(self):
+        ids = getattr(self, "_needs_you_ids", [])
+        if not ids:
+            return
+        for i in range(self.task_list.count()):
+            if self.task_list.item(i).data(Qt.UserRole) == ids[0]:
+                self.task_list.setCurrentItem(self.task_list.item(i))
+                break
+        if not self._running:
+            self.show_task(ids[0])
 
     def _remove_task_item(self, task_id):
         self.task_list.blockSignals(True)
@@ -3668,6 +3827,27 @@ class MainWindow(QMainWindow):
         self.title_edit.setFocus()
         self.refresh_station_view()
 
+    def _toggle_advanced(self, on):
+        self.advanced_box.setVisible(on)
+        self.advanced_btn.setText("高级配置 ▴" if on else "高级配置 ▾")
+
+    def on_quick_create(self):
+        if self._running:
+            return
+        goal = self.quick_edit.text().strip()
+        if not goal:
+            self.quick_edit.setFocus()
+            return
+        title = goal[:24]
+        brief = goal
+        acceptance = ("1. 目标已完成，产物真实存在且可打开\n"
+                      "2. 不改动目标范围之外的文件\n"
+                      "3. 汇报产物路径与验证结果")
+        self.title_edit.setText(title)
+        self.brief_edit.setPlainText(brief)
+        self.accept_edit.setPlainText(acceptance)
+        self.on_run_composer()
+
     def on_run_composer(self):
         if self._running:
             return
@@ -3759,6 +3939,16 @@ class MainWindow(QMainWindow):
     def _quota_done(self, result):
         self._quota_refreshing = False
         quota, overview = result
+        self._quota_cache = quota
+        if hasattr(self, "status_quota_label"):
+            try:
+                groups = quota.get("groups") or []
+                first = groups[0] if groups else {}
+                rem = first.get("remainingPercent")
+                self.status_quota_label.setText(
+                    f"额度 {rem:.0f}%" if isinstance(rem, (int, float)) else "额度 —")
+            except Exception:
+                self.status_quota_label.setText("额度 —")
         if hasattr(self, "quota_panel"):
             self.quota_panel.set_loading(False)
             self.quota_panel.set_data(quota, overview)
