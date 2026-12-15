@@ -106,14 +106,15 @@ class FButton(PushButton if FLUENT else QPushButton):
         super().__init__(*args, **kwargs)
         if FLUENT:
             self.setStyleSheet(
-                f"PushButton {{ background: {SURFACE}; color: {TEXT}; "
-                f"border: 1px solid {BORDER}; border-radius: 10px; "
-                "padding: 6px 12px; }"
+                # 次要按钮减法：默认透明无边框，hover 才浮现柔和底+发丝线
+                f"PushButton {{ background: transparent; color: {TEXT}; "
+                "border: 1px solid transparent; border-radius: 10px; "
+                "padding: 6px 12px; outline: none; }"
                 f"PushButton:hover {{ background: {MUTED}; "
-                f"border-color: {BORDER_STRONG}; }}"
+                f"border-color: {HAIRLINE}; }}"
                 f"PushButton:pressed {{ background: {SECONDARY}; }}"
-                f"PushButton:focus {{ border: 1px solid {ACCENT}; }}"
-                f"PushButton:disabled {{ color: {GRAY}; background: {SURFACE}; }}"
+                f"PushButton:focus {{ border: 1px solid {ACCENT}; outline: none; }}"
+                f"PushButton:disabled {{ color: {GRAY}; background: transparent; }}"
                 "PushButton#settingsBtn { text-align: left; padding: 8px 12px; }"
                 f"PushButton#dangerBtn {{ background: {DANGER_BG}; color: {ON_ACCENT}; "
                 f"font-weight: bold; border-color: {DANGER_BORDER}; padding: 6px 14px; }}"
@@ -492,8 +493,59 @@ THEMES = {
                  "blue": ("#38618C", "#E5EDF5", "#B3C9DE"),
                  "gray": ("#5B6472", "#ECEEF1", "#CBD2DC")},
     },
+    "macos_dark": {  # macOS 深色：石墨碳黑分层，靠表面明暗而非硬边框
+        "label": "macOS 深色", "dark": True,
+        "INK": "#1C1C1E", "BG_MAIN": "#141416", "SURFACE": "#242426",
+        "PRIMARY_SURFACE": "#2C2C2E", "SECONDARY": "#3A3A3C", "MUTED": "#2F2F31",
+        "BORDER": "#38383A", "BORDER_STRONG": "#48484A",
+        "TEXT": "#F5F5F7", "TEXT_DIM": "#AEAEB2",
+        # ACCENT #0A84FF 只做暗色高亮字/聚焦描边；按钮填充用 #0071E3
+        # （白字 4.70:1），hover/pressed 同样保证白字 >=4.5:1。
+        "ACCENT": "#0A84FF", "ACCENT_STRONG": "#0071E3",
+        "ACCENT_HOVER": "#006ED6", "ACCENT_PRESSED": "#005FBE",
+        "INFO": "#0A84FF", "INFO_TEXT": "#64B5FF", "GREEN_TEXT": "#30D158",
+        "RED": "#FF453A", "RED_TEXT": "#FF6961",
+        "AMBER": "#FF9F0A", "AMBER_TEXT": "#FFB340",
+        "PURPLE_TEXT": "#D8A6FF", "CYAN_TEXT": "#64D2FF",
+        "DANGER_BG": "#C1271F", "DANGER_HOVER": "#A81F19",
+        "DANGER_PRESSED": "#8F1A15", "DANGER_BORDER": "#E5483F",
+        "WARN_SURFACE": "#2A2110", "WARN_BORDER": "#8A6D1F",
+        "BLOCK_SURFACE": "#2E1717", "BLOCK_BORDER": "#8A3A36",
+        "GRAY": "#98989D", "ON_ACCENT": "#FFFFFF",
+        "PILL": {"green": ("#30D158", "#12301C", "#1F5C34"),
+                 "amber": ("#FFB340", "#33240D", "#8A6D1F"),
+                 "red": ("#FF6961", "#381A18", "#8A3A36"),
+                 "blue": ("#64B5FF", "#122A42", "#24507E"),
+                 "gray": ("#AEAEB2", "#2C2C2E", "#48484A")},
+    },
+    "macos_light": {  # macOS 浅色：纯净浅灰分层
+        "label": "macOS 浅色", "dark": False,
+        "INK": "#F2F2F7", "BG_MAIN": "#FFFFFF", "SURFACE": "#F9F9FB",
+        "PRIMARY_SURFACE": "#F2F2F7", "SECONDARY": "#E5E5EA", "MUTED": "#E9E9EE",
+        "BORDER": "#E3E3E8", "BORDER_STRONG": "#C7C7CC",
+        "TEXT": "#1C1C1E", "TEXT_DIM": "#636366",
+        # ACCENT #007AFF 只做聚焦描边/非文字高亮（白底 4.02:1 不作正文）；
+        # 按钮填充 #0071E3（白字 4.70:1），文字高亮用 INFO_TEXT #0066CC。
+        "ACCENT": "#007AFF", "ACCENT_STRONG": "#0071E3",
+        "ACCENT_HOVER": "#006ED6", "ACCENT_PRESSED": "#005FBE",
+        "INFO": "#007AFF", "INFO_TEXT": "#0066CC", "GREEN_TEXT": "#1E7A34",
+        "RED": "#E03131", "RED_TEXT": "#C81E1E",
+        "AMBER": "#E8890C", "AMBER_TEXT": "#8A5A00",
+        "PURPLE_TEXT": "#7D3FC4", "CYAN_TEXT": "#0B6E8C",
+        "DANGER_BG": "#C81E1E", "DANGER_HOVER": "#A81A1A",
+        "DANGER_PRESSED": "#8F1616", "DANGER_BORDER": "#A81A1A",
+        "WARN_SURFACE": "#FFF4D6", "WARN_BORDER": "#D9B36A",
+        "BLOCK_SURFACE": "#FDECEA", "BLOCK_BORDER": "#E0A49E",
+        "GRAY": "#6E6E73", "ON_ACCENT": "#FFFFFF",
+        "PILL": {"green": ("#1E7A34", "#E4F4E8", "#A9D3B8"),
+                 "amber": ("#8A5A00", "#FFF0D2", "#E0C288"),
+                 "red": ("#C81E1E", "#FDE7E5", "#E8B3AE"),
+                 "blue": ("#0066CC", "#E3EFFC", "#A9C8EC"),
+                 "gray": ("#636366", "#F2F2F7", "#C7C7CC")},
+    },
 }
-THEME_ORDER = ["midnight", "graphite", "slate", "pine", "porcelain"]
+THEME_ORDER = ["midnight", "graphite", "slate", "pine", "porcelain",
+               "macos_dark", "macos_light"]
 CURRENT_THEME = "midnight"
 GLASS_TOKENS = {}
 
@@ -513,6 +565,9 @@ def apply_theme(name):
     globals()["BG_HOVER"] = t["MUTED"]
     globals()["BG_COMPOSER"] = t["PRIMARY_SURFACE"]
     globals()["ACCENT_SOFT"] = t["MUTED"]
+    # 分隔发丝线：深色 rgba(255,255,255,0.06) / 浅色 rgba(0,0,0,0.06)
+    globals()["HAIRLINE"] = ("rgba(255, 255, 255, 15)" if t["dark"]
+                             else "rgba(0, 0, 0, 15)")
     globals()["GREEN"] = t["ACCENT"]
     GLASS_TOKENS = t.get("GLASS") or _glass_tokens(t)
     globals()["STATUS_COLORS"] = {
@@ -556,19 +611,25 @@ RADIUS_CONTROL = 10
 RADIUS_PILL = 999
 # 字阶（dashboard 密度 8）：标题 15-16 / 正文 13 / 次要 12 / 微标签 11。
 # 标题、数字、状态标签走等宽字体；正文走无衬线，中文回退微软雅黑 UI。
-DEFAULT_BODY_FAMILIES = ["IBM Plex Sans", "Microsoft YaHei UI", "Segoe UI",
-                         "sans-serif"]
-DEFAULT_MONO_FAMILIES = ["JetBrains Mono", "Cascadia Mono", "Consolas",
-                         "Microsoft YaHei UI", "monospace"]
+# 字体栈仅已安装的生效（Qt 按字形逐级回退）；用户字体替换设置优先于此栈。
+# Segoe UI Variable 为 Win11 自带，西文/数字比雅黑 UI 柔和，排在其前；
+# 中文字形它没有，会自动落到 Microsoft YaHei UI。
+DEFAULT_BODY_FAMILIES = ["SF Pro Text", "Inter", "PingFang SC",
+                         "Segoe UI Variable", "Microsoft YaHei UI",
+                         "Segoe UI", "sans-serif"]
+DEFAULT_MONO_FAMILIES = ["SF Mono", "JetBrains Mono", "Cascadia Mono",
+                         "Consolas", "Microsoft YaHei UI", "monospace"]
 BODY_FAMILIES = list(DEFAULT_BODY_FAMILIES)
 MONO_FAMILIES = list(DEFAULT_MONO_FAMILIES)
 FONT = ", ".join(f'"{name}"' for name in BODY_FAMILIES)
 FONT_MONO = ", ".join(f'"{name}"' for name in MONO_FAMILIES)
 # 设置下拉里优先排前的常用字体（仅当系统已安装时出现；不打包字体文件）
-COMMON_BODY_FONTS = ["Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC",
-                     "Source Han Sans SC", "思源黑体", "Noto Sans SC",
-                     "IBM Plex Sans", "Segoe UI"]
-COMMON_MONO_FONTS = ["JetBrains Mono", "Cascadia Code", "Cascadia Mono",
+COMMON_BODY_FONTS = ["SF Pro Text", "Inter", "PingFang SC",
+                     "Segoe UI Variable", "Microsoft YaHei UI",
+                     "Microsoft YaHei", "Source Han Sans SC", "思源黑体",
+                     "Noto Sans SC", "IBM Plex Sans", "Segoe UI"]
+COMMON_MONO_FONTS = ["SF Mono", "JetBrains Mono", "Cascadia Code",
+                     "Cascadia Mono",
                      "Consolas", "Source Code Pro", "Fira Code",
                      "Microsoft YaHei UI"]
 
@@ -777,7 +838,7 @@ def build_style(glass=True):
 QMainWindow, .QWidget {{ background: {main_bg}; color: {TEXT};
     font-family: {FONT}; font-size: 13px; }}
 QFrame#sidebar {{ background: {sidebar_bg}; border: none;
-    border-right: 1px solid {border}; }}
+    border-right: 1px solid {HAIRLINE}; }}
 QWidget#mainArea {{ background: {main_bg}; }}
 /* 左右分隔手柄：命中区 6px，视觉 1px 发丝线，悬停变 accent。 */
 QSplitter#mainSplitter {{ background: transparent; border: none; }}
@@ -799,12 +860,14 @@ QLabel#dim {{ color: {TEXT_DIM}; font-size: 12px; background: transparent; }}
    颜色不会继承，漏掉就会黑字压深底。Fluent 内部标签自带控件级样式表，
    优先级高于应用级，不会被这里污染。 */
 QLabel {{ color: {TEXT}; background: transparent; }}
-.QPushButton {{ background: {card}; color: {TEXT}; border: 1px solid {border};
-    border-radius: 10px; padding: 6px 12px; }}
-.QPushButton:hover {{ background: {hover}; border-color: {BORDER_STRONG}; }}
+/* 次要按钮减法：默认透明无边框（保留 1px 透明边防跳动），hover 浮现柔和底 */
+.QPushButton {{ background: transparent; color: {TEXT};
+    border: 1px solid transparent; border-radius: 10px; padding: 6px 12px;
+    outline: none; }}
+.QPushButton:hover {{ background: {hover}; border-color: {HAIRLINE}; }}
 .QPushButton:pressed {{ background: {SECONDARY}; }}
 .QPushButton:focus {{ border: 1px solid {ACCENT}; outline: none; }}
-.QPushButton:disabled {{ color: {GRAY}; background: {card}; }}
+.QPushButton:disabled {{ color: {GRAY}; background: transparent; }}
 QPushButton#newTask, QPushButton#runBtn {{ background: {ACCENT_STRONG};
     color: {ON_ACCENT}; font-weight: bold; border: 1px solid {ACCENT_STRONG};
     border-radius: 10px; padding: 8px 16px; }}
@@ -824,14 +887,14 @@ QPushButton#runBtn:disabled {{ background: {SECONDARY}; color: {TEXT_DIM};
 .QListWidget::item:hover {{ background: {hover}; }}
 .QListWidget::item:selected {{ background: {MUTED}; color: {TEXT};
     border: 1px solid {border}; border-left: 3px solid {ACCENT}; }}
-.QListWidget:focus {{ border: 1px solid {ACCENT}; border-radius: 10px; }}
+.QListWidget:focus {{ border: 1px solid {ACCENT}; border-radius: 10px; outline: none; }}
 .QListWidget#settingsNav {{ background: {sidebar_bg}; border-radius: 16px;
     border: 1px solid {border}; padding: 4px; }}
 .QListWidget#settingsNav::item {{ padding: 7px 9px; }}
 .QComboBox {{ background: {card}; color: {TEXT}; border: 1px solid {border};
     border-radius: 10px; padding: 5px 10px; min-height: 20px; }}
 .QComboBox:hover {{ background: {hover}; border-color: {BORDER_STRONG}; }}
-.QComboBox:focus {{ border: 1px solid {ACCENT}; }}
+.QComboBox:focus {{ border: 1px solid {ACCENT}; outline: none; }}
 .QComboBox::drop-down {{ border: none; width: 18px; }}
 .QComboBox QAbstractItemView {{ background: {popup_bg}; color: {TEXT};
     border: 1px solid {border}; border-radius: 12px; outline: none;
@@ -843,12 +906,12 @@ FLineEdit, FTextEdit {{ background: {card}; color: {TEXT};
     border: 1px solid {border}; border-radius: 10px; padding: 5px 8px;
     min-height: 31px; selection-background-color: {SECONDARY}; }}
 FLineEdit:hover, FTextEdit:hover {{ border-color: {BORDER_STRONG}; }}
-FLineEdit:focus, FTextEdit:focus {{ border: 1px solid {ACCENT}; background: {hover}; }}
+FLineEdit:focus, FTextEdit:focus {{ border: 1px solid {ACCENT}; background: {hover}; outline: none; }}
 QSpinBox {{ background: {card}; color: {TEXT}; border: 1px solid {border};
     border-radius: 10px; padding: 6px 8px; min-height: 24px;
     selection-background-color: {SECONDARY}; }}
 QSpinBox:hover {{ border-color: {BORDER_STRONG}; }}
-QSpinBox:focus {{ border: 1px solid {ACCENT}; }}
+QSpinBox:focus {{ border: 1px solid {ACCENT}; outline: none; }}
 QSpinBox::up-button, QSpinBox::down-button {{ background: {hover};
     border-left: 1px solid {border}; width: 18px; }}
 QSpinBox::up-button {{ border-top-right-radius: 10px; }}
@@ -868,8 +931,9 @@ QFrame#msg {{ background: transparent; border: none; }}
 QScrollArea > QWidget > QWidget {{ background: transparent; }}
 QWidget#qt_scrollarea_viewport {{ background: transparent; }}
 /* Fluent 控件类型选择器兜底（组件级样式为主，这里防漏网浅色面） */
-PushButton {{ background: {card}; color: {TEXT}; border: 1px solid {border};
-    border-radius: 10px; padding: 6px 12px; }}
+PushButton {{ background: transparent; color: {TEXT};
+    border: 1px solid transparent; border-radius: 10px; padding: 6px 12px;
+    outline: none; }}
 ComboBox {{ background: {card}; color: {TEXT}; border: 1px solid {border};
     border-radius: 10px; padding: 5px 10px; }}
 ListWidget {{ background: transparent; border: none; color: {TEXT}; }}
@@ -881,22 +945,25 @@ QScrollArea {{ border: none; background: transparent; }}
 QScrollArea > QWidget > QWidget {{ background: transparent; }}
 QWidget#qt_scrollarea_viewport {{ background: transparent; }}
 /* Fluent 控件类型选择器兜底（组件级样式为主，这里防漏网浅色面） */
-PushButton {{ background: {card}; color: {TEXT}; border: 1px solid {border};
-    border-radius: 10px; padding: 6px 12px; }}
+PushButton {{ background: transparent; color: {TEXT};
+    border: 1px solid transparent; border-radius: 10px; padding: 6px 12px;
+    outline: none; }}
 ComboBox {{ background: {card}; color: {TEXT}; border: 1px solid {border};
     border-radius: 10px; padding: 5px 10px; }}
 ListWidget {{ background: transparent; border: none; color: {TEXT}; }}
 SegmentedWidget {{ background: {card}; border: 1px solid {border};
     border-radius: 10px; }}
-QScrollBar:vertical {{ background: transparent; width: 6px; margin: 2px; }}
-QScrollBar::handle:vertical {{ background: {BORDER_STRONG}; border-radius: 3px;
+QScrollBar:vertical {{ background: transparent; width: 5px; margin: 0; }}
+QScrollBar::handle:vertical {{ background: {BORDER_STRONG}; border-radius: 2px;
     min-height: 28px; }}
 QScrollBar::handle:vertical:hover {{ background: {GRAY}; }}
-QScrollBar:horizontal {{ background: transparent; height: 6px; margin: 2px; }}
-QScrollBar::handle:horizontal {{ background: {BORDER_STRONG}; border-radius: 3px;
+QScrollBar:horizontal {{ background: transparent; height: 5px; margin: 0; }}
+QScrollBar::handle:horizontal {{ background: {BORDER_STRONG}; border-radius: 2px;
     min-width: 28px; }}
 QScrollBar::handle:horizontal:hover {{ background: {GRAY}; }}
-QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0;
+    background: transparent; border: none; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 QDialog {{ background: {dialog_bg}; color: {TEXT}; }}
 QDialog .QLineEdit, QDialog QSpinBox {{ background: {card}; color: {TEXT};
     border: 1px solid {border}; border-radius: 10px; padding: 5px 8px; }}
@@ -912,7 +979,7 @@ QDialog .QTextEdit {{ background: {card}; color: {TEXT};
     border-radius: 14px; padding: 6px; }}
 .QMenu::item {{ padding: 6px 22px; border-radius: 10px; }}
 .QMenu::item:selected {{ background: {MUTED}; color: {TEXT}; }}
-.QMenu::separator {{ height: 1px; background: {border}; margin: 4px 8px; }}
+.QMenu::separator {{ height: 1px; background: {HAIRLINE}; margin: 4px 8px; }}
 QFrame#quotaPanel {{ background: {card}; border: 1px solid {border};
     border-radius: 16px; }}
 QFrame#quotaCard, CardWidget#quotaCard {{ background: {inner_card};
@@ -1437,6 +1504,14 @@ class SettingsDialog(QDialog):
                 emp["effort"] = combo.currentData()
         engine.save_config(self.cfg)
         apply_theme(resolve_theme_name(self.cfg))
+        # 浅色主题（macos_light/porcelain）标题栏同步切浅色，深色切回深色；
+        # Fluent 明暗与原生调色板一并即时刷新，不等重启。
+        apply_dark_titlebar(self.window)
+        apply_dark_titlebar(self)
+        apply_fluent_theme()
+        _app = QApplication.instance()
+        if _app is not None:
+            apply_dark_palette(_app)
         apply_fonts(settings.get("fontFamily"), settings.get("monoFontFamily"),
                     settings.get("fontScale"))
         self.window._applied_glass = None
@@ -3838,8 +3913,20 @@ class MainWindow(QMainWindow):
                 f"监工派活给执行、验收打回（最多 {rounds} 轮），最后汇报 PASS/FAIL")
 
 
+def apply_fluent_theme():
+    """Fluent 明暗跟随当前主题（浅色主题用 LIGHT），主色用主题 accent。"""
+    if not FLUENT:
+        return
+    try:
+        setTheme(Theme.DARK if THEMES[CURRENT_THEME]["dark"] else Theme.LIGHT)
+        setThemeColor(ACCENT_STRONG)
+    except Exception:  # noqa: BLE001 - 主题设置失败不挡启动/保存
+        pass
+
+
 def apply_dark_titlebar(window):
-    """Windows: 把系统标题栏切成深色，和界面融为一体。"""
+    """Windows: 系统标题栏明暗跟随当前主题（深色主题深标题栏，
+    macos_light/porcelain 等浅色主题切回浅色，避免白底配黑顶栏）。"""
     if sys.platform != "win32":
         return
     try:
@@ -3876,7 +3963,7 @@ def apply_glass_backdrop(window, glass=True):
 
 
 def apply_dark_palette(app):
-    """深色调色板兜底：QSS 精确类选择器覆盖不到的原生控件
+    """主题调色板兜底（明暗随当前主题令牌）：QSS 覆盖不到的原生控件
     （QSpinBox 内部编辑框、消息框、回退版控件等）靠调色板拿浅色字，
     避免默认黑色文字压在深色底上。"""
     from PyQt5.QtGui import QColor, QPalette
@@ -3911,14 +3998,7 @@ def main():
     apply_fonts(_settings.get("fontFamily"), _settings.get("monoFontFamily"),
                 _settings.get("fontScale", 1.0))
     apply_dark_palette(app)
-    if FLUENT:
-        # Fluent 明暗跟随主题（灰白版用 LIGHT），主色用主题 accent
-        try:
-            setTheme(Theme.DARK if THEMES[CURRENT_THEME]["dark"]
-                     else Theme.LIGHT)
-            setThemeColor(ACCENT_STRONG)
-        except Exception:  # noqa: BLE001 - 主题设置失败不挡启动
-            pass
+    apply_fluent_theme()
     app.setFont(body_font(13))
     try:
         from pathlib import Path as _P
