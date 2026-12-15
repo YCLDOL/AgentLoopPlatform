@@ -345,6 +345,84 @@ def main():
               stale["id"] in changed
               and engine.get_task(cfg, stale["id"], path)["status"]["status"] == "interrupted")
 
+        # 11. Batch 2 第一片：后台心跳线程 + 对账增强
+        import subprocess
+        import threading
+        import time
+
+        hb_sup = fake_employee(
+            tmp, "sup-hb",
+            "import json, time\n"
+            "from pathlib import Path\n"
+            "seen = []\n"
+            "pids = set()\n"
+            "attempts = set()\n"
+            "for _ in range(10):\n"
+            "    try:\n"
+            "        st = json.loads(Path('status.json').read_text(encoding='utf-8'))\n"
+            "        hb = st.get('heartbeatAt')\n"
+            "        if hb and (not seen or seen[-1] != hb):\n"
+            "            seen.append(hb)\n"
+            "        if st.get('pid') is not None:\n"
+            "            pids.add(st['pid'])\n"
+            "        if st.get('attemptId'):\n"
+            "            attempts.add(st['attemptId'])\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    time.sleep(0.06)\n"
+            "Path('hb_seen.json').write_text(json.dumps({'seen': seen, 'pids': list(pids), 'attempts': list(attempts)}), encoding='utf-8')\n"
+            "print('PASS')\n",
+        )
+        hb_cfg, hb_path = make_cfg(tmp, [manual, exec_fake, hb_sup], "sup-hb", [])
+        hb_task = engine.create_task(hb_cfg, "心跳任务", "b", "a", hb_path)
+        hb_done = engine.run_task(hb_cfg, hb_task["id"], hb_path, heartbeat_interval=0.08)
+        hb_dir = engine.task_dir(hb_cfg, hb_task["id"], hb_path)
+        hb_obs = json.loads((hb_dir / "hb_seen.json").read_text(encoding="utf-8"))
+        check("心跳线程周期更新 heartbeatAt/pid/attemptId",
+              hb_done["status"] == "pass"
+              and len(hb_obs["seen"]) >= 2
+              and os.getpid() in hb_obs["pids"]
+              and "attempt_001" in hb_obs["attempts"])
+
+        final_hb = json.loads((hb_dir / "status.json").read_text(encoding="utf-8")).get("heartbeatAt")
+        hb_alive_after = any(t.name == f"heartbeat-{hb_task['id']}" and t.is_alive()
+                             for t in threading.enumerate())
+        time.sleep(0.25)
+        after_wait = json.loads((hb_dir / "status.json").read_text(encoding="utf-8"))
+        check("任务结束后心跳线程停止且不覆盖最终状态",
+              not hb_alive_after
+              and after_wait["status"] == "pass"
+              and after_wait.get("heartbeatAt") == final_hb)
+
+        alive_stale = engine.create_task(hb_cfg, "存活长任务", "b", "a", hb_path)
+        alive_dir = engine.task_dir(hb_cfg, alive_stale["id"], hb_path)
+        alive_st = json.loads((alive_dir / "status.json").read_text(encoding="utf-8"))
+        alive_st["status"] = "running"
+        alive_st["heartbeatAt"] = "2020-01-01T00:00:00Z"
+        alive_st["pid"] = os.getpid()
+        alive_st["attemptId"] = "attempt_001"
+        engine.write_status(alive_dir, alive_st)
+        reconciled_alive = engine.reconcile_tasks(hb_cfg, hb_path)
+        check("reconcile 对 pid 存活的过期心跳不误标",
+              alive_stale["id"] not in reconciled_alive
+              and engine.get_task(hb_cfg, alive_stale["id"], hb_path)["status"]["status"] == "running")
+
+        dead_proc = subprocess.Popen([PY, "-c", "pass"])
+        dead_pid = dead_proc.pid
+        dead_proc.wait(timeout=10)
+        dead_stale = engine.create_task(hb_cfg, "已死进程任务", "b", "a", hb_path)
+        dead_dir = engine.task_dir(hb_cfg, dead_stale["id"], hb_path)
+        dead_st = json.loads((dead_dir / "status.json").read_text(encoding="utf-8"))
+        dead_st["status"] = "running"
+        dead_st["heartbeatAt"] = "2020-01-01T00:00:00Z"
+        dead_st["pid"] = dead_pid
+        dead_st["attemptId"] = "attempt_001"
+        engine.write_status(dead_dir, dead_st)
+        reconciled_dead = engine.reconcile_tasks(hb_cfg, hb_path)
+        check("reconcile 对 pid 已死正常标 interrupted",
+              dead_stale["id"] in reconciled_dead
+              and engine.get_task(hb_cfg, dead_stale["id"], hb_path)["status"]["status"] == "interrupted")
+
     failed = [n for n, ok in PASSED if not ok]
     print(f"\n{len(PASSED) - len(failed)}/{len(PASSED)} 通过")
     sys.exit(1 if failed else 0)

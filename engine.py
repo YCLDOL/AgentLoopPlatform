@@ -1078,7 +1078,45 @@ def parse_verdict(output):
     return None
 
 
-def run_task(cfg, task_id, config_path=None, on_log=None):
+def _is_pid_alive(pid):
+    """检查给定进程 PID 是否仍在运行（纯标准库，Windows 走 ctypes OpenProcess）。"""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if IS_WIN:
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+        try:
+            exit_code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30):
     """跑一个任务：监工派活给执行、验收、打回（监工提示词内含最大轮次）。
 
     监工员工出现登录/额度类错误、超时或未启用时，自动切到替补队列下一位
@@ -1086,10 +1124,16 @@ def run_task(cfg, task_id, config_path=None, on_log=None):
     不触发换人。
     """
     d = task_dir(cfg, task_id, config_path)
-    status = json.loads((d / "status.json").read_text(encoding="utf-8"))
+    status_path = d / "status.json"
+    status = json.loads(status_path.read_text(encoding="utf-8"))
     log_file = d / "log.txt"
     log_lock = threading.Lock()
     log_fh = open(log_file, "a", encoding="utf-8", buffering=1)
+    status_lock = threading.Lock()
+    pid = os.getpid()
+    hb_state = {"attemptId": None}
+    hb_stop = threading.Event()
+    hb_thread = None
 
     def log(s):
         line = s if s.endswith("\n") else s + "\n"
@@ -1097,6 +1141,38 @@ def run_task(cfg, task_id, config_path=None, on_log=None):
             log_fh.write(line)
             if on_log:
                 on_log(line)
+
+    def save_status():
+        with status_lock:
+            write_status(d, status)
+
+    def stop_heartbeat():
+        hb_stop.set()
+        if hb_thread is not None and hb_thread.is_alive():
+            hb_thread.join(timeout=5)
+
+    def _heartbeat_loop():
+        try:
+            interval = float(heartbeat_interval)
+            while not hb_stop.wait(interval):
+                with status_lock:
+                    if hb_stop.is_set():
+                        return
+                    try:
+                        fresh = json.loads(status_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        return
+                    if fresh.get("status") != "running":
+                        return
+                    fresh["heartbeatAt"] = _now_iso()
+                    fresh["pid"] = pid
+                    fresh["attemptId"] = hb_state["attemptId"]
+                    atomic_write_text(
+                        status_path,
+                        json.dumps(fresh, ensure_ascii=False, indent=2) + "\n",
+                    )
+        except Exception:
+            return
 
     try:
         executor = get_employee(cfg, (cfg["roles"].get("executor") or {}).get("employeeId"))
@@ -1117,7 +1193,16 @@ def run_task(cfg, task_id, config_path=None, on_log=None):
         status["status"] = "running"
         status["executorEmployeeId"] = executor["id"]
         status["heartbeatAt"] = _now_iso()
-        write_status(d, status)
+        status["pid"] = pid
+        status["attemptId"] = None
+        save_status()
+        if heartbeat_interval is not None and heartbeat_interval > 0:
+            hb_thread = threading.Thread(
+                target=_heartbeat_loop,
+                name=f"heartbeat-{task_id}",
+                daemon=True,
+            )
+            hb_thread.start()
         emit_event(d, "system", "run_started",
                    {"executor": executor["id"], "candidates": candidates}, task_id=task_id)
         log(f"[{_now_iso()}] 开始运行。执行员工={executor['id']}，监工候选={' -> '.join(candidates)}")
@@ -1139,9 +1224,13 @@ def run_task(cfg, task_id, config_path=None, on_log=None):
                 "startedAt": _now_iso(), "endedAt": None,
                 "code": None, "verdict": None, "timedOut": False,
             }
-            status["supervisorEmployeeId"] = sup["id"]
-            status["heartbeatAt"] = _now_iso()
-            write_status(d, status)
+            with status_lock:
+                hb_state["attemptId"] = attempt_id
+                status["supervisorEmployeeId"] = sup["id"]
+                status["heartbeatAt"] = _now_iso()
+                status["pid"] = pid
+                status["attemptId"] = attempt_id
+                write_status(d, status)
             emit_event(d, "supervisor", "attempt_started",
                        {"supervisor": sup["id"], "executor": executor["id"],
                         "candidateIndex": i + 1, "candidates": len(candidates)},
@@ -1170,15 +1259,17 @@ def run_task(cfg, task_id, config_path=None, on_log=None):
                 f"verdict={attempt['verdict'] or '无'} 耗时={round(r['durationMs'] / 1000)}s ---")
 
             if r["code"] == 0 and attempt["verdict"] == "pass":
+                stop_heartbeat()
                 status["status"] = "pass"
-                write_status(d, status)
+                save_status()
                 emit_event(d, "system", "run_finished", {"verdict": "pass"},
                            attempt_id=attempt_id, task_id=task_id)
                 log("结果: PASS")
                 return status
             if r["code"] == 0 and attempt["verdict"] == "fail":
+                stop_heartbeat()
                 status["status"] = "fail"
-                write_status(d, status)
+                save_status()
                 emit_event(d, "system", "run_finished", {"verdict": "fail"},
                            attempt_id=attempt_id, task_id=task_id)
                 log("结果: FAIL（验收不合格，不换人重试）")
@@ -1194,24 +1285,26 @@ def run_task(cfg, task_id, config_path=None, on_log=None):
                     "reason": "监工运行超时" if r["timedOut"] else "监工疑似登录/额度问题",
                 }
                 status["swaps"].append(swap)
-                write_status(d, status)
+                save_status()
                 log(f"自动换人: 监工 {swap['from']} -> {swap['to']}（{swap['reason']}）")
                 continue
             break
 
+        stop_heartbeat()
         status["status"] = "error"
         status["report"] = last_error or status.get("report", "")
-        write_status(d, status)
+        save_status()
         emit_event(d, "system", "run_finished",
                    {"verdict": "error", "error": last_error[-300:]}, task_id=task_id)
         log(f"结果: ERROR {last_error}")
         return status
     finally:
+        stop_heartbeat()
         log_fh.close()
 
 
 def reconcile_tasks(cfg, config_path=None, stale_seconds=180):
-    """启动对账：running 且心跳过期（或无心跳且更新时间过期）标记 interrupted。"""
+    """启动对账：结合 pid/attemptId/heartbeatAt 标记异常中断的 running 任务为 interrupted。"""
     from datetime import datetime as _dt, timezone as _tz
     changed = []
     for status in list_tasks(cfg, config_path):
@@ -1223,15 +1316,32 @@ def reconcile_tasks(cfg, config_path=None, stale_seconds=180):
             age = (_dt.now(_tz.utc) - when).total_seconds()
         except ValueError:
             age = stale_seconds + 1
-        if age <= stale_seconds:
-            continue
+
+        pid = status.get("pid")
+        pid_known = pid is not None
+        pid_alive = _is_pid_alive(pid) if pid_known else False
+        attempt_id = status.get("attemptId")
+        attempt_active = bool(attempt_id) and not any(
+            isinstance(a, dict) and a.get("id") == attempt_id and a.get("endedAt")
+            for a in (status.get("attempts") or [])
+        )
+
+        if not (pid_known and not pid_alive):
+            if age <= stale_seconds:
+                continue
+            if pid_known and pid_alive and attempt_active:
+                continue
+
         d = task_dir(cfg, status["id"], config_path)
-        # 写时复查：重新读一遍，状态/心跳已变则不误杀
+        # 写时复查：重新读一遍，状态/心跳/pid/attemptId 已变则不误杀
         try:
             fresh = json.loads((d / "status.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if fresh.get("status") != "running" or fresh.get("heartbeatAt") != status.get("heartbeatAt"):
+        if (fresh.get("status") != "running"
+                or fresh.get("heartbeatAt") != status.get("heartbeatAt")
+                or fresh.get("pid") != status.get("pid")
+                or fresh.get("attemptId") != status.get("attemptId")):
             continue
         fresh["status"] = "interrupted"
         fresh["blockCause"] = "interrupted"
