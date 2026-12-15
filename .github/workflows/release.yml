@@ -1,0 +1,140 @@
+name: Release Windows Executable
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1, v1.0.1)'
+        required: true
+        default: 'v1'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Release AgentLoopPlatform.exe
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.tag }}".Trim()
+          } else {
+            $tag = "${{ github.ref_name }}".Trim()
+          }
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            Write-Error "Release tag cannot be empty."
+            exit 1
+          }
+          Write-Host "Resolved release tag: $tag"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install PyQt5 PyQt-Fluent-Widgets PyInstaller
+
+      - name: Run unit tests (test_engine.py)
+        shell: pwsh
+        run: |
+          python test_engine.py 2>&1 | Tee-Object -FilePath test_output.log
+          $exitCode = $LASTEXITCODE
+          if ($exitCode -ne 0) {
+            Write-Error "Unit tests failed with exit code $exitCode. Aborting build."
+            exit $exitCode
+          }
+
+      - name: Build AgentLoopPlatform.exe with PyInstaller
+        shell: pwsh
+        run: |
+          python -m PyInstaller `
+            --onefile `
+            --windowed `
+            --clean `
+            --name AgentLoopPlatform `
+            --icon icon.ico `
+            --add-data "icon.ico;." `
+            --collect-all qfluentwidgets `
+            --exclude-module scipy `
+            --exclude-module numpy `
+            --exclude-module PIL `
+            --exclude-module PyQt5.QtMultimedia `
+            --exclude-module PyQt5.QtMultimediaWidgets `
+            --exclude-module qfluentwidgets.multimedia `
+            app.py
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "PyInstaller build failed with exit code $LASTEXITCODE."
+            exit $LASTEXITCODE
+          }
+          if (-not (Test-Path "dist\AgentLoopPlatform.exe")) {
+            Write-Error "Expected artifact dist\AgentLoopPlatform.exe was not produced."
+            exit 1
+          }
+
+      - name: Generate Release notes
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $sha = "${{ github.sha }}"
+          $exeHash = (Get-FileHash -Path "dist\AgentLoopPlatform.exe" -Algorithm SHA256).Hash
+          $exeSizeMB = [math]::Round((Get-Item "dist\AgentLoopPlatform.exe").Length / 1MB, 2)
+          $testSummary = (Get-Content "test_output.log" -Tail 5) -join "`n"
+
+          $notes = @'
+          # AgentLoopPlatform __TAG__
+
+          ## 核心变更（基础架构 V1）
+          - **events.jsonl 事件流**：引入结构化追加写事件日志，完整记录任务生命周期与状态流转
+          - **原子写入**：关键状态与配置文件采用临时文件写入 + 原子替换，避免中途崩溃导致文件损坏
+          - **严格判定**：收紧验收与结果判定逻辑，消除模糊匹配与误判
+          - **心跳对账**：增加运行态心跳与状态对账机制，及时发现失联/僵尸执行并恢复一致性
+          - **attempt_id**：为每次执行尝试分配独立 `attempt_id`，隔离重试上下文与产物归属
+          - **schema 版本**：引入持久化数据结构 `schema` 版本字段，为后续平滑迁移奠定基础
+          - **性能优化**：引擎与 UI 链路性能优化（并行健康检查、加载与渲染提速）
+
+          ## 测试结果
+          - 执行命令：`python test_engine.py`（Windows / Python 3.13，基准 55 项单元测试）
+          - 执行状态：**全部通过**
+
+          ```text
+          __TEST_SUMMARY__
+          ```
+
+          ## 构建产物
+          - 文件：`AgentLoopPlatform.exe`（__SIZE_MB__ MB，PyInstaller onefile windowed）
+          - SHA256：`__SHA256__`
+          - Commit：`__SHA__`
+
+          ## 回滚说明
+          1. **快速回滚（推荐）**：前往 GitHub Releases 页面下载上一个稳定版本的 `AgentLoopPlatform.exe`，直接覆盖替换本地可执行文件即可。
+          2. **源码回滚**：如需从代码库回退本次发布，可执行 `git revert <commit>`（或回退到上一稳定提交并重新推送新 tag 触发自动构建发布）。
+          '@
+
+          $notes = $notes.Replace('__TAG__', $tag).Replace('__TEST_SUMMARY__', $testSummary).Replace('__SIZE_MB__', "$exeSizeMB").Replace('__SHA256__', $exeHash).Replace('__SHA__', $sha)
+          $notes | Out-File -FilePath release_notes.md -Encoding utf8
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: AgentLoopPlatform ${{ steps.meta.outputs.tag }}
+          body_path: release_notes.md
+          files: dist/AgentLoopPlatform.exe
+          make_latest: true
