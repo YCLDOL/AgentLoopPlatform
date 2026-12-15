@@ -1407,6 +1407,209 @@ def main():
               and err_res.get("failureKind") == "unrecoverable"
               and bool(err_res.get("failureReason")))
 
+        # 18. v2.3 Attempt 三级检查点 + 崩溃恢复 + 产物可信度 + 幂等
+        # 18.1 完整跑通（含 executor dispatch/report + reviewer PASS）检查点三级字段齐全 + review/audit 绑哈希
+        sup_cp = fake_employee(
+            tmp, "sup-cp-ok",
+            "import json, pathlib\n"
+            "cwd = pathlib.Path.cwd()\n"
+            "(cwd / 'deliverable.txt').write_text('hello-v23', encoding='utf-8')\n"
+            "ed = cwd / 'executor'\n"
+            "ed.mkdir(exist_ok=True)\n"
+            "(ed / 'dispatch-001.json').write_text(json.dumps({\n"
+            "  'schema': 1, 'type': 'executor_dispatched', 'attemptId': 'attempt_001', 'seq': 1,\n"
+            "  'executorEmployeeId': 'exec-fake', 'briefSummary': 'do work', 'dispatchedAt': '2026-12-15T10:00:00Z'\n"
+            "}), encoding='utf-8')\n"
+            "(ed / 'report-001.json').write_text(json.dumps({\n"
+            "  'schema': 1, 'type': 'executor_reported', 'attemptId': 'attempt_001', 'seq': 1,\n"
+            "  'status': 'done', 'summary': 'ok', 'claimedArtifacts': ['deliverable.txt'],\n"
+            "  'reportedAt': '2026-12-15T10:00:05Z'\n"
+            "}), encoding='utf-8')\n"
+            "print('PASS')\n"
+            "print('session_id: sess-v23-abc')\n",
+        )
+        rev_cp = fake_employee(
+            tmp, "rev-cp-ok",
+            "import json, pathlib\n"
+            "(pathlib.Path.cwd() / 'review.json').write_text(json.dumps({\n"
+            "  'schema': 1, 'verdict': 'PASS', 'findings': [], 'attemptId': 'attempt_001'\n"
+            "}), encoding='utf-8')\n"
+            "print('PASS')\n",
+        )
+        cp_cfg, cp_path = make_cfg(tmp, [manual, exec_fake, sup_cp, rev_cp], "sup-cp-ok", [])
+        cp_cfg["roles"]["reviewer"] = {"employeeId": "rev-cp-ok", "fallback": []}
+        cp_task = engine.create_task(cp_cfg, "检查点完整任务", "生成交付物", "交付物存在且通过", cp_path)
+        cp_dir = engine.task_dir(cp_cfg, cp_task["id"], cp_path)
+        cp_res = engine.run_task(cp_cfg, cp_task["id"], cp_path, heartbeat_interval=0)
+        cp_file = cp_dir / "attempts" / "attempt_001" / "checkpoint.json"
+        cp_data = json.loads(cp_file.read_text(encoding="utf-8")) if cp_file.is_file() else {}
+        expected_deliv_sha = engine._sha256_file(cp_dir / "deliverable.txt")
+        expected_acc_sha = engine._sha256_text("交付物存在且通过")
+        check("检查点落盘 attempts/attempt_001/checkpoint.json 且三级字段齐全",
+              cp_res["status"] == "completed"
+              and cp_file.is_file()
+              and cp_data.get("task", {}).get("task_id") == cp_task["id"]
+              and bool(cp_data.get("task", {}).get("brief_hash"))
+              and cp_data.get("task", {}).get("acceptance_hash") == expected_acc_sha
+              and cp_data.get("task", {}).get("status") == "completed"
+              and cp_data.get("task", {}).get("attempt_id") == "attempt_001"
+              and cp_data.get("attempt", {}).get("supervisor_employee_id") == "sup-cp-ok"
+              and cp_data.get("attempt", {}).get("executor_employee_id") == "exec-fake"
+              and cp_data.get("attempt", {}).get("reviewer_employee_id") == "rev-cp-ok"
+              and "dispatch-001.json" in (cp_data.get("attempt", {}).get("dispatch_files") or [])
+              and "report-001.json" in (cp_data.get("attempt", {}).get("report_files") or [])
+              and any(a.get("path") == "deliverable.txt" and a.get("sha256") == expected_deliv_sha
+                      for a in (cp_data.get("attempt", {}).get("verified_artifacts") or []))
+              and cp_data.get("attempt", {}).get("review_verdict") == "PASS"
+              and isinstance(cp_data.get("attempt", {}).get("retry_count"), int)
+              and isinstance(cp_data.get("attempt", {}).get("rework_count"), int)
+              and isinstance(cp_data.get("recovery", {}).get("pid"), int)
+              and bool(cp_data.get("recovery", {}).get("last_heartbeat"))
+              and isinstance(cp_data.get("recovery", {}).get("last_event"), dict)
+              and cp_data.get("recovery", {}).get("session_id") == "sess-v23-abc")
+
+        rev_disk = json.loads((cp_dir / "review.json").read_text(encoding="utf-8"))
+        audit_disk = json.loads((cp_dir / "audit.json").read_text(encoding="utf-8"))
+        check("review.json 绑定 artifactHashes 与 acceptanceHash，audit.json 含 acceptanceHash 与哈希清单",
+              rev_disk.get("acceptanceHash") == expected_acc_sha
+              and rev_disk.get("artifactHashes", {}).get("deliverable.txt") == expected_deliv_sha
+              and audit_disk.get("acceptanceHash") == expected_acc_sha
+              and audit_disk.get("verifiedArtifactHashes", {}).get("deliverable.txt") == expected_deliv_sha)
+
+        # 18.2 不可解析 session_id 时记 null（不编造）
+        sup_nosess = fake_employee(tmp, "sup-nosess", "print('PASS')\n")
+        ns_cfg, ns_path = make_cfg(tmp, [manual, exec_fake, sup_nosess], "sup-nosess", [])
+        ns_task = engine.create_task(ns_cfg, "无会话ID任务", "测试空 session_id", "通过", ns_path)
+        ns_dir = engine.task_dir(ns_cfg, ns_task["id"], ns_path)
+        engine.run_task(ns_cfg, ns_task["id"], ns_path, heartbeat_interval=0)
+        ns_cp = engine.read_attempt_checkpoint(ns_dir, "attempt_001")
+        check("不可解析 session_id 时记 null 不编造",
+              isinstance(ns_cp, dict) and ns_cp.get("recovery", {}).get("session_id") is None)
+
+        # 18.3 崩溃模拟恢复：running/reviewing 心跳过期+PID 死 -> interrupted(crash_recovered)
+        rec_root = Path(tmp) / "recover-suite-tasks"
+        rec_root.mkdir(exist_ok=True)
+        rec_cfg, rec_path = make_cfg(tmp, [manual, exec_fake, sup_nosess], "sup-nosess", [])
+        rec_cfg["settings"]["tasksDir"] = str(rec_root)
+
+        t_run = engine.create_task(rec_cfg, "崩溃running", "brief", "acc", rec_path)
+        d_run = engine.task_dir(rec_cfg, t_run["id"], rec_path)
+        engine.transition_status(
+            d_run, "running", "start", "system",
+            extra_fields={"pid": 999999, "heartbeatAt": "2020-01-01T00:00:00Z", "attemptId": "attempt_001"},
+        )
+        engine.write_attempt_checkpoint(d_run, "attempt_001", stage="attempt_started", task_id=t_run["id"])
+
+        t_rev = engine.create_task(rec_cfg, "崩溃reviewing", "brief", "acc", rec_path)
+        d_rev = engine.task_dir(rec_cfg, t_rev["id"], rec_path)
+        engine.transition_status(d_rev, "running", "start", "system")
+        engine.transition_status(
+            d_rev, "reviewing", "review_started", "system",
+            extra_fields={"pid": 999998, "heartbeatAt": "2020-01-01T00:00:00Z", "attemptId": "attempt_001"},
+        )
+        engine.write_attempt_checkpoint(d_rev, "attempt_001", stage="attempt_finished", task_id=t_rev["id"])
+
+        t_blk = engine.create_task(rec_cfg, "保持blocked", "brief", "acc", rec_path)
+        d_blk = engine.task_dir(rec_cfg, t_blk["id"], rec_path)
+        engine.transition_status(d_blk, "running", "start", "system")
+        engine.transition_status(
+            d_blk, "blocked", "quota_exhausted", "system",
+            extra_fields={"blockCause": "quota_exhausted"},
+        )
+
+        t_done = engine.create_task(rec_cfg, "终态completed", "brief", "acc", rec_path)
+        d_done = engine.task_dir(rec_cfg, t_done["id"], rec_path)
+        engine.transition_status(d_done, "running", "start", "system")
+        engine.transition_status(d_done, "completed", "run_completed", "system")
+        done_ev_before = len(engine.read_events(d_done, limit=None))
+
+        t_fail = engine.create_task(rec_cfg, "终态failed", "brief", "acc", rec_path)
+        d_fail = engine.task_dir(rec_cfg, t_fail["id"], rec_path)
+        engine.transition_status(d_fail, "running", "start", "system")
+        engine.transition_status(d_fail, "failed", "run_failed", "system")
+        fail_ev_before = len(engine.read_events(d_fail, limit=None))
+
+        rec_report = engine.recover_tasks(rec_root, stale_seconds=180)
+        rec_by_id = {item["task_id"]: item for item in rec_report}
+        st_run_after = json.loads((d_run / "status.json").read_text(encoding="utf-8"))
+        st_rev_after = json.loads((d_rev / "status.json").read_text(encoding="utf-8"))
+        st_blk_after = json.loads((d_blk / "status.json").read_text(encoding="utf-8"))
+        check("崩溃恢复将 running/reviewing(过期+死PID) 转 interrupted 并记录 crash_recovered",
+              st_run_after["status"] == "interrupted"
+              and st_run_after.get("statusEvent") == "crash_recovered"
+              and st_rev_after["status"] == "interrupted"
+              and st_rev_after.get("statusEvent") == "crash_recovered"
+              and rec_by_id[t_run["id"]]["from"] == "running"
+              and rec_by_id[t_run["id"]]["to"] == "interrupted"
+              and rec_by_id[t_run["id"]]["checkpoint_attempt"] == "attempt_001"
+              and isinstance(rec_by_id[t_run["id"]]["last_event"], dict)
+              and rec_by_id[t_rev["id"]]["from"] == "reviewing"
+              and rec_by_id[t_rev["id"]]["to"] == "interrupted")
+
+        check("blocked 任务恢复后保持 blocked 且保留 blockCause",
+              st_blk_after["status"] == "blocked"
+              and st_blk_after.get("blockCause") == "quota_exhausted"
+              and rec_by_id[t_blk["id"]]["from"] == "blocked"
+              and rec_by_id[t_blk["id"]]["to"] == "blocked"
+              and rec_by_id[t_blk["id"]].get("blockCause") == "quota_exhausted")
+
+        check("completed 与 failed 终态恢复时不动且不发新事件",
+              rec_by_id[t_done["id"]]["from"] == "completed"
+              and rec_by_id[t_done["id"]]["to"] == "completed"
+              and len(engine.read_events(d_done, limit=None)) == done_ev_before
+              and rec_by_id[t_fail["id"]]["from"] == "failed"
+              and rec_by_id[t_fail["id"]]["to"] == "failed"
+              and len(engine.read_events(d_fail, limit=None)) == fail_ev_before)
+
+        # 18.4 重复 recover 幂等（已 interrupted 不再发事件）
+        run_ev_after_1 = len(engine.read_events(d_run, limit=None))
+        rec_report_2 = engine.recover_tasks(rec_root, stale_seconds=180)
+        rec_by_id_2 = {item["task_id"]: item for item in rec_report_2}
+        run_ev_after_2 = len(engine.read_events(d_run, limit=None))
+        check("重复 recover_tasks 幂等：已 interrupted 不再转换不发事件",
+              rec_by_id_2[t_run["id"]]["from"] == "interrupted"
+              and rec_by_id_2[t_run["id"]]["to"] == "interrupted"
+              and run_ev_after_2 == run_ev_after_1)
+
+        # 18.5 产物篡改检测：审查期间产物被改 -> artifact_tampered 且不静默 PASS
+        rev_tamper = fake_employee(
+            tmp, "rev-tamper",
+            "import json, pathlib\n"
+            "cwd = pathlib.Path.cwd()\n"
+            "(cwd / 'deliverable.txt').write_text('TAMPERED-CONTENT', encoding='utf-8')\n"
+            "(cwd / 'review.json').write_text(json.dumps({\n"
+            "  'schema': 1, 'verdict': 'PASS', 'findings': [], 'attemptId': 'attempt_001'\n"
+            "}), encoding='utf-8')\n"
+            "print('PASS')\n",
+        )
+        tp_cfg, tp_path = make_cfg(tmp, [manual, exec_fake, sup_cp, rev_tamper], "sup-cp-ok", [])
+        tp_cfg["roles"]["reviewer"] = {"employeeId": "rev-tamper", "fallback": []}
+        tp_cfg["settings"]["reviewMaxRounds"] = 1
+        tp_task = engine.create_task(tp_cfg, "产物篡改任务", "测试防篡改", "通过", tp_path)
+        tp_dir = engine.task_dir(tp_cfg, tp_task["id"], tp_path)
+        tp_res = engine.run_task(tp_cfg, tp_task["id"], tp_path, heartbeat_interval=0)
+        tp_evs = [e for e in engine.read_events(tp_dir, limit=None) if e["type"] == "artifact_tampered"]
+        check("审查期间产物被篡改检出 artifact_tampered 且拒绝静默 PASS",
+              len(tp_evs) >= 1
+              and tp_res["status"] != "completed"
+              and tp_evs[0]["data"]["tampered"][0]["path"] == "deliverable.txt")
+
+        # 18.6 幂等：同一 attempt 重复摄入 executor report 不重复计 verified + audit 重写内容一致
+        (cp_dir / "executor" / "report-001-dup.json").write_text(json.dumps({
+            "schema": 1, "type": "executor_reported", "attemptId": "attempt_001", "seq": 1,
+            "status": "done", "summary": "dup", "claimedArtifacts": ["deliverable.txt"],
+            "reportedAt": "2026-12-15T10:00:09Z",
+        }), encoding="utf-8")
+        dup_emitted = engine.ingest_executor_events(cp_dir, attempt_id="attempt_001", task_id=cp_task["id"])
+        audit_before_raw = (cp_dir / "audit.json").read_text(encoding="utf-8")
+        engine.write_task_audit(cp_dir, cp_res, risk_level="low", approval_gate=True, attempt_id="attempt_001", task_id=cp_task["id"])
+        audit_after_raw = (cp_dir / "audit.json").read_text(encoding="utf-8")
+        audit_after = json.loads(audit_after_raw)
+        check("同一 attempt 重复摄入 report 不重复计 verified 且 audit 重写内容一致",
+              len(dup_emitted) == 0
+              and audit_after["verifiedArtifacts"]["exists"] == 1
+              and audit_before_raw == audit_after_raw)
+
     check("fill_template prompt quoted", ('"$env:AGENT_LOOP_PROMPT"' in engine.fill_template("agy -p {prompt}", {"model":"","effort":""})) if engine.IS_WIN else True)
     failed = [n for n, ok in PASSED if not ok]
     print(f"\n{len(PASSED) - len(failed)}/{len(PASSED)} 通过")

@@ -1609,6 +1609,16 @@ def ingest_executor_events(
         status["executorConsumed"] = consumed_list
     consumed_set = set(consumed_list)
 
+    # 同一 attempt 内按 (attemptId, seq) 对 executor_reported 去重，防止重复计 verified
+    seen_report_keys = set()
+    for prev_ev in read_events(d, limit=None):
+        if prev_ev.get("type") == "executor_reported":
+            pdata = prev_ev.get("data") or {}
+            p_att = pdata.get("attemptId") or prev_ev.get("attempt_id")
+            p_seq = pdata.get("seq")
+            if p_att is not None and p_seq is not None:
+                seen_report_keys.add((str(p_att), p_seq))
+
     try:
         files = [
             p for p in exec_dir.iterdir()
@@ -1673,6 +1683,10 @@ def ingest_executor_events(
             )
             emitted.append(ev)
         elif ev_type == "executor_reported":
+            report_key = (str(ev_attempt), payload["seq"])
+            if report_key in seen_report_keys:
+                continue
+            seen_report_keys.add(report_key)
             claimed = payload["claimedArtifacts"]
             verified = verify_claimed_artifacts(d, claimed, max_hash_bytes=max_hash_bytes)
             data = {
@@ -1706,6 +1720,20 @@ def ingest_executor_events(
                     cur.append(fname)
 
         update_status(d, _merge_consumed)
+
+    reported_attempts = []
+    for ev in emitted:
+        if ev.get("type") == "executor_reported":
+            att = ev.get("attempt_id") or (ev.get("data") or {}).get("attemptId") or attempt_id
+            if att and att not in reported_attempts:
+                reported_attempts.append(att)
+    for att in reported_attempts:
+        try:
+            write_attempt_checkpoint(
+                d, att, status=status, stage="executor_reported", task_id=resolved_task_id
+            )
+        except OSError:
+            pass
     return emitted
 
 
@@ -2437,8 +2465,8 @@ def write_task_audit(
     events = read_events(d, limit=None)
 
     executor_reports = 0
-    verified_exists = 0
-    verified_missing = 0
+    verified_by_key = {}
+    verified_hashes = {}
     inbox_consumed = 0
 
     for ev in events:
@@ -2446,13 +2474,24 @@ def write_task_audit(
         if ev_type == "executor_reported":
             executor_reports += 1
             data = ev.get("data") or {}
-            for item in data.get("verifiedArtifacts") or []:
-                if isinstance(item, dict) and item.get("exists") is True:
-                    verified_exists += 1
+            ev_att = str(data.get("attemptId") or ev.get("attempt_id") or "")
+            for idx, item in enumerate(data.get("verifiedArtifacts") or []):
+                if isinstance(item, dict):
+                    apath = item.get("path") or f"__idx_{idx}"
+                    key = (ev_att, str(apath))
+                    verified_by_key[key] = item
+                    if item.get("exists") is True and item.get("sha256"):
+                        verified_hashes[str(apath)] = item["sha256"]
                 else:
-                    verified_missing += 1
+                    verified_by_key[(ev_att, f"__bad_{idx}")] = {"exists": False}
         elif ev_type == "message_consumed":
             inbox_consumed += 1
+
+    verified_exists = sum(1 for v in verified_by_key.values() if isinstance(v, dict) and v.get("exists") is True)
+    verified_missing = len(verified_by_key) - verified_exists
+
+    _, acceptance_text = _read_task_brief_acceptance(d)
+    acceptance_hash = _sha256_text(acceptance_text)
 
     approval = _read_approval(d)
     if isinstance(approval, dict) and approval.get("status"):
@@ -2467,6 +2506,7 @@ def write_task_audit(
     audit = {
         "schema": 1,
         "taskId": resolved_task_id,
+        "acceptanceHash": acceptance_hash,
         "attempts": len((status or {}).get("attempts") or []),
         "reviewRounds": int((status or {}).get("reviewRounds") or 0),
         "executorReports": executor_reports,
@@ -2475,13 +2515,28 @@ def write_task_audit(
             "exists": verified_exists,
             "missing": verified_missing,
         },
+        "verifiedArtifactHashes": dict(sorted(verified_hashes.items())),
         "inboxConsumed": inbox_consumed,
         "riskLevel": risk_level,
         "approvalStatus": approval_status,
         "finishedAt": _now_iso(),
     }
+
+    # 幂等：若已有 audit.json 且核心字段一致，复用原 finishedAt 保证重写内容完全一致
+    audit_path = d / "audit.json"
+    if audit_path.is_file():
+        try:
+            prev_audit = json.loads(audit_path.read_text(encoding="utf-8"))
+            if isinstance(prev_audit, dict):
+                prev_core = {k: v for k, v in prev_audit.items() if k != "finishedAt"}
+                cur_core = {k: v for k, v in audit.items() if k != "finishedAt"}
+                if prev_core == cur_core and prev_audit.get("finishedAt"):
+                    audit["finishedAt"] = prev_audit["finishedAt"]
+        except (OSError, ValueError):
+            pass
+
     atomic_write_text(
-        d / "audit.json",
+        audit_path,
         json.dumps(audit, ensure_ascii=False, indent=2) + "\n",
     )
     emit_event(
@@ -2753,6 +2808,9 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                            {"supervisor": sup["id"], "executor": executor["id"],
                             "candidateIndex": i + 1, "candidates": len(candidates)},
                            attempt_id=attempt_id, task_id=task_id)
+                write_attempt_checkpoint(
+                    d, attempt_id, status=status, stage="attempt_started", task_id=task_id
+                )
                 log(f"--- 监工尝试 {i + 1}/{len(candidates)}: {sup['id']} ({sup.get('name')}) ---")
 
                 r = run_employee(
@@ -2764,6 +2822,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 attempt["timedOut"] = r["timedOut"]
                 attempt["command"] = r["command"]
                 output = f"{r['stdout']}\n{r['stderr']}"
+                sup_session_id = _extract_session_id(output)
                 attempt["verdict"] = parse_verdict(r["stdout"])
                 status["attempts"].append(attempt)
                 status["report"] = output.strip()[-4000:]
@@ -2775,6 +2834,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                             "code": r["code"], "timedOut": r["timedOut"],
                             "verdict": attempt["verdict"], "durationMs": r["durationMs"]},
                            attempt_id=attempt_id, task_id=task_id)
+                write_attempt_checkpoint(
+                    d, attempt_id, status=status, stage="attempt_finished",
+                    session_id=sup_session_id, task_id=task_id,
+                )
                 log(f"--- 监工 {sup['id']} 结束: exit={r['code']} timedOut={r['timedOut']} "
                     f"verdict={attempt['verdict'] or '无'} 耗时={round(r['durationMs'] / 1000)}s ---")
 
@@ -2793,6 +2856,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                     )
                     emit_event(d, "system", "run_finished", {"verdict": "fail"},
                                attempt_id=attempt_id, task_id=task_id)
+                    write_attempt_checkpoint(
+                        d, attempt_id, status=status, stage="terminal",
+                        session_id=sup_session_id, task_id=task_id,
+                    )
                     write_task_audit(
                         d, status, risk_level=risk_level, approval_gate=approval_gate,
                         attempt_id=attempt_id, task_id=task_id,
@@ -2846,6 +2913,9 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 _transition("completed", "run_completed", "system", detail="no reviewer; supervisor PASS")
                 emit_event(d, "system", "run_finished", {"verdict": "pass"},
                            attempt_id=passed_attempt_id, task_id=task_id)
+                write_attempt_checkpoint(
+                    d, passed_attempt_id, status=status, stage="terminal", task_id=task_id,
+                )
                 write_task_audit(
                     d, status, risk_level=risk_level, approval_gate=approval_gate,
                     attempt_id=passed_attempt_id, task_id=task_id,
@@ -2926,7 +2996,22 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 break
 
             verdict = review_result["verdict"]
-            findings = review_result["findings"]
+            findings = list(review_result["findings"])
+            rev_session_id = _extract_session_id(
+                f"{rev_run_res['stdout']}\n{rev_run_res['stderr']}"
+            )
+            tampered = verify_checkpoint_artifacts(
+                d, passed_attempt_id, emit=True, task_id=task_id
+            )
+            if tampered:
+                tamper_paths = ", ".join(item["path"] for item in tampered)
+                log(f"[reviewer] 检测到审查期间产物被篡改: {tamper_paths}")
+                if verdict == "PASS":
+                    verdict = "NEEDS_REVISION"
+                    findings.append(
+                        f"审查期间产物哈希与检查点不一致（artifact_tampered: {tamper_paths}），拒绝静默通过。"
+                    )
+            bind_review_hashes(d, review_result={**review_result, "verdict": verdict, "findings": findings}, attempt_id=passed_attempt_id)
             status["reviewRounds"] = review_round
             status["lastReviewVerdict"] = verdict
             status["reviewerEmployeeId"] = used_reviewer["id"]
@@ -2944,6 +3029,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                         "timedOut": rev_run_res["timedOut"],
                         "durationMs": rev_run_res["durationMs"]},
                        attempt_id=passed_attempt_id, task_id=task_id)
+            write_attempt_checkpoint(
+                d, passed_attempt_id, status=status, stage="review_finished",
+                session_id=rev_session_id, review_verdict=verdict, task_id=task_id,
+            )
             log(f"--- Reviewer {used_reviewer['id']} 结束: verdict={verdict} "
                 f"findings={len(findings)} source={review_result['source']} ---")
 
@@ -2952,6 +3041,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 _transition("completed", "review_passed", "system")
                 emit_event(d, "system", "run_finished", {"verdict": "pass"},
                            attempt_id=passed_attempt_id, task_id=task_id)
+                write_attempt_checkpoint(
+                    d, passed_attempt_id, status=status, stage="terminal",
+                    session_id=rev_session_id, review_verdict=verdict, task_id=task_id,
+                )
                 write_task_audit(
                     d, status, risk_level=risk_level, approval_gate=approval_gate,
                     attempt_id=passed_attempt_id, task_id=task_id,
@@ -2970,6 +3063,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 )
                 emit_event(d, "system", "run_finished", {"verdict": "fail"},
                            attempt_id=passed_attempt_id, task_id=task_id)
+                write_attempt_checkpoint(
+                    d, passed_attempt_id, status=status, stage="terminal",
+                    session_id=rev_session_id, review_verdict=verdict, task_id=task_id,
+                )
                 write_task_audit(
                     d, status, risk_level=risk_level, approval_gate=approval_gate,
                     attempt_id=passed_attempt_id, task_id=task_id,
@@ -2996,6 +3093,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                            attempt_id=passed_attempt_id, task_id=task_id)
                 emit_event(d, "system", "run_finished", {"verdict": "blocked"},
                            attempt_id=passed_attempt_id, task_id=task_id)
+                write_attempt_checkpoint(
+                    d, passed_attempt_id, status=status, stage="terminal",
+                    session_id=rev_session_id, review_verdict=verdict, task_id=task_id,
+                )
                 write_task_audit(
                     d, status, risk_level=risk_level, approval_gate=approval_gate,
                     attempt_id=passed_attempt_id, task_id=task_id,
@@ -3019,6 +3120,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             last_error, timed_out=last_timed_out
         )
         final_report = last_error or status.get("report", "")
+        final_attempt_id = status.get("attemptId")
         if failure_kind == "external_unavailable" and block_cause == "quota_exhausted":
             _transition(
                 "blocked",
@@ -3044,6 +3146,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 },
                 task_id=task_id,
             )
+            if final_attempt_id:
+                write_attempt_checkpoint(
+                    d, final_attempt_id, status=status, stage="terminal", task_id=task_id,
+                )
             log(f"结果: BLOCKED（额度耗尽/限流） {last_error}")
             return status
 
@@ -3069,6 +3175,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             },
             task_id=task_id,
         )
+        if final_attempt_id:
+            write_attempt_checkpoint(
+                d, final_attempt_id, status=status, stage="terminal", task_id=task_id,
+            )
         log(f"结果: FAILED ({failure_kind}) {last_error}")
         return status
     finally:
@@ -3137,3 +3247,461 @@ def reconcile_tasks(cfg, config_path=None, stale_seconds=180):
         check_unconfirmed_inbox_messages(d, task_id=status["id"])
         changed.append(status["id"])
     return changed
+
+
+# ---------- v2.3 Attempt 三级检查点、产物可信度与崩溃恢复 ----------
+
+_RE_ATTEMPT_SEQ = re.compile(r"^attempt_(\d+)$")
+_RE_SESSION_ID = re.compile(
+    r'(?:["\']?session[_-]?id["\']?\s*[:=]\s*["\']?([A-Za-z0-9._:/-]{4,128})["\']?)',
+    re.IGNORECASE,
+)
+
+
+def _normalize_attempt_id(attempt_id):
+    """规范化 attempt_id 为 attempt_<seq>（seq 三位补零）。"""
+    if isinstance(attempt_id, int):
+        return f"attempt_{attempt_id:03d}"
+    text = str(attempt_id or "").strip()
+    if not text:
+        return "attempt_001"
+    if text.isdigit():
+        return f"attempt_{int(text):03d}"
+    m = _RE_ATTEMPT_SEQ.match(text)
+    if m:
+        return f"attempt_{int(m.group(1)):03d}"
+    return text
+
+
+def _extract_session_id(text):
+    """尝试从员工输出中解析 session_id；不可解析返回 None，绝不编造。"""
+    if not text:
+        return None
+    for line in str(text).splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    for key in ("session_id", "sessionId"):
+                        val = obj.get(key)
+                        if isinstance(val, str) and val.strip():
+                            return val.strip()
+            except ValueError:
+                pass
+        m = _RE_SESSION_ID.search(s)
+        if m:
+            return m.group(1).strip()
+    return None
+
+
+def _last_event_summary(task_dir_path):
+    """返回 events.jsonl 末条事件的 {type, ts}；无事件返回 None。"""
+    events = read_events(task_dir_path, limit=1)
+    if not events:
+        return None
+    ev = events[-1]
+    return {"type": ev.get("type"), "ts": ev.get("ts")}
+
+
+def checkpoint_path(task_dir_path, attempt_id):
+    """返回 attempts/attempt_<seq>/checkpoint.json 路径。"""
+    norm_id = _normalize_attempt_id(attempt_id)
+    return Path(task_dir_path) / "attempts" / norm_id / "checkpoint.json"
+
+
+def _collect_attempt_files_and_artifacts(task_dir_path, attempt_id):
+    """收集指定 attempt 的 dispatch/report 文件引用和按 path 去重的 verified 产物清单。"""
+    d = Path(task_dir_path)
+    norm_id = _normalize_attempt_id(attempt_id)
+    dispatch_files = []
+    report_files = []
+    verified_map = {}
+
+    for ev in read_events(d, limit=None):
+        ev_type = ev.get("type")
+        data = ev.get("data") or {}
+        ev_att = data.get("attemptId") or ev.get("attempt_id")
+        if ev_att and _normalize_attempt_id(ev_att) != norm_id:
+            continue
+        fname = data.get("file")
+        if ev_type == "executor_dispatched":
+            if fname and fname not in dispatch_files:
+                dispatch_files.append(fname)
+        elif ev_type == "executor_reported":
+            if fname and fname not in report_files:
+                report_files.append(fname)
+            for item in data.get("verifiedArtifacts") or []:
+                if not isinstance(item, dict):
+                    continue
+                apath = item.get("path")
+                if not apath:
+                    continue
+                verified_map[str(apath)] = {
+                    "path": str(apath),
+                    "exists": bool(item.get("exists")),
+                    "sha256": item.get("sha256"),
+                    "size": item.get("size"),
+                }
+
+    verified_list = [verified_map[k] for k in sorted(verified_map.keys())]
+    return dispatch_files, report_files, verified_list
+
+
+def _collect_verified_artifact_hashes(task_dir_path, attempt_id=None):
+    """收集任务（或指定 attempt）所有已核验存在产物的 {path: sha256} 映射。"""
+    d = Path(task_dir_path)
+    hashes = {}
+    norm_filter = _normalize_attempt_id(attempt_id) if attempt_id else None
+    for rep in _collect_verified_artifacts(d):
+        rep_att = rep.get("attemptId")
+        if norm_filter and rep_att and _normalize_attempt_id(rep_att) != norm_filter:
+            continue
+        for item in rep.get("verifiedArtifacts") or []:
+            if isinstance(item, dict) and item.get("exists") is True and item.get("path") and item.get("sha256"):
+                hashes[str(item["path"])] = item["sha256"]
+    return dict(sorted(hashes.items()))
+
+
+def write_attempt_checkpoint(
+    task_dir_path,
+    attempt_id,
+    status=None,
+    *,
+    stage=None,
+    session_id=None,
+    review_verdict=None,
+    task_id=None,
+):
+    """原子写入三级检查点 attempts/attempt_<seq>/checkpoint.json。"""
+    d = Path(task_dir_path)
+    norm_id = _normalize_attempt_id(attempt_id)
+    cp_file = checkpoint_path(d, norm_id)
+
+    if status is None:
+        try:
+            status = normalize_status_dict(
+                json.loads((d / "status.json").read_text(encoding="utf-8"))
+            )
+        except (OSError, ValueError):
+            status = {}
+
+    prev_cp = None
+    if cp_file.is_file():
+        try:
+            prev_cp = json.loads(cp_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            prev_cp = None
+
+    resolved_task_id = task_id or status.get("id") or d.name
+    brief_text, acceptance_text = _read_task_brief_acceptance(d)
+    brief_hash = _sha256_text(brief_text)
+    acceptance_hash = _sha256_text(acceptance_text)
+
+    dispatch_files, report_files, verified_artifacts = _collect_attempt_files_and_artifacts(d, norm_id)
+
+    prev_session = (
+        (prev_cp.get("recovery") or {}).get("session_id")
+        if isinstance(prev_cp, dict)
+        else None
+    )
+    resolved_session = session_id if session_id is not None else prev_session
+
+    prev_verdict = (
+        (prev_cp.get("attempt") or {}).get("review_verdict")
+        if isinstance(prev_cp, dict)
+        else None
+    )
+    resolved_verdict = (
+        review_verdict
+        if review_verdict is not None
+        else (status.get("lastReviewVerdict") if status.get("lastReviewVerdict") is not None else prev_verdict)
+    )
+
+    attempts_list = status.get("attempts") or []
+    retry_count = max(0, len(attempts_list) - 1) if attempts_list else 0
+    rework_count = int(status.get("reviewRounds") or 0)
+
+    cp = {
+        "schema": 1,
+        "updatedAt": _now_iso(),
+        "stage": stage or "updated",
+        "task": {
+            "task_id": resolved_task_id,
+            "brief_hash": brief_hash,
+            "acceptance_hash": acceptance_hash,
+            "status": normalize_status(status.get("status")),
+            "attempt_id": norm_id,
+        },
+        "attempt": {
+            "supervisor_employee_id": status.get("supervisorEmployeeId"),
+            "executor_employee_id": status.get("executorEmployeeId"),
+            "reviewer_employee_id": status.get("reviewerEmployeeId"),
+            "dispatch_files": dispatch_files,
+            "report_files": report_files,
+            "verified_artifacts": verified_artifacts,
+            "review_verdict": resolved_verdict,
+            "retry_count": retry_count,
+            "rework_count": rework_count,
+        },
+        "recovery": {
+            "pid": status.get("pid"),
+            "last_heartbeat": status.get("heartbeatAt"),
+            "last_event": _last_event_summary(d),
+            "session_id": resolved_session,
+        },
+    }
+    cp_file.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        cp_file,
+        json.dumps(cp, ensure_ascii=False, indent=2) + "\n",
+    )
+    return cp
+
+
+def read_attempt_checkpoint(task_dir_path, attempt_id=None):
+    """读取指定或最新的 attempt checkpoint.json；不存在返回 None。"""
+    d = Path(task_dir_path)
+    if attempt_id is not None:
+        cp_file = checkpoint_path(d, attempt_id)
+        if not cp_file.is_file():
+            return None
+        try:
+            data = json.loads(cp_file.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    attempts_dir = d / "attempts"
+    if not attempts_dir.is_dir():
+        return None
+    candidates = []
+    try:
+        for child in attempts_dir.iterdir():
+            if child.is_dir() and (child / "checkpoint.json").is_file():
+                candidates.append(child)
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: p.name)
+    try:
+        data = json.loads((candidates[-1] / "checkpoint.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def bind_review_hashes(task_dir_path, review_result=None, attempt_id=None):
+    """为 review.json 绑定 artifactHashes（verified 产物路径->sha256）与 acceptanceHash。"""
+    d = Path(task_dir_path)
+    review_path = d / "review.json"
+    payload = {}
+    if review_path.is_file():
+        try:
+            loaded = json.loads(review_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                payload = loaded
+        except (OSError, ValueError):
+            payload = {}
+
+    if review_result:
+        payload.setdefault("schema", 1)
+        payload["verdict"] = review_result.get("verdict", payload.get("verdict"))
+        payload["findings"] = list(review_result.get("findings") or payload.get("findings") or [])
+        if attempt_id or review_result.get("attemptId"):
+            payload["attemptId"] = attempt_id or review_result.get("attemptId")
+        payload.setdefault("reviewedAt", review_result.get("reviewedAt") or _now_iso())
+    elif not payload:
+        payload = {"schema": 1, "attemptId": attempt_id, "reviewedAt": _now_iso()}
+
+    _, acceptance_text = _read_task_brief_acceptance(d)
+    payload["acceptanceHash"] = _sha256_text(acceptance_text)
+    payload["artifactHashes"] = _collect_verified_artifact_hashes(d)
+
+    atomic_write_text(
+        review_path,
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+    )
+    return payload
+
+
+def verify_checkpoint_artifacts(task_dir_path, attempt_id=None, *, emit=True, task_id=None):
+    """核验磁盘产物哈希是否与检查点一致；发现篡改时发射 artifact_tampered 事件并返回明细列表。"""
+    d = Path(task_dir_path)
+    cp = read_attempt_checkpoint(d, attempt_id=attempt_id)
+    if not isinstance(cp, dict):
+        return []
+
+    expected_hashes = {}
+    for item in (cp.get("attempt") or {}).get("verified_artifacts") or []:
+        if isinstance(item, dict) and item.get("exists") is True and item.get("path") and item.get("sha256"):
+            expected_hashes[str(item["path"])] = item["sha256"]
+
+    if not expected_hashes:
+        return []
+
+    base_resolved = d.resolve()
+    tampered = []
+    for rel_path, expected_sha in sorted(expected_hashes.items()):
+        target = (d / rel_path).resolve()
+        try:
+            target.relative_to(base_resolved)
+        except ValueError:
+            tampered.append({"path": rel_path, "expected": expected_sha, "actual": None, "reason": "path_escape"})
+            continue
+        if not target.is_file():
+            tampered.append({"path": rel_path, "expected": expected_sha, "actual": None, "reason": "missing"})
+            continue
+        actual_sha = _sha256_file(target)
+        if actual_sha != expected_sha:
+            tampered.append({"path": rel_path, "expected": expected_sha, "actual": actual_sha, "reason": "hash_mismatch"})
+
+    if tampered and emit:
+        cp_task = cp.get("task") or {}
+        resolved_tid = task_id or cp_task.get("task_id") or d.name
+        resolved_att = attempt_id or cp_task.get("attempt_id")
+        emit_event(
+            d,
+            "system",
+            "artifact_tampered",
+            {
+                "attemptId": resolved_att,
+                "tampered": tampered,
+                "count": len(tampered),
+            },
+            attempt_id=resolved_att,
+            task_id=resolved_tid,
+        )
+    return tampered
+
+
+def recover_tasks(tasks_dir, stale_seconds=180):
+    """启动崩溃恢复：扫描 tasks_dir，恢复平台状态并返回每任务恢复报告。
+
+    规则：
+    - running / reviewing 且心跳过期 + PID 已死 -> interrupted（走 transition_status, event=crash_recovered）
+    - blocked -> 保持 blocked 并记录 blockCause
+    - completed / failed / interrupted 等 -> 不动（幂等）
+    - 同时校验检查点产物哈希，发现篡改发射 artifact_tampered 事件
+    """
+    from datetime import datetime as _dt, timezone as _tz
+
+    root = Path(tasks_dir)
+    if not root.is_dir():
+        return []
+
+    report = []
+    task_dirs = sorted(
+        (p for p in root.iterdir() if p.is_dir() and (p / "status.json").is_file()),
+        key=lambda p: p.name,
+    )
+
+    for d in task_dirs:
+        try:
+            status = normalize_status_dict(
+                json.loads((d / "status.json").read_text(encoding="utf-8"))
+            )
+        except (OSError, ValueError):
+            continue
+        if not isinstance(status, dict):
+            continue
+
+        tid = status.get("id") or d.name
+        cur_state = normalize_status(status.get("status"))
+        cp = read_attempt_checkpoint(d)
+        cp_attempt = (
+            (cp.get("task") or {}).get("attempt_id")
+            if isinstance(cp, dict)
+            else status.get("attemptId")
+        )
+
+        # 检查产物篡改（不静默通过）
+        verify_checkpoint_artifacts(d, attempt_id=cp_attempt, emit=True, task_id=tid)
+
+        if cur_state in ("running", "reviewing"):
+            stamp = status.get("heartbeatAt") or status.get("updatedAt") or ""
+            try:
+                when = _dt.fromisoformat(str(stamp).replace("Z", "+00:00"))
+                age = (_dt.now(_tz.utc) - when).total_seconds()
+            except ValueError:
+                age = stale_seconds + 1
+
+            pid = status.get("pid")
+            pid_alive = _is_pid_alive(pid) if pid is not None else False
+            hb_expired = age > stale_seconds
+
+            if hb_expired and not pid_alive:
+                def _guard(fresh, _st=status):
+                    return bool(
+                        fresh
+                        and normalize_status(fresh.get("status")) in ("running", "reviewing")
+                        and fresh.get("heartbeatAt") == _st.get("heartbeatAt")
+                        and fresh.get("pid") == _st.get("pid")
+                        and fresh.get("attemptId") == _st.get("attemptId")
+                    )
+
+                try:
+                    updated = transition_status(
+                        d,
+                        "interrupted",
+                        "crash_recovered",
+                        "system",
+                        detail=f"stale {int(age)}s, pid dead",
+                        extra_fields={"blockCause": "crash_recovered"},
+                        guard=_guard,
+                        task_id=tid,
+                    )
+                except (OSError, ValueError):
+                    updated = None
+
+                if updated is not None:
+                    if cp_attempt:
+                        try:
+                            write_attempt_checkpoint(
+                                d, cp_attempt, status=updated, stage="crash_recovered", task_id=tid
+                            )
+                        except OSError:
+                            pass
+                    report.append({
+                        "task_id": tid,
+                        "from": cur_state,
+                        "to": "interrupted",
+                        "last_event": _last_event_summary(d),
+                        "checkpoint_attempt": cp_attempt,
+                    })
+                    continue
+
+            report.append({
+                "task_id": tid,
+                "from": cur_state,
+                "to": cur_state,
+                "last_event": _last_event_summary(d),
+                "checkpoint_attempt": cp_attempt,
+            })
+            continue
+
+        if cur_state == "blocked":
+            block_cause = status.get("blockCause") or "unknown"
+            report.append({
+                "task_id": tid,
+                "from": "blocked",
+                "to": "blocked",
+                "blockCause": block_cause,
+                "last_event": _last_event_summary(d),
+                "checkpoint_attempt": cp_attempt,
+            })
+            continue
+
+        # completed / failed / interrupted / idle / paused / waiting_approval / rejected：不动
+        report.append({
+            "task_id": tid,
+            "from": cur_state,
+            "to": cur_state,
+            "last_event": _last_event_summary(d),
+            "checkpoint_attempt": cp_attempt,
+        })
+
+    return report
