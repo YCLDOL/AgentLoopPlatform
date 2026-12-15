@@ -12,6 +12,7 @@
 """
 import copy
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -27,6 +28,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 IS_WIN = os.name == "nt"
+if IS_WIN:
+    import msvcrt
+else:
+    import fcntl
 APP_VERSION = "1.1.0"
 
 _RE_MODEL_FLAG = re.compile(r"--model\s+\{model\}")
@@ -1040,10 +1045,95 @@ def create_task(cfg, title, brief, acceptance, config_path=None):
     return status
 
 
-def write_status(task_dir_path, status):
-    status["updatedAt"] = _now_iso()
-    atomic_write_text(Path(task_dir_path, "status.json"),
-                      json.dumps(status, ensure_ascii=False, indent=2) + "\n")
+class StatusLockTimeout(TimeoutError):
+    """获取任务目录 status.lock 跨进程文件锁超时。"""
+
+
+@contextmanager
+def status_file_lock(task_dir_path, timeout=5):
+    """任务级跨进程文件锁（任务目录下 status.lock）。
+
+    Windows 使用 msvcrt.locking，POSIX 使用 fcntl.flock。
+    超时拿不到锁时抛出可捕获异常 StatusLockTimeout（TimeoutError 子类），
+    避免在无锁状态下静默覆盖 status.json。
+    """
+    d = Path(task_dir_path)
+    d.mkdir(parents=True, exist_ok=True)
+    lock_path = d / "status.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+    acquired = False
+    try:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        poll = 0.01
+        while True:
+            try:
+                if IS_WIN:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise StatusLockTimeout(
+                        f"获取状态文件锁超时 ({timeout}s): {lock_path}"
+                    )
+                time.sleep(min(poll, remaining))
+                if poll < 0.05:
+                    poll = min(0.05, poll * 1.5)
+        yield lock_path
+    finally:
+        if acquired:
+            try:
+                if IS_WIN:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _write_status_unlocked(task_dir_path, status, touch_updated_at=True):
+    if touch_updated_at:
+        status["updatedAt"] = _now_iso()
+    atomic_write_text(
+        Path(task_dir_path, "status.json"),
+        json.dumps(status, ensure_ascii=False, indent=2) + "\n",
+    )
+
+
+def write_status(task_dir_path, status, timeout=5):
+    with status_file_lock(task_dir_path, timeout=timeout):
+        _write_status_unlocked(task_dir_path, status, touch_updated_at=True)
+
+
+def update_status(task_dir_path, mutator, timeout=5, touch_updated_at=True):
+    """在跨进程文件锁内完成 status.json 的读-改-原子写。
+
+    mutator(status) 可原地修改并返回 None，或返回新 dict；
+    若返回 False（严格布尔 False），表示取消本次写入并原样返回当前状态。
+    """
+    d = Path(task_dir_path)
+    status_path = d / "status.json"
+    with status_file_lock(d, timeout=timeout):
+        if status_path.exists():
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+        else:
+            status = {}
+        result = mutator(status)
+        if result is False:
+            return status
+        if isinstance(result, dict):
+            status = result
+        _write_status_unlocked(d, status, touch_updated_at=touch_updated_at)
+        return status
 
 
 def task_dir(cfg, task_id, config_path=None):
@@ -1126,12 +1216,13 @@ def list_tasks(cfg, config_path=None):
 def update_task_meta(cfg, task_id, config_path=None, **fields):
     """更新任务元数据：title（重命名）/ pinned（置顶）/ archived（归档）。"""
     d = task_dir(cfg, task_id, config_path)
-    status = json.loads((d / "status.json").read_text(encoding="utf-8"))
-    for key in ("title", "pinned", "archived"):
-        if key in fields:
-            status[key] = fields[key]
-    write_status(d, status)
-    return status
+
+    def _mutate(status):
+        for key in ("title", "pinned", "archived"):
+            if key in fields:
+                status[key] = fields[key]
+
+    return update_status(d, _mutate)
 
 
 def delete_task(cfg, task_id, config_path=None):
@@ -1369,7 +1460,20 @@ def ingest_executor_events(
             emitted.append(ev)
 
     if dirty and own_status and status_path.exists():
-        write_status(d, status)
+        def _merge_consumed(fresh):
+            if not fresh:
+                return False
+            cur = fresh.get("executorConsumed")
+            if not isinstance(cur, list):
+                cur = []
+                fresh["executorConsumed"] = cur
+            seen = set(cur)
+            for fname in consumed_list:
+                if fname not in seen:
+                    seen.add(fname)
+                    cur.append(fname)
+
+        update_status(d, _merge_consumed)
     return emitted
 
 
@@ -2065,9 +2169,12 @@ def reject_task(task_dir_path, approver="boss", reason=""):
     status_path = d / "status.json"
     if status_path.exists():
         try:
-            st = json.loads(status_path.read_text(encoding="utf-8"))
-            st["status"] = "rejected"
-            write_status(d, st)
+            def _mark_rejected(st):
+                if not st:
+                    return False
+                st["status"] = "rejected"
+
+            update_status(d, _mark_rejected)
         except (OSError, ValueError):
             pass
     emit_event(
@@ -2186,9 +2293,26 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             if on_log:
                 on_log(line)
 
+    def _save_status_locked():
+        def _merge(disk):
+            merged = dict(disk)
+            merged.update(status)
+            for meta_key in ("title", "pinned", "archived"):
+                if meta_key in disk:
+                    merged[meta_key] = disk[meta_key]
+            disk_hb = disk.get("heartbeatAt")
+            mem_hb = status.get("heartbeatAt")
+            if disk_hb and (not mem_hb or str(disk_hb) > str(mem_hb)):
+                merged["heartbeatAt"] = disk_hb
+            return merged
+
+        written = update_status(d, _merge)
+        status.clear()
+        status.update(written)
+
     def save_status():
         with status_lock:
-            write_status(d, status)
+            _save_status_locked()
 
     def stop_heartbeat():
         hb_stop.set()
@@ -2198,23 +2322,35 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
     def _heartbeat_loop():
         try:
             interval = float(heartbeat_interval)
+            hb_lock_timeout = min(1.0, max(0.2, interval))
             while not hb_stop.wait(interval):
                 with status_lock:
                     if hb_stop.is_set():
                         return
+                    stop_flag = {"stop": False}
+
+                    def _beat(fresh):
+                        if not fresh or fresh.get("status") != "running":
+                            stop_flag["stop"] = True
+                            return False
+                        fresh["heartbeatAt"] = _now_iso()
+                        fresh["pid"] = pid
+                        fresh["attemptId"] = hb_state["attemptId"]
+
                     try:
-                        fresh = json.loads(status_path.read_text(encoding="utf-8"))
+                        update_status(
+                            d,
+                            _beat,
+                            timeout=hb_lock_timeout,
+                            touch_updated_at=False,
+                        )
+                    except StatusLockTimeout:
+                        # 拿锁超时跳过本轮心跳，不拖垮任务
+                        continue
                     except (OSError, ValueError):
                         return
-                    if fresh.get("status") != "running":
+                    if stop_flag["stop"]:
                         return
-                    fresh["heartbeatAt"] = _now_iso()
-                    fresh["pid"] = pid
-                    fresh["attemptId"] = hb_state["attemptId"]
-                    atomic_write_text(
-                        status_path,
-                        json.dumps(fresh, ensure_ascii=False, indent=2) + "\n",
-                    )
         except Exception:
             return
 
@@ -2343,7 +2479,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                     status["heartbeatAt"] = _now_iso()
                     status["pid"] = pid
                     status["attemptId"] = attempt_id
-                    write_status(d, status)
+                    _save_status_locked()
                 emit_event(d, "supervisor", "attempt_started",
                            {"supervisor": sup["id"], "executor": executor["id"],
                             "candidateIndex": i + 1, "candidates": len(candidates)},
@@ -2460,7 +2596,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 with status_lock:
                     status["reviewerEmployeeId"] = rev["id"]
                     status["heartbeatAt"] = _now_iso()
-                    write_status(d, status)
+                    _save_status_locked()
                 emit_event(d, "reviewer", "review_started",
                            {"reviewer": rev["id"], "attemptId": passed_attempt_id,
                             "reviewRound": review_round,
@@ -2626,19 +2762,26 @@ def reconcile_tasks(cfg, config_path=None, stale_seconds=180):
             if pid_known and pid_alive and attempt_active:
                 continue
 
-        # 写时复查：重新读一遍，状态/心跳/pid/attemptId 已变则不误杀
+        # 写时复查：在文件锁内重新读一遍，状态/心跳/pid/attemptId 已变则不误杀
+        marked = {"ok": False}
+
+        def _mark_interrupted(fresh):
+            if (not fresh
+                    or fresh.get("status") != "running"
+                    or fresh.get("heartbeatAt") != status.get("heartbeatAt")
+                    or fresh.get("pid") != status.get("pid")
+                    or fresh.get("attemptId") != status.get("attemptId")):
+                return False
+            fresh["status"] = "interrupted"
+            fresh["blockCause"] = "interrupted"
+            marked["ok"] = True
+
         try:
-            fresh = json.loads((d / "status.json").read_text(encoding="utf-8"))
+            update_status(d, _mark_interrupted)
         except (OSError, ValueError):
             continue
-        if (fresh.get("status") != "running"
-                or fresh.get("heartbeatAt") != status.get("heartbeatAt")
-                or fresh.get("pid") != status.get("pid")
-                or fresh.get("attemptId") != status.get("attemptId")):
+        if not marked["ok"]:
             continue
-        fresh["status"] = "interrupted"
-        fresh["blockCause"] = "interrupted"
-        write_status(d, fresh)
         emit_event(d, "system", "task_interrupted",
                    {"staleSeconds": int(age)}, task_id=status["id"])
         check_unconfirmed_inbox_messages(d, task_id=status["id"])

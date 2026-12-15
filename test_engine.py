@@ -1,8 +1,11 @@
 """engine.py 自测：假员工，不耗任何额度。运行：python test_engine.py"""
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1179,6 +1182,132 @@ def main():
               and not (ng_dir / "approval.json").exists()
               and ng_audit["riskLevel"] == "high"
               and ng_audit["approvalStatus"] == "skipped")
+
+        # 16. 跨进程 status.json 写入保护（status_file_lock / update_status）
+        repo_dir = str(Path(__file__).resolve().parent)
+
+        # 16.1 双进程并发 update_status 各写不同字段，最终两字段都在且计数不丢失
+        lock_task = engine.create_task(cfg, "跨进程锁测试", "并发写测试", "两字段都在", cfg_path)
+        lock_dir = engine.task_dir(cfg, lock_task["id"], cfg_path)
+        worker_script = Path(tmp) / "status_worker.py"
+        worker_script.write_text(
+            "import sys, time\n"
+            f"sys.path.insert(0, {repo_dir!r})\n"
+            "import engine\n"
+            "task_dir, field, count_key, value, rounds = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])\n"
+            "for i in range(rounds):\n"
+            "    def _mut(st):\n"
+            "        time.sleep(0.005)\n"
+            "        st[field] = value\n"
+            "        st[count_key] = int(st.get(count_key) or 0) + 1\n"
+            "    engine.update_status(task_dir, _mut, timeout=10)\n",
+            encoding="utf-8",
+        )
+        p_a = subprocess.Popen([PY, str(worker_script), str(lock_dir), "fieldA", "countA", "procA", "15"])
+        p_b = subprocess.Popen([PY, str(worker_script), str(lock_dir), "fieldB", "countB", "procB", "15"])
+        rc_a = p_a.wait(timeout=20)
+        rc_b = p_b.wait(timeout=20)
+        merged_st = json.loads((lock_dir / "status.json").read_text(encoding="utf-8"))
+        check("双进程并发 update_status 各写不同字段不丢失",
+              rc_a == 0 and rc_b == 0
+              and merged_st.get("fieldA") == "procA"
+              and merged_st.get("fieldB") == "procB"
+              and merged_st.get("countA") == 15
+              and merged_st.get("countB") == 15
+              and (lock_dir / "status.lock").exists())
+
+        # 16.2 心跳线程与主状态及外部进程并发写不覆盖
+        sup_hb_conc = fake_employee(
+            tmp, "sup-hb-conc",
+            "import sys, time\n"
+            f"sys.path.insert(0, {repo_dir!r})\n"
+            "import engine\n"
+            "time.sleep(0.2)\n"
+            "engine.update_status('.', lambda s: s.update({'pinned': True, 'title': '并发改名', 'extTag': 'kept'}))\n"
+            "time.sleep(0.35)\n"
+            "print('PASS')\n",
+        )
+        hb_conc_cfg, hb_conc_path = make_cfg(tmp, [manual, exec_fake, sup_hb_conc], "sup-hb-conc", [])
+        hb_conc_task = engine.create_task(hb_conc_cfg, "心跳并发任务", "并发心跳", "通过", hb_conc_path)
+        hb_conc_dir = engine.task_dir(hb_conc_cfg, hb_conc_task["id"], hb_conc_path)
+        hb_conc_res = engine.run_task(hb_conc_cfg, hb_conc_task["id"], hb_conc_path, heartbeat_interval=0.05)
+        hb_conc_disk = json.loads((hb_conc_dir / "status.json").read_text(encoding="utf-8"))
+        check("心跳与主状态及外部并发写不互相覆盖",
+              hb_conc_res["status"] == "pass"
+              and hb_conc_disk["status"] == "pass"
+              and hb_conc_disk.get("pinned") is True
+              and hb_conc_disk.get("title") == "并发改名"
+              and hb_conc_disk.get("extTag") == "kept"
+              and bool(hb_conc_disk.get("heartbeatAt")))
+
+        # 16.3 锁超时行为：子进程持锁时 status_file_lock 与 update_status 抛 StatusLockTimeout 且不破坏状态
+        holder_script = Path(tmp) / "lock_holder.py"
+        holder_script.write_text(
+            "import sys\n"
+            f"sys.path.insert(0, {repo_dir!r})\n"
+            "import engine\n"
+            "with engine.status_file_lock(sys.argv[1], timeout=5):\n"
+            "    print('LOCKED', flush=True)\n"
+            "    sys.stdin.readline()\n",
+            encoding="utf-8",
+        )
+        holder = subprocess.Popen(
+            [PY, str(holder_script), str(lock_dir)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready_line = holder.stdout.readline().strip()
+            lock_timed_out = False
+            update_timed_out = False
+            try:
+                with engine.status_file_lock(lock_dir, timeout=0.15):
+                    pass
+            except engine.StatusLockTimeout as exc:
+                lock_timed_out = isinstance(exc, TimeoutError)
+            try:
+                engine.update_status(lock_dir, lambda s: s.update({"shouldNotWrite": True}), timeout=0.15)
+            except engine.StatusLockTimeout as exc:
+                update_timed_out = isinstance(exc, TimeoutError)
+        finally:
+            try:
+                holder.stdin.write("release\n")
+                holder.stdin.flush()
+                holder.stdin.close()
+            except OSError:
+                pass
+            holder.wait(timeout=10)
+        after_timeout_st = json.loads((lock_dir / "status.json").read_text(encoding="utf-8"))
+        recovered_st = engine.update_status(lock_dir, lambda s: s.update({"afterRelease": True}), timeout=2)
+        check("跨进程持锁超时抛 StatusLockTimeout 且释放后恢复可写",
+              ready_line == "LOCKED"
+              and lock_timed_out
+              and update_timed_out
+              and "shouldNotWrite" not in after_timeout_st
+              and recovered_st.get("afterRelease") is True)
+
+        # 16.4 心跳线程拿锁超时跳过本轮心跳且不拖垮任务
+        sup_hb_to = fake_employee(
+            tmp, "sup-hb-to",
+            "import sys, time\n"
+            f"sys.path.insert(0, {repo_dir!r})\n"
+            "import engine\n"
+            "time.sleep(0.1)\n"
+            "with engine.status_file_lock('.', timeout=5):\n"
+            "    time.sleep(0.5)\n"
+            "time.sleep(0.15)\n"
+            "print('PASS')\n",
+        )
+        hb_to_cfg, hb_to_path = make_cfg(tmp, [manual, exec_fake, sup_hb_to], "sup-hb-to", [])
+        hb_to_task = engine.create_task(hb_to_cfg, "心跳超时跳过任务", "心跳遇锁超时", "通过", hb_to_path)
+        hb_to_dir = engine.task_dir(hb_to_cfg, hb_to_task["id"], hb_to_path)
+        hb_to_res = engine.run_task(hb_to_cfg, hb_to_task["id"], hb_to_path, heartbeat_interval=0.05)
+        hb_to_disk = json.loads((hb_to_dir / "status.json").read_text(encoding="utf-8"))
+        check("心跳线程拿锁超时跳过本轮心跳且不拖垮任务",
+              hb_to_res["status"] == "pass"
+              and hb_to_disk["status"] == "pass")
 
     check("fill_template prompt quoted", ('"$env:AGENT_LOOP_PROMPT"' in engine.fill_template("agy -p {prompt}", {"model":"","effort":""})) if engine.IS_WIN else True)
     failed = [n for n, ok in PASSED if not ok]
