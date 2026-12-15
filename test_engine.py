@@ -2250,6 +2250,68 @@ def main():
         check("人工终止后的任务不再出现在 Needs You 列表",
               all(it["task_id"] != t_tm["id"]
                   for it in engine.needs_you_items(engine.tasks_root(cfg27, cfg27_path))))
+
+        # 23. v2.8: apply_decision retry 置 running 后 run_task 能真正恢复执行
+        manual23 = {"id": "manual", "name": "manual", "type": "manual",
+                    "enabled": True}
+        exec23 = fake_employee(tmp27_root, "exec23", "print('executor ran')\n")
+        sup23 = fake_employee(tmp27_root, "sup23", "print('PASS')\nprint('ok')\n")
+        cfg23, path23 = make_cfg(tmp27_root, [manual23, exec23, sup23], "sup23", [],
+                                 executor="exec23")
+        t23 = engine.create_task(cfg23, "retry-resume", "说明", "验收", path23)
+        d23 = engine.task_dir(cfg23, t23["id"], path23)
+        engine.transition_status(d23, "running", "start", "system")
+        engine.transition_status(d23, "failed", "run_failed", "system",
+                                 extra_fields={"failureKind": "unrecoverable"})
+        rt23 = engine.apply_decision(d23, "retry", cfg23)
+        done23 = engine.run_task(cfg23, t23["id"], path23)
+        check("retry 置 running 后 run_task 恢复执行并完成",
+              rt23["ok"] is True and done23["status"] == "completed")
+
+        # 24. v2.8 停止运行中任务：杀进程树、状态 interrupted、写事件；非运行拒绝
+        manual24 = {"id": "manual", "name": "manual", "type": "manual",
+                    "enabled": True}
+        exec24 = fake_employee(tmp27_root, "exec24", "print('executor ran')\n")
+        sup24 = fake_employee(tmp27_root, "sup24",
+                              "import time\ntime.sleep(60)\nprint('PASS')\n")
+        cfg24, path24 = make_cfg(tmp27_root, [manual24, exec24, sup24],
+                                 "sup24", [], executor="exec24")
+        t24 = engine.create_task(cfg24, "stop-test", "说明", "验收", path24)
+        d24 = engine.task_dir(cfg24, t24["id"], path24)
+        stop_idle = engine.stop_task(cfg24, t24["id"], path24)
+        check("停止未运行任务被拒绝且不改状态",
+              stop_idle["ok"] is False
+              and json.loads((d24 / "status.json").read_text(
+                  encoding="utf-8"))["status"] == "idle")
+        run24 = {}
+        th24 = threading.Thread(
+            target=lambda: run24.update(
+                engine.run_task(cfg24, t24["id"], path24)),
+            daemon=True)
+        th24.start()
+        deadline24 = time.time() + 15
+        while time.time() < deadline24:
+            st24 = json.loads((d24 / "status.json").read_text(encoding="utf-8"))
+            if st24["status"] == "running" and engine._ACTIVE_PROCS.get(
+                    engine._task_key(d24)) is not None:
+                break
+            time.sleep(0.1)
+        stop_res = engine.stop_task(cfg24, t24["id"], path24)
+        th24.join(timeout=15)
+        st24 = json.loads((d24 / "status.json").read_text(encoding="utf-8"))
+        ev24 = [e.get("type") for e in engine.read_events(d24)]
+        check("停止运行中任务：进程终止、状态 interrupted、task_stopped 事件、线程退出",
+              stop_res["ok"] is True
+              and st24["status"] == "interrupted"
+              and "task_stopped" in ev24
+              and not th24.is_alive()
+              and run24.get("status") == "interrupted")
+        stop_again = engine.stop_task(cfg24, t24["id"], path24)
+        check("重复停止已中断任务被拒绝且状态不变",
+              stop_again["ok"] is False
+              and json.loads((d24 / "status.json").read_text(
+                  encoding="utf-8"))["status"] == "interrupted")
+
     failed = [n for n, ok in PASSED if not ok]
     print(f"\n{len(PASSED) - len(failed)}/{len(PASSED)} 通过")
     sys.exit(1 if failed else 0)

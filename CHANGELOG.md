@@ -1,3 +1,58 @@
+# Changelog
+
+## v2.8
+### 网页渲染前端（pywebview + WebView2）
+- **C 版对话式前端**：任务像群聊卡片流（老板派活→监工汇报→执行产物→审查结论），四工位细轨道、决策卡插流末、需要你/正在工作/最近完成/历史分组、底部注意力条
+- **桥接层 bridge.py**：只映射 engine 现有函数（任务/运行/决策/留言/员工/额度/设置/数据），js_api 加锁，长任务后台线程+事件推送，同任务防重入，额度异步+缓存先显旧值
+- **决策验真**：apply_decision 失败不改状态、前端明确报错；approve/switch/retry 成功后真正启动执行（引擎补 run_task 从 running 恢复的最小修复+测试，149/149）
+- **深/浅双主题**：旧 config 主题兼容（macos_dark/light，旧主题按明暗迁移），C 版默认浅色不覆盖已有 config；设置/员工/额度面板、置顶/重命名/归档/删除/导出/统计入口保留
+- Qt 版 app.py 保留为回退，不删；exe 改为 web_app.py 入口打包（系统 WebView2，不带 Chromium）
+- **界面细节（用户反馈）**：全局禁横向滚动条；归档任务移出主界面、收进设置「已归档」区（可恢复/删除）；设置删字体/字号行；左侧任务右键菜单（置顶/重命名/归档/删除，圆角毛玻璃+自定义弹窗）；删详情顶部按钮排；右键菜单加运行/重试与停止（运行中互斥显示，停止杀员工进程树、状态转 interrupted 可重试，验真不假装停了）
+
+- **设置界面左右布局**：左分类导航（通用/员工与额度/MCP 工具/已归档/数据/关于）+ 右内容区，平时不全部展开；已归档进分类才看列表，行式布局+恢复/删除图标按钮
+- **设置细节修复**：确认弹窗改独立层，已归档里删除/恢复后停留在设置已归档分类、只原地刷新列表与角标（不再跳回主页）；设置页明度分层（左导航最深→内容区→卡片浮起→hover/选中再一档，深浅双主题）
+- **左栏拖拽缩放**：主界面分隔线可左右拖（200–480px、hover 高亮、双击恢复默认 264），宽度写回 config `settings.sidebarWidth`（与 Qt 版同字段），启动时恢复
+- **设置独立窗口**：设置改为第二个原生窗口（同 index.html `?view=settings` 只渲染设置），可拖出主窗口外；已开则聚焦切分类不重复开；共享同一 Bridge，事件推送两个窗口，设置里改主题/归档/删除后主窗口自动刷新；普通小弹窗（重命名/删除确认）按住标题可在窗口内拖动，双击回居中；Mock/浏览器回退页内可拖面板
+
+## v2.7
+### UI P0：状态语言与 Needs You
+- **友好状态语言**：内部状态与用户文案分离（工作中/等你批准/需要处理/已完成…），颜色只表状态
+- **Needs You 决策 API**：needs_you_items 收集审批/额度/仲裁/失败/中断并按紧急度排序；apply_decision 验真后才改状态（approve/reject/switch_employee/wait_quota/retry/terminate）
+- **主界面层级**：任务分组（需要处理/正在工作/最近完成/暂停或失败/历史）、两行任务行、注意力条、底部状态栏额度小条、一句话快速创建（高级配置折叠）
+- 测试 134→148
+
+## v2.6
+### Employee Adapter 接口
+- **统一适配器协议**：health_check / run / capabilities，CliAdapter / ApiAdapter / ManualAdapter 三实现，make_adapter 工厂
+- **配置校验**：validate_employee_config 校验必填字段、命令占位符白名单、角色能力（API 型不能当执行/审查）
+- 现有 config.json 零改动兼容；测试 129→134
+
+## v2.5
+### Inbox 四态与幂等
+- **留言四态**：pending→claimed→started→completed，崩溃恢复时 claimed 回滚重排、started 未完成不重投并标注未确认
+- **幂等**：transition_id 重复调用不重复写盘/发事件；audit 内容哈希 id；checkpoint 序号单调守卫
+- 测试 124→129
+
+## v2.4
+### 上下文瘦身与交接
+- **context/ 交接文件**：handoff.md / progress.md / failure_summary.md 由引擎按结构化事实生成（摘要是索引，原始产物才是证据）
+- **提示词预算**：监工/审查提示词只带 brief/验收/交接/当前问题/文件路径，maxPromptChars 上限截断并标注原文路径
+- 测试 118→124
+
+## v2.3
+### 检查点与崩溃恢复
+- **三级检查点**：attempts/attempt_<seq>/checkpoint.json（任务/尝试/恢复三层），关键节点原子写入
+- **崩溃恢复**：recover_tasks 把失联 running/reviewing 标 interrupted，blocked 保持，重复恢复幂等；核心目标：任何时候崩溃，重启后不丢失任务事实、不错误宣布完成
+- **产物防篡改**：恢复与审查时校验 verified 产物哈希，review.json/audit.json 绑定 artifactHashes 与 acceptanceHash
+- 测试 109→118
+
+## v2.2
+### 统一状态机
+- **十状态转换表**：idle/running/paused/blocked/waiting_approval/reviewing/completed/failed/interrupted/rejected，transition_status 为唯一转换入口，非法转换不写盘
+- **异常四分类**：recoverable / unrecoverable / needs_human / external_unavailable；额度/限流转 blocked 等待而非失败
+- 旧状态值自动归一化（created/pass/fail/error）；UI 状态色/文案同步
+- 测试 103→109
+
 ## v2.1.1
 ### 崩溃修复
 - 员工额度面板点击卡顿崩溃防御：渲染异常保护、去掉页签淡入动画、折叠动画引用修复
@@ -10,8 +65,6 @@
 - **苹果式圆角与一体性**：圆角五档统一、全边缘深色面、状态语义色、工位身份色
 - **五版低调主题**：午夜蓝/石墨/紫灰深空/墨绿/灰白，设置中切换
 - **字体替换与大小调节**：界面/等宽字体读系统已安装字体，大小 85%–130%
-
-# Changelog
 
 ## v2
 

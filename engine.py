@@ -628,6 +628,25 @@ def is_auth_quota_error(text):
     return bool(AUTH_QUOTA_RE.search(str(text or "")))
 
 
+# ---------- 活动员工子进程注册表（停止运行中任务用） ----------
+# run_task 线程通过 thread-local 标记当前任务目录，spawn_with_timeout
+# 把子进程登记到该任务名下；stop_task 据此终止进程树。健康检查等
+# 无标记线程不登记，不会被误杀。
+_ACTIVE_PROCS = {}
+_STOP_REQUESTED = set()
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_TLS = threading.local()
+
+
+def _task_key(task_dir_path):
+    return str(Path(task_dir_path).resolve())
+
+
+def _stop_requested(key):
+    with _ACTIVE_LOCK:
+        return key in _STOP_REQUESTED
+
+
 def _kill_tree(proc):
     try:
         if IS_WIN:
@@ -677,6 +696,11 @@ def spawn_with_timeout(command, cwd=None, timeout_ms=None, env=None, on_output=N
         return {"code": None, "stdout": "", "stderr": str(err), "timedOut": False,
                 "durationMs": 0, "spawnError": str(err)}
 
+    _active_key = getattr(_ACTIVE_TLS, "task_key", None)
+    if _active_key:
+        with _ACTIVE_LOCK:
+            _ACTIVE_PROCS[_active_key] = proc
+
     out_parts, err_parts = [], []
 
     def reader(stream, parts):
@@ -707,6 +731,10 @@ def spawn_with_timeout(command, cwd=None, timeout_ms=None, env=None, on_output=N
             pass
     for t in threads:
         t.join(timeout=2)
+    if _active_key:
+        with _ACTIVE_LOCK:
+            if _ACTIVE_PROCS.get(_active_key) is proc:
+                del _ACTIVE_PROCS[_active_key]
     return {
         "code": proc.returncode,
         "stdout": "".join(out_parts),
@@ -3287,6 +3315,51 @@ def write_task_audit(
     return audit
 
 
+def stop_task(cfg, task_id, config_path=None, wait_seconds=8):
+    """停止运行中/审查中的任务：终止当前员工进程树，状态转 interrupted。
+
+    验真纪律：任务不在运行、或本进程找不到活动员工子进程（已结束/
+    不在本进程跑）时返回 ok=False 且不改状态，不假装停了。进程杀掉后
+    等 run_task 线程把状态落到 interrupted 才算成功。
+    """
+    d = task_dir(cfg, task_id, config_path)
+    try:
+        status = normalize_status_dict(
+            json.loads((d / "status.json").read_text(encoding="utf-8")))
+    except Exception as exc:
+        return {"ok": False, "error": f"任务状态读不了：{exc}"}
+    st = normalize_status(status.get("status"))
+    if st not in ("running", "reviewing"):
+        return {"ok": False, "error": "任务不在运行中，不用停"}
+    key = _task_key(d)
+    with _ACTIVE_LOCK:
+        proc = _ACTIVE_PROCS.get(key)
+    if proc is None or proc.poll() is not None:
+        return {"ok": False,
+                "error": "找不到正在运行的员工进程（可能刚结束或不在本进程），状态未改"}
+    with _ACTIVE_LOCK:
+        _STOP_REQUESTED.add(key)
+    _kill_tree(proc)
+    try:
+        proc.wait(timeout=10)
+    except Exception:
+        pass
+    if proc.poll() is None:
+        return {"ok": False, "error": "员工进程没杀掉，任务可能还在跑"}
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    while time.monotonic() < deadline:
+        try:
+            cur = normalize_status(json.loads(
+                (d / "status.json").read_text(encoding="utf-8")).get("status"))
+        except Exception:
+            cur = None
+        if cur == "interrupted":
+            return {"ok": True, "detail": "已停止"}
+        time.sleep(0.1)
+    return {"ok": False,
+            "error": "进程已终止，但状态还没确认落到已中断，稍等刷新再看"}
+
+
 def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30):
     """跑一个任务：监工派活给执行、验收、打回（监工提示词内含最大轮次）。
 
@@ -3295,6 +3368,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
     不触发换人。
     """
     d = task_dir(cfg, task_id, config_path)
+    _stop_key = _task_key(d)
+    _ACTIVE_TLS.task_key = _stop_key
+    with _ACTIVE_LOCK:
+        _STOP_REQUESTED.discard(_stop_key)
     status_path = d / "status.json"
     status = normalize_status_dict(json.loads(status_path.read_text(encoding="utf-8")))
     log_file = d / "log.txt"
@@ -3354,6 +3431,28 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
         hb_stop.set()
         if hb_thread is not None and hb_thread.is_alive():
             hb_thread.join(timeout=5)
+
+    def _finish_stopped(attempt_id=None):
+        """老板手动停止：状态转 interrupted（可重试），写事件/检查点/审计。"""
+        stop_heartbeat()
+        _transition("interrupted", "task_interrupted", "boss",
+                    detail="stopped by boss",
+                    extra_fields={"failureKind": "needs_human",
+                                  "failureReason": "老板手动停止"})
+        emit_event(d, "system", "task_stopped", {"by": "boss"},
+                   attempt_id=attempt_id, task_id=task_id)
+        emit_event(d, "system", "run_finished", {"verdict": "interrupted"},
+                   attempt_id=attempt_id, task_id=task_id)
+        if attempt_id:
+            write_attempt_checkpoint(d, attempt_id, status=status,
+                                     stage="terminal", task_id=task_id)
+            write_attempt_context(d, attempt_id, status=status,
+                                  failure_reason="老板手动停止", task_id=task_id)
+        write_task_audit(d, status, risk_level=risk_level,
+                         approval_gate=approval_gate,
+                         attempt_id=attempt_id, task_id=task_id)
+        log("结果: 已停止（老板手动停止，状态 interrupted，可右键重试）")
+        return status
 
     def _heartbeat_loop():
         try:
@@ -3468,20 +3567,30 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             mcp_path.write_text(json.dumps(mcp_data, ensure_ascii=False, indent=2) + "\n",
                                 encoding="utf-8")
         cur_st = normalize_status(status.get("status"))
-        start_event = (TRANSITIONS.get(cur_st) or {}).get("running", "start")
-        _transition(
-            "running",
-            start_event,
-            "system",
-            extra_fields={
-                "executorEmployeeId": executor["id"],
-                "heartbeatAt": _now_iso(),
-                "pid": pid,
-                "attemptId": None,
-                "reviewRounds": 0,
-                "lastReviewVerdict": None,
-            },
-        )
+        start_fields = {
+            "executorEmployeeId": executor["id"],
+            "heartbeatAt": _now_iso(),
+            "pid": pid,
+            "attemptId": None,
+            "reviewRounds": 0,
+            "lastReviewVerdict": None,
+        }
+        if cur_st == "running":
+            # v2.8: apply_decision 的 retry/switch_employee 已把状态置为
+            # running（验真后恢复），此时真正启动执行不能再走
+            # running->running 转换（非法），只刷新运行字段。
+            def _resume(fresh):
+                fresh.update(start_fields)
+                return fresh
+            with status_lock:
+                written = update_status(d, _resume)
+                if isinstance(written, dict):
+                    status.clear()
+                    status.update(written)
+        else:
+            start_event = (TRANSITIONS.get(cur_st) or {}).get("running", "start")
+            _transition("running", start_event, "system",
+                        extra_fields=start_fields)
         if heartbeat_interval is not None and heartbeat_interval > 0:
             hb_thread = threading.Thread(
                 target=_heartbeat_loop,
@@ -3559,6 +3668,14 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 sup_session_id = r.get("session_id") or _extract_session_id(output)
                 attempt["verdict"] = parse_verdict(r["stdout"])
                 status["attempts"].append(attempt)
+                if _stop_requested(_stop_key):
+                    status["report"] = output.strip()[-4000:]
+                    save_status()
+                    emit_event(d, "supervisor", "attempt_finished",
+                               {"supervisor": sup["id"], "code": r["code"],
+                                "stopped": True},
+                               attempt_id=attempt_id, task_id=task_id)
+                    return _finish_stopped(attempt_id)
                 status["report"] = output.strip()[-4000:]
                 status["heartbeatAt"] = _now_iso()
                 ingest_executor_events(d, attempt_id=attempt_id, task_id=task_id, status=status, log=log)
@@ -3719,6 +3836,12 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                     on_output=lambda s: log(s.rstrip("\n")),
                 )
                 rev_output = f"{rr['stdout']}\n{rr['stderr']}"
+                if _stop_requested(_stop_key):
+                    emit_event(d, "reviewer", "review_finished",
+                               {"reviewer": rev["id"], "code": rr["code"],
+                                "stopped": True},
+                               attempt_id=passed_attempt_id, task_id=task_id)
+                    return _finish_stopped(passed_attempt_id)
                 if rr["code"] == 0:
                     review_result = read_review_result(d, rr["stdout"], attempt_id=passed_attempt_id)
                     used_reviewer = rev
@@ -3973,6 +4096,11 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
     finally:
         stop_heartbeat()
         log_fh.close()
+        if getattr(_ACTIVE_TLS, "task_key", None) == _stop_key:
+            _ACTIVE_TLS.task_key = None
+        with _ACTIVE_LOCK:
+            _STOP_REQUESTED.discard(_stop_key)
+            _ACTIVE_PROCS.pop(_stop_key, None)
 
 
 def reconcile_tasks(cfg, config_path=None, stale_seconds=180):
