@@ -99,7 +99,7 @@ def install_crash_handlers():
 class FButton(PushButton if FLUENT else QPushButton):
     """普通按钮：Fluent PushButton / 原生 QPushButton，构造签名一致。
 
-    Fluent 版自带浅色绘制忽略应用 QSS，故组件级锁定午夜蓝面 +
+    Fluent 版自带浅色绘制忽略应用 QSS，故组件级锁定当前主题面 +
     10px 圆角；objectName 变体一并写全，避免组件样式盖掉应用级变体。"""
 
     def __init__(self, *args, **kwargs):
@@ -166,7 +166,7 @@ class FPrimaryButton(PrimaryPushButton if FLUENT else QPushButton):
 
 class FComboBox(ComboBox if FLUENT else QComboBox):
     """下拉框。Fluent 版 addItem 第二参是 icon，这里统一成 (text, userData)。
-    Fluent 版自带浅色绘制，组件级锁定午夜蓝面 + 10px 圆角 + 深色弹窗。"""
+    Fluent 版自带浅色绘制，组件级锁定当前主题面 + 10px 圆角 + 深色弹窗。"""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -205,7 +205,7 @@ class FLineEdit(LineEdit if FLUENT else QLineEdit):
         if text:
             self.setText(text)
         if FLUENT:
-            # 锁定午夜蓝输入面与降饱和焦点边，避免 Fluent 主题提亮。
+            # 锁定当前主题输入面与降饱和焦点边，避免 Fluent 主题提亮。
             self.setStyleSheet(
                 f"LineEdit {{ background: {SURFACE}; color: {TEXT}; "
                 f"border: 1px solid {BORDER}; border-radius: 10px; "
@@ -336,7 +336,7 @@ def style_segmented(segmented):
 
 import engine
 
-# ---- 设计令牌（ui-ux-pro-max：Dark Mode OLED / midnight blue）----
+# ---- 设计令牌（macOS 深色 / 浅色）----
 # App Shell + 高密度 dashboard：扫描速度优先，1px 发丝边框，
 # 状态一律「色点 + 文字」双通道；绿色主操作降饱和，避免刺眼亮按钮。
 def _rgba(hex_color, alpha):
@@ -363,136 +363,9 @@ def _glass_tokens(t):
     }
 
 
-# ---- 多色调主题（结构不动，只换色板；低调深色系 + 一版灰白）----
-# 每版含全部语义令牌 + pill 三元组；饱和度整体压低，不刺眼。
+# ---- macOS 主题（只保留深色 / 浅色两套）----
+# 每版含全部语义令牌 + pill 三元组；靠表面明暗分层，克制低饱和。
 THEMES = {
-    "midnight": {  # 午夜蓝（原有，不变，默认）
-        "label": "午夜蓝", "dark": True,
-        "INK": "#0B1220", "BG_MAIN": "#0F172A", "SURFACE": "#1B2336",
-        "PRIMARY_SURFACE": "#1E293B", "SECONDARY": "#334155", "MUTED": "#272F42",
-        "BORDER": "#2E3A52", "BORDER_STRONG": "#475569",
-        "TEXT": "#F8FAFC", "TEXT_DIM": "#94A3B8",
-        "ACCENT": "#35A06F", "ACCENT_STRONG": "#2E7D5B",
-        "ACCENT_HOVER": "#338A64", "ACCENT_PRESSED": "#276B4E",
-        "INFO": "#6E93B8", "INFO_TEXT": "#8FB3D9", "GREEN_TEXT": "#5FBF8F",
-        "RED": "#E5534B", "RED_TEXT": "#F08A84",
-        "AMBER": "#D9A441", "AMBER_TEXT": "#E8B45A",
-        "PURPLE_TEXT": "#C4B5FD", "CYAN_TEXT": "#7DD3FC",
-        "DANGER_BG": "#7F1D1D", "DANGER_HOVER": "#991B1B",
-        "DANGER_PRESSED": "#6B1717", "DANGER_BORDER": "#B91C1C",
-        "WARN_SURFACE": "#251E14", "WARN_BORDER": "#8A6526",
-        "BLOCK_SURFACE": "#28151B", "BLOCK_BORDER": "#9B3333",
-        "GRAY": "#7C8DA6", "ON_ACCENT": "#FFFFFF",
-        "PILL": {"green": ("#5FBF8F", "#14301F", "#256B45"),
-                 "amber": ("#E8B45A", "#33270F", "#8A6526"),
-                 "red": ("#F08A84", "#3A1A1A", "#8C3A36"),
-                 "blue": ("#8FB3D9", "#1B2A3F", "#35506E"),
-                 "gray": ("#94A3B8", "#232B3D", "#3A465E")},
-        "GLASS": {  # 原玻璃值逐字保留，午夜蓝观感不变
-            "main_bg": ("qlineargradient(x1:0, y1:0, x2:1, y2:1, "
-                        "stop:0 #111C33, stop:0.55 #0F172A, stop:1 #0B1220)"),
-            "sidebar_bg": "rgba(8, 15, 30, 218)",
-            "card": "rgba(27, 35, 54, 216)",
-            "inner_card": "rgba(30, 41, 59, 224)",
-            "hover": "rgba(39, 47, 66, 232)",
-            "composer_bg": "rgba(30, 41, 59, 238)",
-            "border": "rgba(71, 85, 105, 105)",
-            "highlight": "rgba(148, 163, 184, 64)",
-            "dialog_bg": "#111A2E",
-            "popup_bg": "rgba(27, 35, 54, 250)"},
-    },
-    "graphite": {  # 石墨：中性深灰，accent 低饱和灰蓝
-        "label": "石墨", "dark": True,
-        "INK": "#111214", "BG_MAIN": "#17181A", "SURFACE": "#1F2023",
-        "PRIMARY_SURFACE": "#26272B", "SECONDARY": "#34353A", "MUTED": "#2B2C30",
-        "BORDER": "#333439", "BORDER_STRONG": "#4A4B51",
-        "TEXT": "#F2F3F5", "TEXT_DIM": "#A6A9B0",
-        "ACCENT": "#7A8CA3", "ACCENT_STRONG": "#5B6B80",
-        "ACCENT_HOVER": "#67788E", "ACCENT_PRESSED": "#4E5D70",
-        "INFO": "#7A8CA3", "INFO_TEXT": "#A9BACD", "GREEN_TEXT": "#8FBE9F",
-        "RED": "#D96A63", "RED_TEXT": "#E89A94",
-        "AMBER": "#C9A35C", "AMBER_TEXT": "#DDBB7E",
-        "PURPLE_TEXT": "#BDB2D9", "CYAN_TEXT": "#9CC3D6",
-        "DANGER_BG": "#7A2A28", "DANGER_HOVER": "#8F3330",
-        "DANGER_PRESSED": "#662220", "DANGER_BORDER": "#A84542",
-        "WARN_SURFACE": "#29241A", "WARN_BORDER": "#7A6535",
-        "BLOCK_SURFACE": "#2B1E1E", "BLOCK_BORDER": "#8A4542",
-        "GRAY": "#8E9299", "ON_ACCENT": "#FFFFFF",
-        "PILL": {"green": ("#8FBE9F", "#1E2B22", "#3E5C48"),
-                 "amber": ("#DDBB7E", "#2E281A", "#7A6535"),
-                 "red": ("#E89A94", "#332020", "#7A4542"),
-                 "blue": ("#A9BACD", "#232A33", "#46586B"),
-                 "gray": ("#A6A9B0", "#26272B", "#45464C")},
-    },
-    "slate": {  # 紫灰深空：低饱和紫灰，accent 柔紫
-        "label": "紫灰深空", "dark": True,
-        "INK": "#12101A", "BG_MAIN": "#171423", "SURFACE": "#201B30",
-        "PRIMARY_SURFACE": "#282140", "SECONDARY": "#3A3258", "MUTED": "#2E2747",
-        "BORDER": "#37304F", "BORDER_STRONG": "#50476E",
-        "TEXT": "#F4F2FA", "TEXT_DIM": "#A79FC0",
-        "ACCENT": "#9A8AC2", "ACCENT_STRONG": "#6E5F9E",
-        "ACCENT_HOVER": "#7D6DAD", "ACCENT_PRESSED": "#5F518A",
-        "INFO": "#8B93C4", "INFO_TEXT": "#B3BCE0", "GREEN_TEXT": "#8FC7A8",
-        "RED": "#D96A7A", "RED_TEXT": "#EC9AA6",
-        "AMBER": "#C9A35C", "AMBER_TEXT": "#DDBB7E",
-        "PURPLE_TEXT": "#C9BDF0", "CYAN_TEXT": "#A5C8E0",
-        "DANGER_BG": "#7A2A3A", "DANGER_HOVER": "#8F3347",
-        "DANGER_PRESSED": "#662231", "DANGER_BORDER": "#A8455C",
-        "WARN_SURFACE": "#29231A", "WARN_BORDER": "#7A6535",
-        "BLOCK_SURFACE": "#2C1C26", "BLOCK_BORDER": "#8A4560",
-        "GRAY": "#948DAE", "ON_ACCENT": "#FFFFFF",
-        "PILL": {"green": ("#8FC7A8", "#1E2B26", "#3E5C4E"),
-                 "amber": ("#DDBB7E", "#2E281A", "#7A6535"),
-                 "red": ("#EC9AA6", "#33202A", "#7A4558"),
-                 "blue": ("#B3BCE0", "#252A40", "#4A5578"),
-                 "gray": ("#A79FC0", "#282140", "#4A4266")},
-    },
-    "pine": {  # 墨绿：深墨绿灰，accent 柔绿
-        "label": "墨绿", "dark": True,
-        "INK": "#0D1512", "BG_MAIN": "#121D18", "SURFACE": "#1A2921",
-        "PRIMARY_SURFACE": "#22352A", "SECONDARY": "#31493A", "MUTED": "#283E32",
-        "BORDER": "#2E4638", "BORDER_STRONG": "#476354",
-        "TEXT": "#F0F5F1", "TEXT_DIM": "#9DB4A6",
-        "ACCENT": "#6FA287", "ACCENT_STRONG": "#4A7A5F",
-        "ACCENT_HOVER": "#578A6B", "ACCENT_PRESSED": "#3E6850",
-        "INFO": "#7FA3A0", "INFO_TEXT": "#AACCC8", "GREEN_TEXT": "#8FC7A0",
-        "RED": "#D96A63", "RED_TEXT": "#E89A94",
-        "AMBER": "#C9A35C", "AMBER_TEXT": "#DDBB7E",
-        "PURPLE_TEXT": "#BDB2D9", "CYAN_TEXT": "#9CCFC4",
-        "DANGER_BG": "#7A2A28", "DANGER_HOVER": "#8F3330",
-        "DANGER_PRESSED": "#662220", "DANGER_BORDER": "#A84542",
-        "WARN_SURFACE": "#28241A", "WARN_BORDER": "#7A6535",
-        "BLOCK_SURFACE": "#2B201E", "BLOCK_BORDER": "#8A4542",
-        "GRAY": "#8AA294", "ON_ACCENT": "#FFFFFF",
-        "PILL": {"green": ("#8FC7A0", "#1C2E22", "#3E5C48"),
-                 "amber": ("#DDBB7E", "#2E281A", "#7A6535"),
-                 "red": ("#E89A94", "#332020", "#7A4542"),
-                 "blue": ("#AACCC8", "#21322E", "#47665E"),
-                 "gray": ("#9DB4A6", "#22352A", "#42584A")},
-    },
-    "porcelain": {  # 灰白：浅灰白系，深灰文字，accent 低饱和蓝
-        "label": "灰白", "dark": False,
-        "INK": "#ECEEF1", "BG_MAIN": "#F5F6F8", "SURFACE": "#FFFFFF",
-        "PRIMARY_SURFACE": "#EEF0F3", "SECONDARY": "#D8DDE6", "MUTED": "#E3E7EE",
-        "BORDER": "#D5DAE2", "BORDER_STRONG": "#B6BECB",
-        "TEXT": "#23272F", "TEXT_DIM": "#5B6472",
-        "ACCENT": "#4A7CA5", "ACCENT_STRONG": "#3D6B94",
-        "ACCENT_HOVER": "#35607F", "ACCENT_PRESSED": "#2E5470",
-        "INFO": "#5B7FA6", "INFO_TEXT": "#38618C", "GREEN_TEXT": "#1E7A4C",
-        "RED": "#C0453E", "RED_TEXT": "#B3372F",
-        "AMBER": "#B07E28", "AMBER_TEXT": "#8A5A00",
-        "PURPLE_TEXT": "#6B5CA5", "CYAN_TEXT": "#0E7490",
-        "DANGER_BG": "#B3372F", "DANGER_HOVER": "#9E2F28",
-        "DANGER_PRESSED": "#8A2822", "DANGER_BORDER": "#9E2F28",
-        "WARN_SURFACE": "#FBF3E2", "WARN_BORDER": "#D9B36A",
-        "BLOCK_SURFACE": "#FBEAEA", "BLOCK_BORDER": "#D99A94",
-        "GRAY": "#6B7280", "ON_ACCENT": "#FFFFFF",
-        "PILL": {"green": ("#1E7A4C", "#E3F2E8", "#A9D3B8"),
-                 "amber": ("#8A5A00", "#FBF0D8", "#E0C288"),
-                 "red": ("#B3372F", "#FBE7E5", "#E8B3AE"),
-                 "blue": ("#38618C", "#E5EDF5", "#B3C9DE"),
-                 "gray": ("#5B6472", "#ECEEF1", "#CBD2DC")},
-    },
     "macos_dark": {  # macOS 深色：石墨碳黑分层，靠表面明暗而非硬边框
         "label": "macOS 深色", "dark": True,
         "INK": "#1C1C1E", "BG_MAIN": "#141416", "SURFACE": "#242426",
@@ -544,20 +417,35 @@ THEMES = {
                  "gray": ("#636366", "#F2F2F7", "#C7C7CC")},
     },
 }
-THEME_ORDER = ["midnight", "graphite", "slate", "pine", "porcelain",
-               "macos_dark", "macos_light"]
-CURRENT_THEME = "midnight"
+THEME_ORDER = ["macos_dark", "macos_light"]
+DEFAULT_THEME = "macos_dark"
+# 旧 config 主题迁移：原浅色版对应 macOS 浅色，其余旧深色版对应 macOS 深色。
+LEGACY_THEME_MAP = {
+    "midnight": "macos_dark",
+    "graphite": "macos_dark",
+    "slate": "macos_dark",
+    "pine": "macos_dark",
+    "porcelain": "macos_light",
+}
+CURRENT_THEME = DEFAULT_THEME
+
+
+def normalize_theme_name(name):
+    """现行主题原样返回；旧主题按明暗迁移；未知/空值回退默认深色。"""
+    if name in THEMES:
+        return name
+    return LEGACY_THEME_MAP.get(name, DEFAULT_THEME)
 GLASS_TOKENS = {}
 
 
 def apply_theme(name):
-    """把主题色板写进模块级令牌；未知名字回退午夜蓝。返回实际主题名。"""
+    """把主题色板写进模块级令牌；旧名迁移、未知名字回退默认。返回实际主题名。"""
     global CURRENT_THEME, GLASS_TOKENS
-    name = name if name in THEMES else "midnight"
+    name = normalize_theme_name(name)
     t = THEMES[name]
     CURRENT_THEME = name
     for key, value in t.items():
-        if key in ("label", "dark", "PILL", "GLASS"):
+        if key in ("label", "dark", "PILL"):
             continue
         globals()[key] = value
     globals()["BG_SIDEBAR"] = t["INK"]
@@ -569,7 +457,7 @@ def apply_theme(name):
     globals()["HAIRLINE"] = ("rgba(255, 255, 255, 15)" if t["dark"]
                              else "rgba(0, 0, 0, 15)")
     globals()["GREEN"] = t["ACCENT"]
-    GLASS_TOKENS = t.get("GLASS") or _glass_tokens(t)
+    GLASS_TOKENS = _glass_tokens(t)
     globals()["STATUS_COLORS"] = {
         "pass": t["GREEN_TEXT"], "fail": t["RED_TEXT"], "error": t["RED_TEXT"],
         "running": t["AMBER_TEXT"], "created": t["GRAY"],
@@ -594,13 +482,13 @@ def apply_theme(name):
 def resolve_theme_name(cfg):
     """env AGENT_LOOP_THEME 覆盖 config settings.theme（截图预览用）。"""
     env = (os.environ.get("AGENT_LOOP_THEME") or "").strip()
-    if env in THEMES:
-        return env
+    if env in THEMES or env in LEGACY_THEME_MAP:
+        return normalize_theme_name(env)
     name = ((cfg or {}).get("settings") or {}).get("theme")
-    return name if name in THEMES else "midnight"
+    return normalize_theme_name(name)
 
 
-apply_theme("midnight")
+apply_theme(DEFAULT_THEME)
 # 苹果式圆角层级（连续圆角感 = 大半径 + 内边距配合，内外半径差≈间距）：
 # 外层卡片/面板 16，横幅/菜单 14，内层区域 12，
 # 按钮/输入/列表项 10，pill/进度条全圆。全局只用这五档。
@@ -807,10 +695,10 @@ def _heartbeat_text(status):
 
 @lru_cache(maxsize=2)
 def build_style(glass=True):
-    """午夜蓝深色样式表。
+    """当前 macOS 主题样式表。
 
-    glass=True 时保留半透明层叠与 DWM 背景，但配色仍服从同一套
-    midnight-blue 令牌；窗口保持不透明，确保文字对比度稳定。
+    glass=True 时保留半透明层叠与 DWM 背景，但配色仍服从当前主题令牌；
+    窗口保持不透明，确保文字对比度稳定。
     """
     if glass:
         main_bg = GLASS_TOKENS["main_bg"]
@@ -1073,7 +961,9 @@ _BG_THREADS = set()
 def dot_label(color):
     lab = QLabel("●")
     lab.setStyleSheet(f"color: {color}; font-size: {scaled_font_px(10)}px; background: transparent;")
-    lab.setFixedWidth(14)
+    lab.setAlignment(Qt.AlignCenter)
+    lab.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+    lab.setMinimumWidth(scaled_font_px(14))
     return lab
 
 
@@ -1091,7 +981,8 @@ class EmployeesPanel(QWidget):
 
         layout = QHBoxLayout(self)
         self.list = FListWidget()
-        self.list.setFixedWidth(220)
+        self.list.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
+        self.list.setMinimumWidth(scaled_font_px(220))
         for emp in self.cfg["employees"]:
             self.list.addItem(QListWidgetItem(f"{emp['name']}\n{emp['id']} · {emp['type']}"))
         self.list.currentRowChanged.connect(self._load)
@@ -1312,7 +1203,8 @@ class SettingsDialog(QDialog):
         root.setSpacing(12)
         self.nav = FListWidget()
         self.nav.setObjectName("settingsNav")
-        self.nav.setFixedWidth(168)
+        self.nav.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
+        self.nav.setMinimumWidth(scaled_font_px(168))
         for name in self.PAGES:
             self.nav.addItem(QListWidgetItem(name))
         root.addWidget(self.nav)
@@ -1387,11 +1279,11 @@ class SettingsDialog(QDialog):
         lay.addWidget(_dim_label("运行节奏与外观。改完点保存，下一轮任务生效。"))
         settings = self.cfg["settings"]
 
-        lay.addWidget(QLabel("界面主题（低调深色系 / 灰白）"))
+        lay.addWidget(QLabel("界面主题（macOS 深色 / 浅色）"))
         self.g_theme = FComboBox()
         for key in THEME_ORDER:
             self.g_theme.addItem(THEMES[key]["label"], key)
-            if key == (settings.get("theme") or "midnight"):
+            if key == normalize_theme_name(settings.get("theme")):
                 self.g_theme.setCurrentIndex(self.g_theme.count() - 1)
         lay.addWidget(self.g_theme)
         lay.addWidget(_dim_label("保存后全局样式即时切换；已有控件的组件级样式"
@@ -1491,7 +1383,7 @@ class SettingsDialog(QDialog):
         settings["taskTimeoutMs"] = self.g_task_timeout.value() * 60000
         settings["healthTimeoutMs"] = self.g_health_timeout.value() * 1000
         settings["glassEffect"] = self.g_glass.isChecked()
-        settings["theme"] = self.g_theme.currentData() or "midnight"
+        settings["theme"] = normalize_theme_name(self.g_theme.currentData())
         settings["fontFamily"] = self.g_font.currentData() or ""
         settings["monoFontFamily"] = self.g_mono_font.currentData() or ""
         settings["fontScale"] = _valid_font_scale(
@@ -1504,7 +1396,7 @@ class SettingsDialog(QDialog):
                 emp["effort"] = combo.currentData()
         engine.save_config(self.cfg)
         apply_theme(resolve_theme_name(self.cfg))
-        # 浅色主题（macos_light/porcelain）标题栏同步切浅色，深色切回深色；
+        # macOS 浅色主题标题栏同步切浅色，深色切回深色；
         # Fluent 明暗与原生调色板一并即时刷新，不等重启。
         apply_dark_titlebar(self.window)
         apply_dark_titlebar(self)
@@ -2545,7 +2437,9 @@ class QuotaPanel(QFrame):
             row.setSpacing(8)
             name = QLabel(row_data["name"])
             name.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: {scaled_font_px(12)}px; background: transparent;")
-            name.setFixedWidth(190)
+            name.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+            name.setMinimumWidth(scaled_font_px(190))
+            name.setToolTip(row_data["name"])
             row.addWidget(name)
             detail = QLabel(
                 f"{engine.format_token_count(row_data['inputTokens'])} 入 · "
@@ -2610,7 +2504,7 @@ class MainWindow(QMainWindow):
         engine.ensure_config()
         self.cfg = engine.load_config()
         _settings = self.cfg.setdefault("settings", {})
-        _settings.setdefault("theme", "midnight")
+        _settings["theme"] = normalize_theme_name(_settings.get("theme"))
         _settings.setdefault("fontFamily", "")
         _settings.setdefault("monoFontFamily", "")
         _settings.setdefault("fontScale", 1.0)
@@ -3429,7 +3323,14 @@ class MainWindow(QMainWindow):
             role_lab = QLabel(label)
             role_lab.setObjectName("roleChip")
             role_lab.setAlignment(Qt.AlignCenter)
-            role_lab.setFixedWidth(38)
+            role_lab.setFont(mono_font(11, bold=True))
+            role_lab.setSizePolicy(QSizePolicy.Preferred,
+                                   QSizePolicy.Preferred)
+            # QSS: padding 2px 8px + 1px 边框；最小宽 = 实际字宽
+            # + 左右 padding/边框（随字号缩放），避免字边被挤掉。
+            role_lab.setMinimumWidth(
+                role_lab.fontMetrics().horizontalAdvance(label)
+                + scaled_font_px(18))
             row.addWidget(role_lab)
             name = QLabel(ROLE_SHORT.get(emp_id, emp.get("name") or emp_id or "未配置"))
             name.setStyleSheet(f"color: {TEXT}; font-size: {scaled_font_px(12)}px; background: transparent;")
@@ -3453,7 +3354,9 @@ class MainWindow(QMainWindow):
             if idx < len(stations) - 1:
                 link = QLabel("│")
                 link.setStyleSheet(f"color: {BORDER_STRONG}; font-size: {scaled_font_px(10)}px; background: transparent;")
-                link.setFixedWidth(14)
+                link.setSizePolicy(QSizePolicy.Preferred,
+                                   QSizePolicy.Preferred)
+                link.setMinimumWidth(scaled_font_px(14))
                 link.setAlignment(Qt.AlignCenter)
                 self.pipeline_box.addWidget(link)
 
@@ -3926,7 +3829,7 @@ def apply_fluent_theme():
 
 def apply_dark_titlebar(window):
     """Windows: 系统标题栏明暗跟随当前主题（深色主题深标题栏，
-    macos_light/porcelain 等浅色主题切回浅色，避免白底配黑顶栏）。"""
+    macOS 浅色主题切回浅色，避免白底配黑顶栏）。"""
     if sys.platform != "win32":
         return
     try:
