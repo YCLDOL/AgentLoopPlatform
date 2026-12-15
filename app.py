@@ -4,8 +4,11 @@
 右侧主区（顶部工位 pill 下拉一键换人、中间对话式日志流、底部圆角输入框）。
 纯原生控件，无网页/HTML。打包：build.bat（PyInstaller --onefile --windowed）。
 """
+from datetime import datetime, timezone
 from functools import lru_cache
+import json
 import os
+from pathlib import Path
 import sys
 
 from PyQt5.QtCore import (QEasingCurve, QEvent, QObject, QPropertyAnimation,
@@ -211,6 +214,16 @@ RED = "#E5534B"
 RED_TEXT = "#F08A84"         # 深底上的失败文字（对比度 >= 6.47）
 AMBER = "#D9A441"
 AMBER_TEXT = "#E8B45A"
+PURPLE_TEXT = "#C4B5FD"
+CYAN_TEXT = "#7DD3FC"
+DANGER_BG = "#7F1D1D"        # 深暗红按钮底：白字对比度 8.3:1
+DANGER_HOVER = "#991B1B"
+DANGER_PRESSED = "#6B1717"
+DANGER_BORDER = "#B91C1C"
+WARN_SURFACE = "#251E14"     # 审批警示暗底：AMBER_TEXT 对比度 8.6:1
+WARN_BORDER = "#8A6526"
+BLOCK_SURFACE = "#28151B"    # 阻塞警示暗底：RED_TEXT 对比度 7.1:1
+BLOCK_BORDER = "#9B3333"
 GRAY = "#7C8DA6"
 # 字阶（dashboard 密度 8）：标题 15-16 / 正文 13 / 次要 12 / 微标签 11。
 # 标题、数字、状态标签走等宽字体；正文走无衬线，中文回退微软雅黑 UI。
@@ -245,11 +258,62 @@ ROLE_SHORT = {"manual": "Muse / 人工", "agy": "Antigravity",
               "codebuddy": "WorkBuddy", "openai-compat": "API 员工"}
 
 STATUS_COLORS = {"pass": GREEN_TEXT, "fail": RED_TEXT, "error": RED_TEXT,
-                 "running": AMBER_TEXT, "created": GRAY, "interrupted": AMBER_TEXT, "blocked": AMBER_TEXT}
+                 "running": AMBER_TEXT, "created": GRAY, "interrupted": AMBER_TEXT,
+                 "waiting_approval": AMBER_TEXT, "rejected": RED_TEXT, "blocked": RED_TEXT}
 STATUS_LABELS = {"pass": "PASS", "fail": "FAIL", "error": "出错",
-                 "running": "运行中", "created": "待运行", "interrupted": "已中断", "blocked": "已停放"}
-ROLE_COLORS = {"系统": TEXT_DIM, "规划": INFO_TEXT, "监工": "#C4B5FD",
-               "执行": GREEN_TEXT, "老板": AMBER_TEXT}
+                 "running": "运行中", "created": "待运行", "interrupted": "已中断",
+                 "waiting_approval": "待审批", "rejected": "已拒绝", "blocked": "已阻塞"}
+ROLE_COLORS = {"系统": TEXT_DIM, "规划": INFO_TEXT, "监工": PURPLE_TEXT,
+               "执行": GREEN_TEXT, "审查": CYAN_TEXT, "老板": AMBER_TEXT}
+
+# ---- 四工位视图（Batch 2 UI）----
+STATIONS = [("planner", "规划", INFO_TEXT), ("supervisor", "监工", PURPLE_TEXT),
+            ("executor", "执行", GREEN_TEXT), ("reviewer", "审查", CYAN_TEXT)]
+
+
+def _station_for_event(ev):
+    """事件归属工位：先按 type 前缀，再按 role 字段，system 归规划。"""
+    t = str((ev or {}).get("type") or "")
+    if t.startswith("executor_"):
+        return "executor"
+    if t.startswith("review_"):
+        return "reviewer"
+    if t.startswith(("approval_", "message_")):
+        return "planner"
+    if t.startswith(("attempt_", "run_")):
+        return "supervisor"
+    role = str((ev or {}).get("role") or "")
+    return role if role in ("planner", "supervisor", "executor", "reviewer") else "planner"
+
+
+def _event_summary(ev):
+    data = (ev or {}).get("data") or {}
+    if not isinstance(data, dict):
+        data = {}
+    bits = []
+    for key in ("verdict", "status", "summary", "briefSummary", "messageId",
+                "attemptId", "findingsCount", "blockCause", "reason"):
+        val = data.get(key)
+        if val not in (None, ""):
+            bits.append(f"{key}={val}")
+    text = " · ".join(str(b) for b in bits)
+    return text[:160]
+
+
+def _heartbeat_text(status):
+    raw = (status or {}).get("heartbeatAt")
+    if not raw:
+        return "最后心跳 —"
+    try:
+        ts = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        secs = max(0, int((datetime.now(timezone.utc) - ts).total_seconds()))
+    except (ValueError, TypeError):
+        return "最后心跳 —"
+    if secs < 60:
+        return f"最后心跳 {secs} 秒前"
+    return f"最后心跳 {secs // 60} 分 {secs % 60} 秒前"
 
 @lru_cache(maxsize=2)
 def build_style(glass=True):
@@ -415,6 +479,38 @@ QFrame#quotaCard, CardWidget#quotaCard {{ background: {inner_card};
 .QPushButton#quotaTab:checked {{ background: {MUTED}; color: {TEXT};
     border: 1px solid {border}; border-bottom: 2px solid {ACCENT}; }}
 .QPushButton#quotaSmallBtn {{ border-radius: 6px; padding: 5px 12px; font-size: 12px; }}
+QFrame#statusStrip {{ background: {card}; border: 1px solid {border};
+    border-radius: 8px; }}
+QFrame#stationCard, CardWidget#stationCard {{ background: {card};
+    border: 1px solid {border}; border-radius: 8px; }}
+QFrame#stationSummary {{ background: {inner_card}; border: 1px solid {border};
+    border-radius: 6px; }}
+QFrame#inboxCard, CardWidget#inboxCard {{ background: {card};
+    border: 1px solid {border}; border-radius: 8px; }}
+QFrame#inboxItem {{ background: {inner_card}; border: 1px solid {border};
+    border-radius: 6px; }}
+QFrame#approvalBanner {{ background: {WARN_SURFACE}; border: 1px solid {WARN_BORDER};
+    border-left: 3px solid {AMBER}; border-radius: 8px; }}
+QFrame#blockedBanner {{ background: {BLOCK_SURFACE}; border: 1px solid {BLOCK_BORDER};
+    border-left: 3px solid {RED}; border-radius: 8px; }}
+QPushButton#dangerBtn {{ background: {DANGER_BG}; color: #FFFFFF; font-weight: bold;
+    border: 1px solid {DANGER_BORDER}; border-radius: 6px; padding: 6px 14px; }}
+QPushButton#dangerBtn:hover {{ background: {DANGER_HOVER}; border-color: {RED}; }}
+QPushButton#dangerBtn:pressed {{ background: {DANGER_PRESSED}; }}
+QPushButton#dangerBtn:disabled {{ background: {SECONDARY}; color: {TEXT_DIM};
+    border-color: {border}; }}
+QPushButton#secondaryActionBtn {{ background: {inner_card}; color: {TEXT};
+    border: 1px solid {BORDER_STRONG}; border-radius: 6px; padding: 6px 14px;
+    font-weight: bold; }}
+QPushButton#secondaryActionBtn:hover {{ background: {hover}; border-color: {ACCENT}; }}
+QPushButton#secondaryActionBtn:pressed {{ background: {SECONDARY}; }}
+QPushButton#secondaryActionBtn:disabled {{ background: {card}; color: {TEXT_DIM};
+    border-color: {border}; }}
+QPushButton#viewTabBtn {{ background: transparent; border: 1px solid transparent;
+    color: {TEXT_DIM}; border-radius: 6px; padding: 5px 12px; font-weight: bold; }}
+QPushButton#viewTabBtn:hover {{ background: {hover}; color: {TEXT}; }}
+QPushButton#viewTabBtn:checked {{ background: {MUTED}; color: {TEXT};
+    border: 1px solid {border}; border-bottom: 2px solid {ACCENT}; }}
 """
 
 
@@ -2023,6 +2119,29 @@ class MainWindow(QMainWindow):
         self.quota_panel = QuotaPanel(self)
         lay.addWidget(self.quota_panel)
 
+        # 详情视图切换：工位视图（默认）/ 日志视图（原样保留）
+        view_row = QHBoxLayout()
+        view_row.setSpacing(6)
+        self._view_btns = []
+        for idx, label in enumerate(("工位视图", "日志视图")):
+            btn = FButton(label)
+            btn.setObjectName("viewTabBtn")
+            btn.setCheckable(True)
+            btn.setChecked(idx == 0)
+            btn.clicked.connect(lambda _c=False, i=idx: self._set_detail_view(i))
+            self._view_btns.append(btn)
+            view_row.addWidget(btn)
+        view_row.addStretch(1)
+        self.heartbeat_label = QLabel("最后心跳 —")
+        self.heartbeat_label.setObjectName("dim")
+        self.heartbeat_label.setFont(mono_font(11))
+        view_row.addWidget(self.heartbeat_label)
+        lay.addLayout(view_row)
+        lay.addWidget(self._build_approval_banner())
+        lay.addWidget(self._build_blocked_banner())
+        self.detail_stack = QStackedWidget()
+        self.detail_stack.addWidget(self._build_station_view())
+
         # 对话式日志流
         self.scroll = FScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -2035,7 +2154,14 @@ class MainWindow(QMainWindow):
         self.msg_layout.setSpacing(12)
         self.msg_layout.addStretch(1)
         self.scroll.setWidget(holder)
-        lay.addWidget(self.scroll, 1)
+        self.detail_stack.addWidget(self.scroll)
+        self.detail_stack.setCurrentIndex(0)
+        lay.addWidget(self.detail_stack, 1)
+        # 心跳秒级刷新；运行中顺带刷新工位事件流（只读文件，开销小）
+        self._station_timer = QTimer(self)
+        self._station_timer.setInterval(1000)
+        self._station_timer.timeout.connect(self._tick_station)
+        self._station_timer.start()
 
         # 底部圆角输入框（仿 Codex composer）
         composer = make_card("composer")
@@ -2087,6 +2213,325 @@ class MainWindow(QMainWindow):
         clay.addLayout(btn_row)
         lay.addWidget(composer)
         return main
+
+    # ---------- 四工位视图 ----------
+    def _build_approval_banner(self):
+        frame = QFrame()
+        frame.setObjectName("approvalBanner")
+        lay = QHBoxLayout(frame)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(8)
+        self.approval_label = QLabel()
+        self.approval_label.setWordWrap(True)
+        self.approval_label.setStyleSheet(
+            f"color: {AMBER_TEXT}; font-size: 13px; background: transparent;")
+        lay.addWidget(self.approval_label, 1)
+        self.approve_btn = FButton("批准并运行")
+        self.approve_btn.setObjectName("secondaryActionBtn")
+        self.approve_btn.clicked.connect(self._approve_current)
+        lay.addWidget(self.approve_btn)
+        self.reject_btn = FButton("拒绝")
+        self.reject_btn.setObjectName("dangerBtn")
+        self.reject_btn.clicked.connect(self._reject_current)
+        lay.addWidget(self.reject_btn)
+        frame.setVisible(False)
+        self.approval_banner = frame
+        return frame
+
+    def _build_blocked_banner(self):
+        frame = QFrame()
+        frame.setObjectName("blockedBanner")
+        lay = QHBoxLayout(frame)
+        lay.setContentsMargins(12, 8, 12, 8)
+        self.blocked_label = QLabel()
+        self.blocked_label.setWordWrap(True)
+        self.blocked_label.setStyleSheet(
+            f"color: {RED_TEXT}; font-size: 13px; background: transparent;")
+        lay.addWidget(self.blocked_label, 1)
+        frame.setVisible(False)
+        self.blocked_banner = frame
+        return frame
+
+    def _build_station_view(self):
+        scroll = FScrollArea()
+        scroll.setWidgetResizable(True)
+        holder = QWidget()
+        lay = QVBoxLayout(holder)
+        lay.setContentsMargins(0, 4, 0, 4)
+        lay.setSpacing(10)
+        grid = QGridLayout()
+        grid.setSpacing(10)
+        self._station_widgets = {}
+        for i, (role, label, color) in enumerate(STATIONS):
+            card = QFrame(); card.setObjectName("stationCard")
+            clay = QVBoxLayout(card)
+            clay.setContentsMargins(12, 10, 12, 10)
+            clay.setSpacing(6)
+            head = QHBoxLayout()
+            head.setSpacing(6)
+            head.addWidget(dot_label(color))
+            title = QLabel(label)
+            title.setFont(mono_font(13, bold=True))
+            title.setStyleSheet(f"color: {color}; background: transparent;")
+            head.addWidget(title)
+            emp = QLabel("—")
+            emp.setObjectName("dim")
+            head.addWidget(emp, 1)
+            state = QLabel("—")
+            state.setFont(mono_font(11, bold=True))
+            state.setStyleSheet(f"color: {TEXT_DIM}; background: transparent;")
+            head.addWidget(state)
+            clay.addLayout(head)
+            summary = QFrame()
+            summary.setObjectName("stationSummary")
+            slay = QVBoxLayout(summary)
+            slay.setContentsMargins(8, 6, 8, 6)
+            events = QLabel("暂无事件")
+            events.setWordWrap(True)
+            events.setFont(mono_font(11))
+            events.setStyleSheet(f"color: {TEXT_DIM}; background: transparent;")
+            events.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            events.setMinimumHeight(96)
+            events.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+            slay.addWidget(events)
+            clay.addWidget(summary, 1)
+            concl = QLabel("最近结论 —")
+            concl.setWordWrap(True)
+            concl.setStyleSheet(f"color: {TEXT}; font-size: 12px; background: transparent;")
+            clay.addWidget(concl)
+            self._station_widgets[role] = {
+                "employee": emp, "state": state, "events": events, "conclusion": concl}
+            grid.addWidget(card, i // 2, i % 2)
+        lay.addLayout(grid)
+        # 留言卡
+        inbox = QFrame(); inbox.setObjectName("inboxCard")
+        ilay = QVBoxLayout(inbox)
+        ilay.setContentsMargins(12, 10, 12, 10)
+        ilay.setSpacing(8)
+        ititle = QLabel("给监工留言（下一轮 attempt 消费）")
+        ititle.setFont(mono_font(12, bold=True))
+        ititle.setStyleSheet(f"color: {AMBER_TEXT}; background: transparent;")
+        ilay.addWidget(ititle)
+        self.inbox_list_label = QLabel("暂无留言")
+        self.inbox_list_label.setWordWrap(True)
+        self.inbox_list_label.setStyleSheet(
+            f"color: {TEXT_DIM}; font-size: 12px; background: transparent;")
+        ilay.addWidget(self.inbox_list_label)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.inbox_edit = FLineEdit()
+        self.inbox_edit.setPlaceholderText("留言内容，发送后下一轮监工 prompt 自动带入")
+        self.inbox_edit.returnPressed.connect(self._send_inbox_message)
+        row.addWidget(self.inbox_edit, 1)
+        self.inbox_send_btn = FButton("发送留言")
+        self.inbox_send_btn.setObjectName("secondaryActionBtn")
+        self.inbox_send_btn.clicked.connect(self._send_inbox_message)
+        row.addWidget(self.inbox_send_btn)
+        ilay.addLayout(row)
+        lay.addWidget(inbox)
+        lay.addStretch(1)
+        scroll.setWidget(holder)
+        self.station_scroll = scroll
+        return scroll
+
+    def _set_detail_view(self, index):
+        self.detail_stack.setCurrentIndex(index)
+        for i, btn in enumerate(self._view_btns):
+            btn.setChecked(i == index)
+        if index == 0:
+            self.refresh_station_view()
+        else:
+            self._scroll_messages_to_bottom()
+
+    def _employee_display(self, role, status):
+        key = {"supervisor": "supervisorEmployeeId", "executor": "executorEmployeeId",
+               "reviewer": "reviewerEmployeeId"}.get(role)
+        emp_id = (status or {}).get(key) if key else None
+        if not emp_id:
+            emp_id = ((self.cfg.get("roles") or {}).get(role) or {}).get("employeeId")
+        if not emp_id:
+            return "未配置"
+        emp = engine.get_employee(self.cfg, emp_id) or {}
+        return ROLE_SHORT.get(emp_id) or emp.get("name") or emp_id
+
+    def _station_state(self, role, status, evs):
+        st = (status or {}).get("status") or ""
+        types = [str(e.get("type") or "") for e in evs]
+        if role == "planner":
+            return {"waiting_approval": "待审批", "blocked": "已阻塞",
+                    "rejected": "已拒绝"}.get(st, "已规划" if evs else "—")
+        if role == "supervisor":
+            return {"running": "运行中", "pass": "PASS", "fail": "FAIL",
+                    "blocked": "已阻塞", "waiting_approval": "待审批"}.get(st, STATUS_LABELS.get(st, "—"))
+        if role == "executor":
+            if "executor_reported" in types:
+                return "已汇报"
+            if "executor_dispatched" in types:
+                return "执行中" if st == "running" else "已派发"
+            return "—"
+        verdict = (status or {}).get("lastReviewVerdict")
+        rounds = (status or {}).get("reviewRounds") or 0
+        if verdict:
+            return f"{verdict}" + (f" · 返工 {rounds} 轮" if rounds else "")
+        return "审查中" if "review_started" in types else "—"
+
+    def refresh_station_view(self, status=None):
+        if not hasattr(self, "_station_widgets"):
+            return
+        task_id = self.current_task_id
+        if not task_id:
+            for w in self._station_widgets.values():
+                w["employee"].setText("—"); w["state"].setText("—")
+                w["events"].setText("暂无事件"); w["conclusion"].setText("最近结论 —")
+            self.inbox_list_label.setText("选中任务后可留言")
+            self.inbox_edit.setEnabled(False); self.inbox_send_btn.setEnabled(False)
+            self.approval_banner.setVisible(False); self.blocked_banner.setVisible(False)
+            self.heartbeat_label.setText("最后心跳 —")
+            return
+        try:
+            d = engine.task_dir(self.cfg, task_id)
+        except Exception:
+            return
+        if status is None:
+            try:
+                status = json.loads((d / "status.json").read_text(encoding="utf-8"))
+            except Exception:
+                status = {}
+        try:
+            events = engine.read_events(d, limit=None)
+        except TypeError:
+            events = engine.read_events(d)
+        except Exception:
+            events = []
+        grouped = {role: [] for role, _l, _c in STATIONS}
+        for ev in events or []:
+            if isinstance(ev, dict):
+                grouped[_station_for_event(ev)].append(ev)
+        for role, _label, _color in STATIONS:
+            w = self._station_widgets[role]
+            evs = grouped[role]
+            w["employee"].setText(self._employee_display(role, status))
+            w["state"].setText(self._station_state(role, status, evs))
+            lines = []
+            for ev in evs[-8:]:
+                ts = str(ev.get("timestamp") or "")[11:19]
+                summ = _event_summary(ev)
+                lines.append(f"{ts} {ev.get('type')}" + (f"  {summ}" if summ else ""))
+            w["events"].setText("\n".join(lines) if lines else "暂无事件")
+            if evs:
+                last = evs[-1]
+                summ = _event_summary(last)
+                w["conclusion"].setText(
+                    f"最近结论 {last.get('type')}" + (f" · {summ}" if summ else ""))
+            else:
+                w["conclusion"].setText("最近结论 —")
+        # 审查结论优先显示 verdict
+        if status.get("lastReviewVerdict"):
+            self._station_widgets["reviewer"]["conclusion"].setText(
+                f"最近结论 {status['lastReviewVerdict']}"
+                f" · 返工 {status.get('reviewRounds') or 0} 轮")
+        self.heartbeat_label.setText(_heartbeat_text(status))
+        self._refresh_inbox_list(d)
+        self._update_banners(status, d)
+
+    def _refresh_inbox_list(self, d):
+        self.inbox_edit.setEnabled(True); self.inbox_send_btn.setEnabled(True)
+        msgs = []
+        try:
+            msgs = engine.list_inbox_messages(d) or []
+        except Exception:
+            msgs = []
+        if not msgs:
+            self.inbox_list_label.setText("暂无留言")
+            return
+        lines = []
+        for m in msgs[-10:]:
+            if not isinstance(m, dict):
+                continue
+            mark = "待消费" if m.get("status") == "pending" else "已消费"
+            lines.append(f"[{mark}] {m.get('text') or ''}")
+        self.inbox_list_label.setText("\n".join(lines) or "暂无留言")
+
+    def _update_banners(self, status, d):
+        st = (status or {}).get("status")
+        if st == "waiting_approval":
+            hits = []
+            try:
+                approval = json.loads((d / "approval.json").read_text(encoding="utf-8"))
+                hits = approval.get("riskHits") or []
+            except Exception:
+                hits = []
+            parts = []
+            for h in hits:
+                if isinstance(h, dict):
+                    parts.append(str(h.get("rule") or "") +
+                                 (f"：{h.get('excerpt')}" if h.get("excerpt") else ""))
+                else:
+                    parts.append(str(h))
+            self.approval_label.setText(
+                "高风险任务待审批" + ("\n" + "\n".join(parts) if parts else ""))
+            self.approval_banner.setVisible(True)
+        else:
+            self.approval_banner.setVisible(False)
+        if st == "blocked":
+            cause = (status.get("blockCause") or status.get("blockReason")
+                     or status.get("lastReviewVerdict") or "未知原因")
+            self.blocked_label.setText(
+                f"任务已阻塞：{cause} · 审查返工 {status.get('reviewRounds') or 0} 轮，等待老板仲裁")
+            self.blocked_banner.setVisible(True)
+        else:
+            self.blocked_banner.setVisible(False)
+
+    def _send_inbox_message(self):
+        text = self.inbox_edit.text().strip()
+        if not text or not self.current_task_id:
+            return
+        try:
+            engine.add_inbox_message(
+                engine.task_dir(self.cfg, self.current_task_id), "supervisor", text)
+        except Exception as err:
+            QMessageBox.warning(self, "留言失败", str(err))
+            return
+        self.inbox_edit.clear()
+        self.refresh_station_view()
+
+    def _approve_current(self):
+        if not self.current_task_id or self._running:
+            return
+        try:
+            engine.approve_task(engine.task_dir(self.cfg, self.current_task_id))
+        except Exception as err:
+            QMessageBox.warning(self, "批准失败", str(err))
+            return
+        self.append_message("系统", "已批准高风险任务，开始运行。")
+        self.refresh_station_view()
+        self._run_task(self.current_task_id)
+
+    def _reject_current(self):
+        if not self.current_task_id or self._running:
+            return
+        try:
+            engine.reject_task(engine.task_dir(self.cfg, self.current_task_id))
+        except Exception as err:
+            QMessageBox.warning(self, "拒绝失败", str(err))
+            return
+        self.append_message("系统", "已拒绝该高风险任务。")
+        self.refresh_tasks(select_id=self.current_task_id)
+        self.refresh_station_view()
+
+    def _tick_station(self):
+        if not self.current_task_id or not hasattr(self, "detail_stack"):
+            return
+        if self._running:
+            self.refresh_station_view()
+            return
+        # 空闲时只更新心跳秒数，避免每秒重读事件流/留言造成闪烁
+        try:
+            d = engine.task_dir(self.cfg, self.current_task_id)
+            status = json.loads((d / "status.json").read_text(encoding="utf-8"))
+            self.heartbeat_label.setText(_heartbeat_text(status))
+        except Exception:
+            pass
 
     def _composer_tab(self, index):
         self.tabs.setCurrentIndex(index)
@@ -2595,6 +3040,7 @@ class MainWindow(QMainWindow):
             lines = lines[-300:]
         for line in lines:
             self.append_log_line(line)
+        self.refresh_station_view(status=status)
 
     def on_new_task(self):
         self.current_task_id = None
@@ -2609,6 +3055,7 @@ class MainWindow(QMainWindow):
             f"监工会派活给执行员工并逐条验收，不合格打回重干（最多 {(self.cfg.get('settings') or {}).get('maxRounds') or 2} 轮），"
             "最后把 PASS / FAIL 和证据报给你。")
         self.title_edit.setFocus()
+        self.refresh_station_view()
 
     def on_run_composer(self):
         if self._running:
@@ -2660,6 +3107,7 @@ class MainWindow(QMainWindow):
             f"任务结束：{verdict}（监工 {status.get('supervisorEmployeeId')} · "
             f"执行 {status.get('executorEmployeeId')} · 尝试 {len(status.get('attempts') or [])} 次"
             + (f" · 自动换人 {swaps} 次" if swaps else "") + "）")
+        self.refresh_station_view(status=status)
 
     def _run_failed(self, task_id, err):
         self._flush_pending_logs()
@@ -2671,6 +3119,7 @@ class MainWindow(QMainWindow):
         self.exec_combo.setEnabled(True)
         self.refresh_tasks(select_id=task_id)
         self.append_message("系统", f"运行出错: {err}")
+        self.refresh_station_view()
 
     # ---------- 员工额度 ----------
     def refresh_quota(self):
