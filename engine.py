@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import threading
+import uuid
 import time
 import urllib.error
 import urllib.request
@@ -236,10 +237,64 @@ def import_config(src):
     return validate_config_dict(data)
 
 
+def atomic_write_text(destination, content):
+    """同目录临时文件 + fsync + os.replace，防状态文件写一半损坏。"""
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(temporary, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, destination)
+    finally:
+        try:
+            if temporary.exists():
+                temporary.unlink()
+        except OSError:
+            pass
+
+
+def emit_event(task_dir_path, role, event_type, data=None, attempt_id=None, task_id=None):
+    """结构化事件流 events.jsonl：只记录发生过什么，权威状态仍在 status.json。"""
+    event = {
+        "schema": 1,
+        "event_id": f"evt_{uuid.uuid4().hex[:12]}",
+        "task_id": task_id or Path(task_dir_path).name,
+        "attempt_id": attempt_id,
+        "role": role,
+        "type": event_type,
+        "timestamp": _now_iso(),
+        "data": data or {},
+    }
+    try:
+        with open(Path(task_dir_path, "events.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(event, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    return event
+
+
+def read_events(task_dir_path, limit=500):
+    path = Path(task_dir_path, "events.jsonl")
+    events = []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return events
+    for line in lines[-limit:]:
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            continue
+    return events
+
+
 def save_config(cfg, config_path=None):
     p = Path(config_path) if config_path else default_config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(p, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
     return p
 
 
@@ -863,13 +918,14 @@ def create_task(cfg, title, brief, acceptance, config_path=None):
     write_status(d, status)
     (d / "log.txt").write_text(f"[{status['createdAt']}] 任务创建: {status['title']}\n",
                                encoding="utf-8")
+    emit_event(d, "planner", "task_created", {"title": status["title"]}, task_id=task_id)
     return status
 
 
 def write_status(task_dir_path, status):
     status["updatedAt"] = _now_iso()
-    Path(task_dir_path, "status.json").write_text(
-        json.dumps(status, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(Path(task_dir_path, "status.json"),
+                      json.dumps(status, ensure_ascii=False, indent=2) + "\n")
 
 
 def task_dir(cfg, task_id, config_path=None):
@@ -919,7 +975,8 @@ def get_task(cfg, task_id, config_path=None, max_log_bytes=None):
         log_text, log_truncated = read("log.txt"), False
 
     res = {"dir": str(d), "status": status, "brief": read("brief.md"),
-           "acceptance": read("acceptance.md"), "log": log_text}
+           "acceptance": read("acceptance.md"), "log": log_text,
+           "events": read_events(d)}
     if max_log_bytes is not None:
         res["logTruncated"] = log_truncated
     return res
@@ -1010,8 +1067,15 @@ def build_supervisor_prompt(task_dir_path, executor, max_rounds, cfg=None):
 
 
 def parse_verdict(output):
-    matches = _RE_VERDICT.findall(str(output or ""))
-    return matches[-1].lower() if matches else None
+    """严格判定：只认 stdout 第一非空行恰好为 PASS 或 FAIL。"""
+    for line in str(output or "").splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        if text in ("PASS", "FAIL"):
+            return text.lower()
+        return None
+    return None
 
 
 def run_task(cfg, task_id, config_path=None, on_log=None):
@@ -1052,7 +1116,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None):
                                 encoding="utf-8")
         status["status"] = "running"
         status["executorEmployeeId"] = executor["id"]
+        status["heartbeatAt"] = _now_iso()
         write_status(d, status)
+        emit_event(d, "system", "run_started",
+                   {"executor": executor["id"], "candidates": candidates}, task_id=task_id)
         log(f"[{_now_iso()}] 开始运行。执行员工={executor['id']}，监工候选={' -> '.join(candidates)}")
         if mcp_path:
             log(f"已写入 MCP 配置: {mcp_path.name}（{len(mcp_data['mcpServers'])} 个服务器）")
@@ -1065,13 +1132,20 @@ def run_task(cfg, task_id, config_path=None, on_log=None):
                 continue
             prompt = build_supervisor_prompt(str(d), executor, cfg["settings"]["maxRounds"], cfg)
             (d / "supervisor-prompt.txt").write_text(prompt, encoding="utf-8")
+            attempt_id = f"attempt_{len(status.get('attempts') or []) + 1:03d}"
             attempt = {
+                "id": attempt_id,
                 "supervisor": sup["id"], "executor": executor["id"],
                 "startedAt": _now_iso(), "endedAt": None,
                 "code": None, "verdict": None, "timedOut": False,
             }
             status["supervisorEmployeeId"] = sup["id"]
+            status["heartbeatAt"] = _now_iso()
             write_status(d, status)
+            emit_event(d, "supervisor", "attempt_started",
+                       {"supervisor": sup["id"], "executor": executor["id"],
+                        "candidateIndex": i + 1, "candidates": len(candidates)},
+                       attempt_id=attempt_id, task_id=task_id)
             log(f"--- 监工尝试 {i + 1}/{len(candidates)}: {sup['id']} ({sup.get('name')}) ---")
 
             r = run_employee(
@@ -1083,20 +1157,30 @@ def run_task(cfg, task_id, config_path=None, on_log=None):
             attempt["timedOut"] = r["timedOut"]
             attempt["command"] = r["command"]
             output = f"{r['stdout']}\n{r['stderr']}"
-            attempt["verdict"] = parse_verdict(output)
+            attempt["verdict"] = parse_verdict(r["stdout"])
             status["attempts"].append(attempt)
             status["report"] = output.strip()[-4000:]
+            status["heartbeatAt"] = _now_iso()
+            emit_event(d, "supervisor", "attempt_finished",
+                       {"supervisor": sup["id"], "executor": executor["id"],
+                        "code": r["code"], "timedOut": r["timedOut"],
+                        "verdict": attempt["verdict"], "durationMs": r["durationMs"]},
+                       attempt_id=attempt_id, task_id=task_id)
             log(f"--- 监工 {sup['id']} 结束: exit={r['code']} timedOut={r['timedOut']} "
                 f"verdict={attempt['verdict'] or '无'} 耗时={round(r['durationMs'] / 1000)}s ---")
 
             if r["code"] == 0 and attempt["verdict"] == "pass":
                 status["status"] = "pass"
                 write_status(d, status)
+                emit_event(d, "system", "run_finished", {"verdict": "pass"},
+                           attempt_id=attempt_id, task_id=task_id)
                 log("结果: PASS")
                 return status
             if r["code"] == 0 and attempt["verdict"] == "fail":
                 status["status"] = "fail"
                 write_status(d, status)
+                emit_event(d, "system", "run_finished", {"verdict": "fail"},
+                           attempt_id=attempt_id, task_id=task_id)
                 log("结果: FAIL（验收不合格，不换人重试）")
                 return status
 
@@ -1118,7 +1202,41 @@ def run_task(cfg, task_id, config_path=None, on_log=None):
         status["status"] = "error"
         status["report"] = last_error or status.get("report", "")
         write_status(d, status)
+        emit_event(d, "system", "run_finished",
+                   {"verdict": "error", "error": last_error[-300:]}, task_id=task_id)
         log(f"结果: ERROR {last_error}")
         return status
     finally:
         log_fh.close()
+
+
+def reconcile_tasks(cfg, config_path=None, stale_seconds=180):
+    """启动对账：running 且心跳过期（或无心跳且更新时间过期）标记 interrupted。"""
+    from datetime import datetime as _dt, timezone as _tz
+    changed = []
+    for status in list_tasks(cfg, config_path):
+        if status.get("status") != "running":
+            continue
+        stamp = status.get("heartbeatAt") or status.get("updatedAt") or ""
+        try:
+            when = _dt.fromisoformat(stamp.replace("Z", "+00:00"))
+            age = (_dt.now(_tz.utc) - when).total_seconds()
+        except ValueError:
+            age = stale_seconds + 1
+        if age <= stale_seconds:
+            continue
+        d = task_dir(cfg, status["id"], config_path)
+        # 写时复查：重新读一遍，状态/心跳已变则不误杀
+        try:
+            fresh = json.loads((d / "status.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if fresh.get("status") != "running" or fresh.get("heartbeatAt") != status.get("heartbeatAt"):
+            continue
+        fresh["status"] = "interrupted"
+        fresh["blockCause"] = "interrupted"
+        write_status(d, fresh)
+        emit_event(d, "system", "task_interrupted",
+                   {"staleSeconds": int(age)}, task_id=status["id"])
+        changed.append(status["id"])
+    return changed

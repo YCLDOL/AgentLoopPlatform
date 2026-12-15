@@ -125,3 +125,12 @@ UI 层（`app.py`）：
 - 设置弹窗按需加载页面，目录统计与打包导出移至后台线程；任务签名 O(1) 单目录计算。
 
 验证：语法编译通过；引擎自测 52/52 通过；并行健康检查 4×150ms 约 155ms（原串行约 600ms）；用量缓存命中约 4.64ms → 0.85ms。
+
+### 基础架构升级 V1（2026-12-15）
+
+- 结构化事件流 `events.jsonl`：每条含 event_id/task_id/attempt_id/role/type/timestamp/data；事件只记录发生过什么，`status.json` 仍是权威状态。
+- 原子写入：同目录临时文件 + fsync + os.replace，status/config 都走它。
+- 严格判定：只认监工 stdout 第一非空行恰好为 PASS/FAIL，不再正则猜结论。
+- 心跳与启动对账：运行中写 heartbeatAt，启动时 running 且心跳过期的任务标记 interrupted（写时复查防误杀）。
+- attempt_id 轮次追踪：每次监工尝试有独立 id，事件可追溯到具体轮次。
+- 兼容现有任务目录，不引入数据库，不改派活方式与三工位架构。

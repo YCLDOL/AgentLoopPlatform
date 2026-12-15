@@ -324,6 +324,26 @@ def main():
         check("额度面板收起状态默认展开",
               engine.merge_config_defaults({})["settings"]["quotaPanelCollapsed"] is False)
 
+        # 基础架构升级 V1：严格判定 / 事件流 / 对账
+        check("判定严格化只认第一行",
+              engine.parse_verdict("PASS\nevidence") == "pass"
+              and engine.parse_verdict("结论 PASS") is None
+              and engine.parse_verdict("\nFAIL\nwhy") == "fail")
+        ev_task = engine.create_task(cfg, "事件任务", "b", "a", path)
+        evs = engine.get_task(cfg, ev_task["id"], path)["events"]
+        check("事件流记录创建且带 attempt 字段",
+              evs and evs[0]["type"] == "task_created" and "attempt_id" in evs[0])
+        stale = engine.create_task(cfg, "僵尸任务", "b", "a", path)
+        d = engine.task_dir(cfg, stale["id"], path)
+        st = json.loads((d / "status.json").read_text(encoding="utf-8"))
+        st["status"] = "running"
+        st["heartbeatAt"] = "2020-01-01T00:00:00Z"
+        engine.write_status(d, st)
+        changed = engine.reconcile_tasks(cfg, path)
+        check("启动对账标记 interrupted",
+              stale["id"] in changed
+              and engine.get_task(cfg, stale["id"], path)["status"]["status"] == "interrupted")
+
     failed = [n for n, ok in PASSED if not ok]
     print(f"\n{len(PASSED) - len(failed)}/{len(PASSED)} 通过")
     sys.exit(1 if failed else 0)

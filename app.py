@@ -245,9 +245,9 @@ ROLE_SHORT = {"manual": "Muse / 人工", "agy": "Antigravity",
               "codebuddy": "WorkBuddy", "openai-compat": "API 员工"}
 
 STATUS_COLORS = {"pass": GREEN_TEXT, "fail": RED_TEXT, "error": RED_TEXT,
-                 "running": AMBER_TEXT, "created": GRAY}
+                 "running": AMBER_TEXT, "created": GRAY, "interrupted": AMBER_TEXT, "blocked": AMBER_TEXT}
 STATUS_LABELS = {"pass": "PASS", "fail": "FAIL", "error": "出错",
-                 "running": "运行中", "created": "待运行"}
+                 "running": "运行中", "created": "待运行", "interrupted": "已中断", "blocked": "已停放"}
 ROLE_COLORS = {"系统": TEXT_DIM, "规划": INFO_TEXT, "监工": "#C4B5FD",
                "执行": GREEN_TEXT, "老板": AMBER_TEXT}
 
@@ -1844,6 +1844,10 @@ class MainWindow(QMainWindow):
         super().__init__()
         engine.ensure_config()
         self.cfg = engine.load_config()
+        try:
+            engine.reconcile_tasks(self.cfg)
+        except Exception:
+            pass
         self.health_cache = {}   # employeeId -> (ok, detail)
         self.current_task_id = None
         self._refreshing = False
