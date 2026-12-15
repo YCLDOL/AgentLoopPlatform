@@ -309,6 +309,7 @@ DEFAULT_CONFIG = {
         "reviewMaxRounds": 2,
         "approvalGate": True,
         "taskTimeoutMs": 1800000,
+        "maxPromptChars": 24000,
         "tasksDir": "tasks",
         "glassEffect": False,
         "quotaPanelCollapsed": False,
@@ -1983,10 +1984,80 @@ def _format_review_findings_section(findings):
     return lines
 
 
+DEFAULT_MAX_PROMPT_CHARS = 24000
+
+
+def _resolve_max_prompt_chars(cfg):
+    try:
+        val = int(((cfg or {}).get("settings") or {}).get("maxPromptChars", DEFAULT_MAX_PROMPT_CHARS))
+        return val if val > 0 else DEFAULT_MAX_PROMPT_CHARS
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_PROMPT_CHARS
+
+
+def _truncate_with_marker(text, limit, see_path):
+    """把文本截断到不超过 limit 字符，并在末尾附加 [truncated, see <path>]。"""
+    text = str(text or "")
+    marker = f"[truncated, see {see_path}]"
+    if len(text) <= limit:
+        return text
+    if limit <= 0:
+        return marker
+    if limit <= len(marker) + 1:
+        return marker[:limit] if limit < len(marker) else marker
+    keep = limit - len(marker) - 1
+    head = text[:keep].rstrip()
+    return f"{head}\n{marker}" if head else marker
+
+
+def _apply_prompt_budget(blocks, max_chars):
+    """按优先级截断 prompt 分段，保证总长度不超过 max_chars。
+    blocks: [{"key": str, "text": str, "priority": int, "see_path": str}]
+    priority 越小越先被截断；brief/acceptance/当前问题设为高优先级以尽量完整保留。
+    """
+    items = [dict(b) for b in blocks if b.get("text")]
+    if not items:
+        return ""
+
+    def _join(cur):
+        return "\n\n".join(b["text"] for b in cur if b.get("text"))
+
+    full = _join(items)
+    if len(full) <= max_chars:
+        return full
+
+    order = sorted(range(len(items)), key=lambda idx: (items[idx].get("priority", 50), idx))
+    for idx in order:
+        full = _join(items)
+        excess = len(full) - max_chars
+        if excess <= 0:
+            break
+        cur_text = items[idx]["text"]
+        see_path = items[idx].get("see_path") or "task_dir"
+        target_len = max(0, len(cur_text) - excess)
+        items[idx]["text"] = _truncate_with_marker(cur_text, target_len, see_path)
+
+    full = _join(items)
+    if len(full) > max_chars:
+        full = _truncate_with_marker(full, max_chars, "task_dir")
+    return full
+
+
+def _read_optional_text(path):
+    try:
+        p = Path(path)
+        if p.is_file():
+            return p.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        pass
+    return ""
+
+
 def build_supervisor_prompt(
     task_dir_path, executor, max_rounds, cfg=None, attempt_id=None,
     inbox_messages=None, review_findings=None,
 ):
+    d = Path(task_dir_path)
     dispatch = executor_dispatch_command(executor)
     prompt_file = executor.get("stdinFile") or "executor-prompt.txt"
     cfg = cfg or {}
@@ -2028,12 +2099,13 @@ def build_supervisor_prompt(
                       if isinstance(c, dict) and c.get("enabled") and c.get("name")]
         if connectors:
             env_notes.append("Enabled local connectors: " + ", ".join(connectors) + ".")
-    lines = [
+
+    header_lines = [
         "You are the SUPERVISOR in a three-agent loop. The planner already wrote brief.md and acceptance.md in the current working directory.",
         f"Executor employee: {executor.get('name')} ({executor.get('id')}). Your job is only to dispatch and verify - do NOT do the executor's work yourself.",
         "",
         "Steps:",
-        "1. Read brief.md and acceptance.md in the current directory.",
+        "1. Read brief.md and acceptance.md (also included below) in the current directory.",
         f"2. Write the executor task (from brief.md, in your own clear wording) into {prompt_file} in the current directory.",
         f"3. Before dispatching run #<seq> (starting from 1), write a structured dispatch JSON file to executor/dispatch-{att_id}-<seq>.json.",
         f"   Dispatch the executor by running exactly this command in the current directory: {dispatch}",
@@ -2055,13 +2127,90 @@ def build_supervisor_prompt(
         "",
         f"Task directory: {task_dir_path}",
     ]
+
+    brief_text = _read_optional_text(d / "brief.md")
+    acceptance_text = _read_optional_text(d / "acceptance.md")
+    handoff_text = _read_optional_text(d / "context" / "handoff.md")
+    failure_text = _read_optional_text(d / "context" / "failure_summary.md")
+    if failure_text and "当前无失败记录" in failure_text:
+        failure_text = ""
+
+    file_paths_lines = [
+        "===== BEGIN REFERENCE PATHS =====",
+        "完整日志、旧轮次报告与检查点留在本地文件，不注入本提示词；请按需读取：",
+        f"- brief.md: {d / 'brief.md'}",
+        f"- acceptance.md: {d / 'acceptance.md'}",
+        f"- context/handoff.md: {d / 'context' / 'handoff.md'}",
+        f"- context/progress.md: {d / 'context' / 'progress.md'}",
+        f"- context/failure_summary.md: {d / 'context' / 'failure_summary.md'}",
+        f"- attempts/: {d / 'attempts'}",
+        f"- executor/: {d / 'executor'}",
+        f"- run.log: {d / 'run.log'}",
+        f"- events.jsonl: {d / 'events.jsonl'}",
+        f"- review.json: {d / 'review.json'}",
+        "===== END REFERENCE PATHS =====",
+    ]
+
+    blocks = [
+        {"key": "header", "text": "\n".join(header_lines), "priority": 80, "see_path": str(d)},
+    ]
     if env_notes:
-        lines += ["", "Environment notes:"] + [f"- {n}" for n in env_notes]
+        blocks.append({
+            "key": "env_notes",
+            "text": "Environment notes:\n" + "\n".join(f"- {n}" for n in env_notes),
+            "priority": 40,
+            "see_path": "config.json",
+        })
+    if brief_text:
+        blocks.append({
+            "key": "brief",
+            "text": f"===== BEGIN brief.md =====\n{brief_text}\n===== END brief.md =====",
+            "priority": 100,
+            "see_path": "brief.md",
+        })
+    if acceptance_text:
+        blocks.append({
+            "key": "acceptance",
+            "text": f"===== BEGIN acceptance.md =====\n{acceptance_text}\n===== END acceptance.md =====",
+            "priority": 95,
+            "see_path": "acceptance.md",
+        })
+    if handoff_text:
+        blocks.append({
+            "key": "handoff",
+            "text": f"===== BEGIN context/handoff.md =====\n{handoff_text}\n===== END context/handoff.md =====",
+            "priority": 10,
+            "see_path": "context/handoff.md",
+        })
     if inbox_messages:
-        lines += _format_inbox_prompt_section(inbox_messages)
+        blocks.append({
+            "key": "inbox",
+            "text": "\n".join(_format_inbox_prompt_section(inbox_messages)).strip(),
+            "priority": 90,
+            "see_path": "inbox/",
+        })
     if review_findings:
-        lines += _format_review_findings_section(review_findings)
-    return "\n".join(lines)
+        blocks.append({
+            "key": "review_findings",
+            "text": "\n".join(_format_review_findings_section(review_findings)).strip(),
+            "priority": 90,
+            "see_path": "review.json",
+        })
+    if failure_text:
+        blocks.append({
+            "key": "failure_summary",
+            "text": f"===== BEGIN context/failure_summary.md =====\n{failure_text}\n===== END context/failure_summary.md =====",
+            "priority": 20,
+            "see_path": "context/failure_summary.md",
+        })
+    blocks.append({
+        "key": "file_paths",
+        "text": "\n".join(file_paths_lines),
+        "priority": 30,
+        "see_path": str(d),
+    })
+
+    return _apply_prompt_budget(blocks, _resolve_max_prompt_chars(cfg))
 
 
 def _collect_verified_artifacts(task_dir_path):
@@ -2159,7 +2308,7 @@ def build_reviewer_prompt(task_dir_path, attempt_id=None, cfg=None):
         "reviewedAt": "2026-01-01T00:00:00Z",
     }, ensure_ascii=False)
 
-    lines = [
+    header_lines = [
         "You are the independent REVIEWER in a multi-agent loop. Your job is to independently inspect the produced artifacts against brief.md and acceptance.md.",
         "",
         "CRITICAL RULES:",
@@ -2174,20 +2323,34 @@ def build_reviewer_prompt(task_dir_path, attempt_id=None, cfg=None):
         "",
         f"Current attemptId: {att_id}",
         f"Task directory: {str(d)}",
-        "",
-        "===== BEGIN brief.md =====",
-        brief_text,
-        "===== END brief.md =====",
-        "",
-        "===== BEGIN acceptance.md =====",
-        acceptance_text,
-        "===== END acceptance.md =====",
-        "",
-        "===== BEGIN verifiedArtifacts (from executor/report-*.json) =====",
     ]
-    lines.extend(artifact_lines)
-    lines.append("===== END verifiedArtifacts =====")
-    return "\n".join(lines)
+    artifacts_block = "\n".join(
+        ["===== BEGIN verifiedArtifacts (from executor/report-*.json) ====="]
+        + artifact_lines
+        + ["===== END verifiedArtifacts ====="]
+    )
+    blocks = [
+        {"key": "header", "text": "\n".join(header_lines), "priority": 80, "see_path": str(d)},
+        {
+            "key": "brief",
+            "text": f"===== BEGIN brief.md =====\n{brief_text}\n===== END brief.md =====",
+            "priority": 100,
+            "see_path": "brief.md",
+        },
+        {
+            "key": "acceptance",
+            "text": f"===== BEGIN acceptance.md =====\n{acceptance_text}\n===== END acceptance.md =====",
+            "priority": 95,
+            "see_path": "acceptance.md",
+        },
+        {
+            "key": "verified_artifacts",
+            "text": artifacts_block,
+            "priority": 10,
+            "see_path": "executor/",
+        },
+    ]
+    return _apply_prompt_budget(blocks, _resolve_max_prompt_chars(cfg))
 
 
 def parse_review_verdict(output):
@@ -2838,6 +3001,11 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                     d, attempt_id, status=status, stage="attempt_finished",
                     session_id=sup_session_id, task_id=task_id,
                 )
+                write_attempt_context(
+                    d, attempt_id, status=status,
+                    last_error=(r["stderr"] or r["stdout"] or "").strip()[-300:] if r["code"] != 0 or r["timedOut"] else None,
+                    task_id=task_id,
+                )
                 log(f"--- 监工 {sup['id']} 结束: exit={r['code']} timedOut={r['timedOut']} "
                     f"verdict={attempt['verdict'] or '无'} 耗时={round(r['durationMs'] / 1000)}s ---")
 
@@ -2859,6 +3027,11 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                     write_attempt_checkpoint(
                         d, attempt_id, status=status, stage="terminal",
                         session_id=sup_session_id, task_id=task_id,
+                    )
+                    write_attempt_context(
+                        d, attempt_id, status=status,
+                        failure_reason="supervisor verdict FAIL",
+                        task_id=task_id,
                     )
                     write_task_audit(
                         d, status, risk_level=risk_level, approval_gate=approval_gate,
@@ -2915,6 +3088,9 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                            attempt_id=passed_attempt_id, task_id=task_id)
                 write_attempt_checkpoint(
                     d, passed_attempt_id, status=status, stage="terminal", task_id=task_id,
+                )
+                write_attempt_context(
+                    d, passed_attempt_id, status=status, task_id=task_id,
                 )
                 write_task_audit(
                     d, status, risk_level=risk_level, approval_gate=approval_gate,
@@ -3033,6 +3209,11 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 d, passed_attempt_id, status=status, stage="review_finished",
                 session_id=rev_session_id, review_verdict=verdict, task_id=task_id,
             )
+            write_attempt_context(
+                d, passed_attempt_id, status=status,
+                review_result={"verdict": verdict, "findings": findings, "source": review_result["source"]},
+                task_id=task_id,
+            )
             log(f"--- Reviewer {used_reviewer['id']} 结束: verdict={verdict} "
                 f"findings={len(findings)} source={review_result['source']} ---")
 
@@ -3044,6 +3225,11 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 write_attempt_checkpoint(
                     d, passed_attempt_id, status=status, stage="terminal",
                     session_id=rev_session_id, review_verdict=verdict, task_id=task_id,
+                )
+                write_attempt_context(
+                    d, passed_attempt_id, status=status,
+                    review_result={"verdict": verdict, "findings": findings, "source": review_result["source"]},
+                    task_id=task_id,
                 )
                 write_task_audit(
                     d, status, risk_level=risk_level, approval_gate=approval_gate,
@@ -3066,6 +3252,12 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 write_attempt_checkpoint(
                     d, passed_attempt_id, status=status, stage="terminal",
                     session_id=rev_session_id, review_verdict=verdict, task_id=task_id,
+                )
+                write_attempt_context(
+                    d, passed_attempt_id, status=status,
+                    review_result={"verdict": verdict, "findings": findings, "source": review_result["source"]},
+                    failure_reason="reviewer verdict FAIL",
+                    task_id=task_id,
                 )
                 write_task_audit(
                     d, status, risk_level=risk_level, approval_gate=approval_gate,
@@ -3096,6 +3288,12 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 write_attempt_checkpoint(
                     d, passed_attempt_id, status=status, stage="terminal",
                     session_id=rev_session_id, review_verdict=verdict, task_id=task_id,
+                )
+                write_attempt_context(
+                    d, passed_attempt_id, status=status,
+                    review_result={"verdict": verdict, "findings": findings, "source": review_result["source"]},
+                    failure_reason=f"review rounds {status['reviewRounds']}/{review_max_rounds}",
+                    task_id=task_id,
                 )
                 write_task_audit(
                     d, status, risk_level=risk_level, approval_gate=approval_gate,
@@ -3150,6 +3348,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 write_attempt_checkpoint(
                     d, final_attempt_id, status=status, stage="terminal", task_id=task_id,
                 )
+                write_attempt_context(
+                    d, final_attempt_id, status=status,
+                    last_error=last_error, failure_reason=failure_reason, task_id=task_id,
+                )
             log(f"结果: BLOCKED（额度耗尽/限流） {last_error}")
             return status
 
@@ -3178,6 +3380,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
         if final_attempt_id:
             write_attempt_checkpoint(
                 d, final_attempt_id, status=status, stage="terminal", task_id=task_id,
+            )
+            write_attempt_context(
+                d, final_attempt_id, status=status,
+                last_error=last_error, failure_reason=failure_reason, task_id=task_id,
             )
         log(f"结果: FAILED ({failure_kind}) {last_error}")
         return status
@@ -3705,3 +3911,277 @@ def recover_tasks(tasks_dir, stale_seconds=180):
         })
 
     return report
+
+
+# ── v2.4: 上下文交接摘要（context/handoff.md, progress.md, failure_summary.md）──
+
+def write_attempt_context(
+    task_dir_path,
+    attempt_id,
+    status=None,
+    *,
+    review_result=None,
+    last_error=None,
+    failure_reason=None,
+    task_id=None,
+):
+    """基于结构化事实（status/events/checkpoint/review/verifiedArtifacts）原子生成
+    context/handoff.md、context/progress.md、context/failure_summary.md。
+    不调用模型，不编造，不塞历史 stdout 或旧轮次 report 全文。
+    """
+    d = Path(task_dir_path)
+    norm_id = _normalize_attempt_id(attempt_id)
+    if status is None:
+        try:
+            status = normalize_status_dict(
+                json.loads((d / "status.json").read_text(encoding="utf-8"))
+            )
+        except (OSError, ValueError):
+            status = {}
+
+    cur_state = normalize_status(status.get("status"))
+    resolved_task_id = task_id or status.get("id") or d.name
+    now_ts = _now_iso()
+    attempts = list(status.get("attempts") or [])
+    swaps = list(status.get("swaps") or [])
+    events = read_events(d, limit=None)
+    cp = read_attempt_checkpoint(d, norm_id) or {}
+    reports = _collect_verified_artifacts(d)
+
+    # 按路径聚合最新 verifiedArtifacts（存在与缺失分开）
+    verified_exists = {}
+    verified_missing = {}
+    for rep in reports:
+        for item in rep.get("verifiedArtifacts") or []:
+            if not isinstance(item, dict) or not item.get("path"):
+                continue
+            p_str = str(item["path"])
+            if item.get("exists") is True:
+                verified_exists[p_str] = item
+                verified_missing.pop(p_str, None)
+            else:
+                if p_str not in verified_exists:
+                    verified_missing[p_str] = item
+
+    # 提取最新 review 结论与 findings
+    rev_verdict = None
+    rev_findings = []
+    if isinstance(review_result, dict):
+        rev_verdict = review_result.get("verdict")
+        rev_findings = [str(x).strip() for x in (review_result.get("findings") or []) if str(x).strip()]
+    else:
+        for ev in reversed(events):
+            if ev.get("type") == "review_finished":
+                data = ev.get("data") or {}
+                rev_verdict = data.get("verdict")
+                rev_findings = [str(x).strip() for x in (data.get("findings") or []) if str(x).strip()]
+                break
+        if rev_verdict is None:
+            rev_verdict = status.get("lastReviewVerdict")
+
+    # 收集 artifact_tampered 记录
+    tampered_paths = []
+    for ev in events:
+        if ev.get("type") == "artifact_tampered":
+            for item in (ev.get("data") or {}).get("tampered") or []:
+                p = item.get("path") if isinstance(item, dict) else str(item)
+                if p and p not in tampered_paths:
+                    tampered_paths.append(p)
+
+    # 1) 已完成事实
+    done_lines = []
+    for att in attempts:
+        aid = att.get("id") or "?"
+        if att.get("code") == 0 and att.get("verdict") == "pass":
+            done_lines.append(
+                f"- 监工轮次 {aid} 通过（supervisor={att.get('supervisor')}, executor={att.get('executor')}）"
+            )
+    for rep in reports:
+        if rep.get("status") == "done":
+            done_lines.append(
+                f"- 执行汇报 {rep.get('file') or '(unknown)'}（attempt={rep.get('attemptId')}, seq={rep.get('seq')}, status=done）"
+            )
+    if rev_verdict == "PASS":
+        done_lines.append(f"- 独立 Reviewer 复核通过（attempt={norm_id}）")
+    if not done_lines:
+        done_lines.append("- (无)")
+
+    # 2) 已验证产物（路径 + 哈希前8位）
+    artifact_lines = []
+    for p_str in sorted(verified_exists.keys()):
+        item = verified_exists[p_str]
+        sha = str(item.get("sha256") or "")
+        sha8 = sha[:8] if sha else "n/a"
+        size = item.get("size")
+        size_part = f", size={size}B" if size is not None else ""
+        artifact_lines.append(f"- {p_str} (sha256: {sha8}{size_part})")
+    if not artifact_lines:
+        artifact_lines.append("- (无)")
+
+    # 3) 失败原因（纯事实）
+    fail_lines = []
+    for att in attempts:
+        aid = att.get("id") or "?"
+        if att.get("timedOut"):
+            fail_lines.append(f"- 轮次 {aid} 运行超时（supervisor={att.get('supervisor')}）")
+        elif att.get("code") not in (None, 0):
+            fail_lines.append(f"- 轮次 {aid} 退出码非 0（exit={att.get('code')}, supervisor={att.get('supervisor')}）")
+        elif att.get("verdict") == "fail":
+            fail_lines.append(f"- 轮次 {aid} 监工判定 FAIL")
+    if rev_verdict in ("NEEDS_REVISION", "FAIL"):
+        fail_lines.append(f"- Reviewer 判定 {rev_verdict}（findings={len(rev_findings)} 条）")
+        for idx, f_item in enumerate(rev_findings, 1):
+            fail_lines.append(f"  * Finding {idx}: {f_item}")
+    if tampered_paths:
+        fail_lines.append(f"- 检测到审查期间产物哈希不一致: {', '.join(tampered_paths)}")
+    if verified_missing:
+        fail_lines.append(f"- 声称产物不存在: {', '.join(sorted(verified_missing.keys()))}")
+    if failure_reason:
+        fail_lines.append(f"- 失败归因: {failure_reason}")
+    elif status.get("failureReason"):
+        fail_lines.append(f"- 失败归因: {status.get('failureReason')}")
+    if status.get("failureKind"):
+        fail_lines.append(f"- failureKind: {status.get('failureKind')}")
+    if status.get("blockCause"):
+        fail_lines.append(f"- blockCause: {status.get('blockCause')}")
+    if last_error:
+        short_err = " ".join(str(last_error).split())[:300]
+        if short_err:
+            fail_lines.append(f"- 最近错误摘录（完整日志见 run.log）: {short_err}")
+    has_failure = bool(fail_lines)
+    if not fail_lines:
+        fail_lines.append("- (无)")
+
+    # 4) 未完成事实
+    todo_lines = []
+    if cur_state == "completed":
+        todo_lines.append("- (无，任务已完成)")
+    else:
+        if rev_verdict == "NEEDS_REVISION":
+            todo_lines.append(f"- 修复 Reviewer 提出的 {len(rev_findings)} 条问题并重新核验")
+        elif rev_verdict != "PASS":
+            todo_lines.append("- 尚未通过独立 Reviewer 复核")
+        if verified_missing:
+            todo_lines.append(f"- 补齐缺失产物: {', '.join(sorted(verified_missing.keys()))}")
+        if not todo_lines:
+            todo_lines.append(f"- 当前任务状态为 {cur_state}，待继续推进至验收通过")
+
+    # 5) 下一轮注意
+    next_lines = []
+    if rev_findings:
+        next_lines.append("- 优先逐条修复上方 Reviewer findings，再重新运行执行与验收。")
+    if verified_exists:
+        next_lines.append("- 已验证产物若无需修改请保持原样，避免无谓覆盖。")
+    next_lines.append(
+        f"- 完整证据与日志位于 attempts/{norm_id}/checkpoint.json、executor/、run.log、events.jsonl、review.json，请按需读取。"
+    )
+
+    handoff_md = "\n".join([
+        f"# Handoff Summary ({norm_id})",
+        "",
+        f"- taskId: {resolved_task_id}",
+        f"- updatedAt: {now_ts}",
+        f"- status: {cur_state}",
+        f"- checkpointStage: {cp.get('stage') or 'unknown'}",
+        "",
+        "## 已完成",
+        *done_lines,
+        "",
+        "## 已验证产物",
+        *artifact_lines,
+        "",
+        "## 未完成",
+        *todo_lines,
+        "",
+        "## 失败原因",
+        *fail_lines,
+        "",
+        "## 下一轮注意",
+        *next_lines,
+        "",
+    ])
+
+    # progress.md
+    last_ev = _last_event_summary(d)
+    last_ev_str = f"{last_ev.get('type')} @ {last_ev.get('ts')}" if last_ev else "(无)"
+    attempt_rows = []
+    for att in attempts:
+        attempt_rows.append(
+            f"- {att.get('id') or '?'}: supervisor={att.get('supervisor')}, executor={att.get('executor')}, "
+            f"exit={att.get('code')}, timedOut={att.get('timedOut')}, verdict={att.get('verdict') or 'none'}"
+        )
+    if not attempt_rows:
+        attempt_rows.append("- (尚无 attempt 记录)")
+    progress_md = "\n".join([
+        f"# Task Progress ({resolved_task_id})",
+        "",
+        f"- updatedAt: {now_ts}",
+        f"- status: {cur_state}",
+        f"- currentAttempt: {norm_id}",
+        f"- attemptsCount: {len(attempts)}",
+        f"- reviewRounds: {int(status.get('reviewRounds') or 0)}",
+        f"- lastReviewVerdict: {rev_verdict or 'none'}",
+        f"- verifiedArtifacts: exists={len(verified_exists)}, missing={len(verified_missing)}",
+        f"- eventsCount: {len(events)}",
+        f"- lastEvent: {last_ev_str}",
+        f"- checkpoint: attempts/{norm_id}/checkpoint.json",
+        "",
+        "## Attempts",
+        *attempt_rows,
+        "",
+    ])
+
+    # failure_summary.md
+    if not has_failure and not swaps:
+        failure_md = "\n".join([
+            f"# Failure Summary ({resolved_task_id})",
+            "",
+            f"- updatedAt: {now_ts}",
+            f"- currentAttempt: {norm_id}",
+            "",
+            "当前无失败记录。",
+            "",
+        ])
+    else:
+        swap_lines = []
+        for sw in swaps:
+            swap_lines.append(
+                f"- {sw.get('at') or ''}: {sw.get('role')} {sw.get('from')} -> {sw.get('to')}（{sw.get('reason')}）"
+            )
+        failure_sections = [
+            f"# Failure Summary ({resolved_task_id})",
+            "",
+            f"- updatedAt: {now_ts}",
+            f"- currentAttempt: {norm_id}",
+            f"- status: {cur_state}",
+            "",
+            "## 失败事实",
+            *fail_lines,
+        ]
+        if swap_lines:
+            failure_sections += ["", "## 自动换人记录", *swap_lines]
+        failure_sections += [
+            "",
+            "## 证据索引",
+            f"- checkpoint: attempts/{norm_id}/checkpoint.json",
+            "- run.log",
+            "- events.jsonl",
+            "- review.json",
+            "- executor/",
+            "",
+        ]
+        failure_md = "\n".join(failure_sections)
+
+    ctx_dir = d / "context"
+    ctx_dir.mkdir(parents=True, exist_ok=True)
+    handoff_path = ctx_dir / "handoff.md"
+    progress_path = ctx_dir / "progress.md"
+    failure_path = ctx_dir / "failure_summary.md"
+    atomic_write_text(handoff_path, handoff_md)
+    atomic_write_text(progress_path, progress_md)
+    atomic_write_text(failure_path, failure_md)
+    return {
+        "handoff": str(handoff_path),
+        "progress": str(progress_path),
+        "failure_summary": str(failure_path),
+    }

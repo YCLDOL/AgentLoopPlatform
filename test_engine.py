@@ -1610,6 +1610,140 @@ def main():
               and audit_after["verifiedArtifacts"]["exists"] == 1
               and audit_before_raw == audit_after_raw)
 
+        # ── 19. v2.4: 上下文瘦身 + 交接摘要 + prompt 长度护栏 ───────────────
+        # 19.1 默认配置含 maxPromptChars=24000，旧 config 合并自动补齐
+        merged_v24 = engine.merge_config_defaults({"settings": {"maxRounds": 3}})
+        check("默认配置与旧 config 合并包含 settings.maxPromptChars=24000",
+              engine.DEFAULT_CONFIG["settings"]["maxPromptChars"] == 24000
+              and merged_v24["settings"]["maxPromptChars"] == 24000)
+
+        # 19.2 多轮返工：context 三文件生成 + handoff 结构齐全 + 第二轮 prompt 不含历史 stdout 全文
+        sup_v24_sentinel = "HISTORICAL_STDOUT_FULL_BODY_NEVER_INJECT_INTO_NEXT_PROMPT_99887766"
+        sup_v24 = fake_employee(
+            tmp, "sup-v24",
+            "import json, pathlib\n"
+            "cwd = pathlib.Path.cwd()\n"
+            "round_file = cwd / '.sup_round'\n"
+            "rnum = int(round_file.read_text(encoding='utf-8')) + 1 if round_file.exists() else 1\n"
+            "round_file.write_text(str(rnum), encoding='utf-8')\n"
+            "if rnum == 2:\n"
+            "  prompt_txt = (cwd / 'supervisor-prompt.txt').read_text(encoding='utf-8')\n"
+            "  (cwd / 'round2-prompt-snapshot.txt').write_text(prompt_txt, encoding='utf-8')\n"
+            "att_id = f'attempt_{rnum:03d}'\n"
+            "(cwd / 'artifact_v24.txt').write_text(f'v24-content-round-{rnum}', encoding='utf-8')\n"
+            "(cwd / 'executor').mkdir(exist_ok=True)\n"
+            "(cwd / 'executor' / f'report-{att_id}-1.json').write_text(json.dumps({\n"
+            "  'schema': 1, 'type': 'executor_reported', 'attemptId': att_id, 'seq': 1,\n"
+            "  'status': 'done', 'summary': f'round {rnum} done',\n"
+            "  'claimedArtifacts': [{'path': 'artifact_v24.txt', 'description': 'v24 artifact'}],\n"
+            "  'reportedAt': '2026-12-15T11:00:00Z'\n"
+            "}), encoding='utf-8')\n"
+            f"print('PASS\\n{sup_v24_sentinel}\\n' + 'X' * 800)\n",
+        )
+        rev_v24 = fake_employee(
+            tmp, "rev-v24",
+            "import json, pathlib\n"
+            "cwd = pathlib.Path.cwd()\n"
+            "rf = cwd / '.rev_round'\n"
+            "n = int(rf.read_text(encoding='utf-8')) + 1 if rf.exists() else 1\n"
+            "rf.write_text(str(n), encoding='utf-8')\n"
+            "if n == 1:\n"
+            "  (cwd / 'review.json').write_text(json.dumps({\n"
+            "    'schema': 1, 'attemptId': 'attempt_001', 'verdict': 'NEEDS_REVISION',\n"
+            "    'findings': ['请补全 artifact_v24.txt 的第二轮修订']\n"
+            "  }, ensure_ascii=False), encoding='utf-8')\n"
+            "  print('NEEDS_REVISION')\n"
+            "else:\n"
+            "  (cwd / 'review.json').write_text(json.dumps({\n"
+            "    'schema': 1, 'attemptId': 'attempt_002', 'verdict': 'PASS', 'findings': []\n"
+            "  }, ensure_ascii=False), encoding='utf-8')\n"
+            "  print('PASS')\n",
+        )
+        v24_cfg, v24_path = make_cfg(tmp, [manual, exec_fake, sup_v24, rev_v24], "sup-v24", [])
+        v24_cfg["roles"]["reviewer"] = {"employeeId": "rev-v24", "fallback": []}
+        v24_cfg["settings"]["reviewMaxRounds"] = 2
+        v24_task = engine.create_task(
+            v24_cfg, "v24上下文测试", "目标：生成并修订 artifact_v24.txt", "验收：artifact_v24.txt 存在且通过复核", v24_path
+        )
+        v24_dir = engine.task_dir(v24_cfg, v24_task["id"], v24_path)
+        v24_res = engine.run_task(v24_cfg, v24_task["id"], v24_path, heartbeat_interval=0)
+
+        handoff_file = v24_dir / "context" / "handoff.md"
+        progress_file = v24_dir / "context" / "progress.md"
+        failure_file = v24_dir / "context" / "failure_summary.md"
+        check("attempt 结束生成 context/handoff.md、progress.md、failure_summary.md 三文件",
+              v24_res["status"] == "completed"
+              and handoff_file.is_file()
+              and progress_file.is_file()
+              and failure_file.is_file())
+
+        handoff_txt = handoff_file.read_text(encoding="utf-8")
+        art_sha8 = engine._sha256_file(v24_dir / "artifact_v24.txt")[:8]
+        check("handoff.md 固定五段结构齐全且含已验证产物路径与哈希前8位",
+              all(h in handoff_txt for h in (
+                  "## 已完成", "## 已验证产物", "## 未完成", "## 失败原因", "## 下一轮注意"
+              ))
+              and "artifact_v24.txt" in handoff_txt
+              and art_sha8 in handoff_txt)
+
+        r2_prompt = (v24_dir / "round2-prompt-snapshot.txt").read_text(encoding="utf-8")
+        check("第二轮监工 prompt 含 brief/acceptance/handoff/findings/路径清单 且不含历史 stdout 全文",
+              "目标：生成并修订 artifact_v24.txt" in r2_prompt
+              and "验收：artifact_v24.txt 存在且通过复核" in r2_prompt
+              and "BEGIN context/handoff.md" in r2_prompt
+              and "请补全 artifact_v24.txt 的第二轮修订" in r2_prompt
+              and "BEGIN REFERENCE PATHS" in r2_prompt
+              and sup_v24_sentinel not in r2_prompt)
+
+        # 19.3 监工 prompt 长度护栏：超限时优先截断 handoff 并标注 [truncated, see ...]，保 brief/acceptance/当前问题完整
+        trunc_dir = Path(tmp) / "trunc_sup_task"
+        trunc_dir.mkdir(exist_ok=True)
+        (trunc_dir / "context").mkdir(exist_ok=True)
+        brief_unique = "BRIEF_MUST_STAY_COMPLETE_12345"
+        acc_unique = "ACCEPTANCE_MUST_STAY_COMPLETE_67890"
+        finding_unique = "CURRENT_FINDING_MUST_STAY_COMPLETE_ABCDE"
+        (trunc_dir / "brief.md").write_text(brief_unique, encoding="utf-8")
+        (trunc_dir / "acceptance.md").write_text(acc_unique, encoding="utf-8")
+        (trunc_dir / "context" / "handoff.md").write_text(
+            "# Handoff\n" + ("H" * 10000), encoding="utf-8"
+        )
+        trunc_cfg = json.loads(json.dumps(v24_cfg))
+        trunc_cfg["settings"]["maxPromptChars"] = 4500
+        trunc_prompt = engine.build_supervisor_prompt(
+            str(trunc_dir), exec_fake, 2, trunc_cfg,
+            attempt_id="attempt_002", review_findings=[finding_unique],
+        )
+        check("监工 prompt 超限截断优先截 handoff 且完整保留 brief/acceptance/当前问题",
+              len(trunc_prompt) <= 4500
+              and "[truncated, see context/handoff.md]" in trunc_prompt
+              and brief_unique in trunc_prompt
+              and acc_unique in trunc_prompt
+              and finding_unique in trunc_prompt)
+
+        # 19.4 Reviewer prompt 长度护栏：超限时优先截断 verifiedArtifacts，保留 brief/acceptance 完整
+        rev_trunc_dir = Path(tmp) / "trunc_rev_task"
+        rev_trunc_dir.mkdir(exist_ok=True)
+        (rev_trunc_dir / "executor").mkdir(exist_ok=True)
+        (rev_trunc_dir / "brief.md").write_text(brief_unique, encoding="utf-8")
+        (rev_trunc_dir / "acceptance.md").write_text(acc_unique, encoding="utf-8")
+        big_artifacts = [{"path": f"file_{idx:03d}.txt", "description": "big"} for idx in range(80)]
+        (rev_trunc_dir / "executor" / "report-attempt_001-1.json").write_text(json.dumps({
+            "schema": 1, "type": "executor_reported", "attemptId": "attempt_001", "seq": 1,
+            "status": "done", "summary": "many files", "claimedArtifacts": big_artifacts,
+            "reportedAt": "2026-12-15T11:05:00Z",
+        }), encoding="utf-8")
+        rev_trunc_cfg = json.loads(json.dumps(v24_cfg))
+        rev_trunc_cfg["settings"]["maxPromptChars"] = 3000
+        rev_trunc_prompt = engine.build_reviewer_prompt(
+            str(rev_trunc_dir), attempt_id="attempt_001", cfg=rev_trunc_cfg
+        )
+        check("Reviewer prompt 超限截断优先截 verifiedArtifacts 且完整保留 brief/acceptance",
+              len(rev_trunc_prompt) <= 3000
+              and "[truncated, see executor/]" in rev_trunc_prompt
+              and brief_unique in rev_trunc_prompt
+              and acc_unique in rev_trunc_prompt
+              and sup_v24_sentinel not in rev_trunc_prompt)
+
     check("fill_template prompt quoted", ('"$env:AGENT_LOOP_PROMPT"' in engine.fill_template("agy -p {prompt}", {"model":"","effort":""})) if engine.IS_WIN else True)
     failed = [n for n, ok in PASSED if not ok]
     print(f"\n{len(PASSED) - len(failed)}/{len(PASSED)} 通过")
