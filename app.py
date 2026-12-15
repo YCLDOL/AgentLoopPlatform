@@ -53,7 +53,7 @@ class FPrimaryButton(PrimaryPushButton if FLUENT else QPushButton):
         if FLUENT:
             self.setStyleSheet(
                 f"PrimaryPushButton {{ background: {ACCENT_STRONG}; color: #FFFFFF; "
-                f"border: 1px solid {ACCENT_STRONG}; border-radius: 6px; "
+                f"border: 1px solid {ACCENT_STRONG}; border-radius: 10px; "
                 "font-weight: bold; padding: 7px 16px; }"
                 f"PrimaryPushButton:hover {{ background: {ACCENT_HOVER}; "
                 f"border-color: {ACCENT}; }}"
@@ -90,7 +90,7 @@ class FLineEdit(LineEdit if FLUENT else QLineEdit):
             # 锁定午夜蓝输入面与降饱和焦点边，避免 Fluent 主题提亮。
             self.setStyleSheet(
                 f"LineEdit {{ background: {SURFACE}; color: {TEXT}; "
-                f"border: 1px solid {BORDER}; border-radius: 6px; "
+                f"border: 1px solid {BORDER}; border-radius: 10px; "
                 "padding: 5px 8px; }"
                 f"LineEdit:hover {{ border-color: {BORDER_STRONG}; }}"
                 f"LineEdit:focus {{ border: 1px solid {ACCENT}; }}")
@@ -106,7 +106,7 @@ class FTextEdit(TextEdit if FLUENT else QTextEdit):
         if FLUENT:
             self.setStyleSheet(
                 f"TextEdit {{ background: {SURFACE}; color: {TEXT}; "
-                f"border: 1px solid {BORDER}; border-radius: 6px; "
+                f"border: 1px solid {BORDER}; border-radius: 10px; "
                 "padding: 5px 8px; }"
                 f"TextEdit:hover {{ border-color: {BORDER_STRONG}; }}"
                 f"TextEdit:focus {{ border: 1px solid {ACCENT}; }}")
@@ -225,6 +225,14 @@ WARN_BORDER = "#8A6526"
 BLOCK_SURFACE = "#28151B"    # 阻塞警示暗底：RED_TEXT 对比度 7.1:1
 BLOCK_BORDER = "#9B3333"
 GRAY = "#7C8DA6"
+# 苹果式圆角层级（连续圆角感 = 大半径 + 内边距配合，内外半径差≈间距）：
+# 外层卡片/面板 16，横幅/菜单 14，内层区域 12，
+# 按钮/输入/列表项 10，pill/进度条全圆。全局只用这五档。
+RADIUS_OUTER = 16
+RADIUS_BANNER = 14
+RADIUS_INNER = 12
+RADIUS_CONTROL = 10
+RADIUS_PILL = 999
 # 字阶（dashboard 密度 8）：标题 15-16 / 正文 13 / 次要 12 / 微标签 11。
 # 标题、数字、状态标签走等宽字体；正文走无衬线，中文回退微软雅黑 UI。
 BODY_FAMILIES = ["IBM Plex Sans", "Microsoft YaHei UI", "Segoe UI", "sans-serif"]
@@ -269,6 +277,35 @@ ROLE_COLORS = {"系统": TEXT_DIM, "规划": INFO_TEXT, "监工": PURPLE_TEXT,
 # ---- 四工位视图（Batch 2 UI）----
 STATIONS = [("planner", "规划", INFO_TEXT), ("supervisor", "监工", PURPLE_TEXT),
             ("executor", "执行", GREEN_TEXT), ("reviewer", "审查", CYAN_TEXT)]
+
+# 状态 pill：语义色深底 + 亮字（ui-ux-pro-max: 不只靠颜色，文字本身也表意；
+# 深底为语义色低明度染色，亮字对比度均 >= 4.5:1）
+PILL_STYLES = {
+    "green": (GREEN_TEXT, "#14301F", "#256B45"),
+    "amber": (AMBER_TEXT, "#33270F", "#8A6526"),
+    "red": (RED_TEXT, "#3A1A1A", "#8C3A36"),
+    "blue": (INFO_TEXT, "#1B2A3F", "#35506E"),
+    "gray": (TEXT_DIM, "#232B3D", "#3A465E"),
+}
+
+
+def _pill_kind(state_text):
+    t = str(state_text or "")
+    if any(k in t for k in ("PASS", "已汇报", "已规划", "已完成")):
+        return "green"
+    if any(k in t for k in ("运行中", "执行中", "审查中", "待审批", "已中断", "已派发")):
+        return "amber"
+    if any(k in t for k in ("FAIL", "阻塞", "拒绝", "出错", "NEEDS_REVISION")):
+        return "red"
+    if t in ("", "—", "待运行"):
+        return "gray"
+    return "blue"
+
+
+def _pill_stylesheet(state_text):
+    fg, bg, border = PILL_STYLES[_pill_kind(state_text)]
+    return (f"color: {fg}; background: {bg}; border: 1px solid {border};"
+            " border-radius: 999px; padding: 2px 10px;")
 
 
 def _station_for_event(ev):
@@ -362,7 +399,7 @@ QLabel#pageTitle {{ color: {TEXT}; font-family: {FONT_MONO}; font-size: 15px;
 QLabel#roleName {{ color: {TEXT_DIM}; font-family: {FONT_MONO}; font-size: 11px;
     font-weight: bold; background: transparent; }}
 QLabel#roleChip {{ color: {TEXT}; background: {hover}; border: 1px solid {border};
-    border-radius: 4px; padding: 2px 5px; font-family: {FONT_MONO};
+    border-radius: 999px; padding: 2px 8px; font-family: {FONT_MONO};
     font-size: 11px; font-weight: bold; }}
 QLabel#dim {{ color: {TEXT_DIM}; font-size: 12px; background: transparent; }}
 /* 普通 QLabel 必须显式给浅色：.QWidget 精确类选择器不匹配子类，
@@ -370,14 +407,14 @@ QLabel#dim {{ color: {TEXT_DIM}; font-size: 12px; background: transparent; }}
    优先级高于应用级，不会被这里污染。 */
 QLabel {{ color: {TEXT}; background: transparent; }}
 .QPushButton {{ background: {card}; color: {TEXT}; border: 1px solid {border};
-    border-radius: 6px; padding: 6px 12px; }}
+    border-radius: 10px; padding: 6px 12px; }}
 .QPushButton:hover {{ background: {hover}; border-color: {BORDER_STRONG}; }}
 .QPushButton:pressed {{ background: {SECONDARY}; }}
 .QPushButton:focus {{ border: 1px solid {ACCENT}; outline: none; }}
 .QPushButton:disabled {{ color: {GRAY}; background: {card}; }}
 QPushButton#newTask, QPushButton#runBtn {{ background: {ACCENT_STRONG};
     color: #FFFFFF; font-weight: bold; border: 1px solid {ACCENT_STRONG};
-    border-radius: 6px; padding: 8px 16px; }}
+    border-radius: 10px; padding: 8px 16px; }}
 QPushButton#newTask {{ text-align: left; padding: 9px 12px; }}
 QPushButton#newTask:hover, QPushButton#runBtn:hover {{
     background: {ACCENT_HOVER}; border-color: {ACCENT}; }}
@@ -387,49 +424,49 @@ QPushButton#newTask:focus, QPushButton#runBtn:focus {{
     border: 1px solid {GREEN_TEXT}; }}
 QPushButton#runBtn:disabled {{ background: {SECONDARY}; color: {TEXT_DIM};
     border-color: {border}; }}
-.QPushButton#settingsBtn {{ text-align: left; padding: 8px 12px; border-radius: 6px; }}
+.QPushButton#settingsBtn {{ text-align: left; padding: 8px 12px; border-radius: 10px; }}
 .QListWidget {{ border: none; outline: none; background: transparent; color: {TEXT}; }}
 .QListWidget::item {{ border: 1px solid transparent; border-left: 3px solid transparent;
-    border-radius: 6px; padding: 4px 6px; }}
+    border-radius: 10px; padding: 4px 6px; }}
 .QListWidget::item:hover {{ background: {hover}; }}
 .QListWidget::item:selected {{ background: {MUTED}; color: {TEXT};
     border: 1px solid {border}; border-left: 3px solid {ACCENT}; }}
-.QListWidget:focus {{ border: 1px solid {ACCENT}; border-radius: 6px; }}
-.QListWidget#settingsNav {{ background: {sidebar_bg}; border-radius: 8px;
+.QListWidget:focus {{ border: 1px solid {ACCENT}; border-radius: 10px; }}
+.QListWidget#settingsNav {{ background: {sidebar_bg}; border-radius: 16px;
     border: 1px solid {border}; padding: 4px; }}
 .QListWidget#settingsNav::item {{ padding: 7px 9px; }}
 .QComboBox {{ background: {card}; color: {TEXT}; border: 1px solid {border};
-    border-radius: 6px; padding: 5px 10px; min-height: 20px; }}
+    border-radius: 10px; padding: 5px 10px; min-height: 20px; }}
 .QComboBox:hover {{ background: {hover}; border-color: {BORDER_STRONG}; }}
 .QComboBox:focus {{ border: 1px solid {ACCENT}; }}
 .QComboBox::drop-down {{ border: none; width: 18px; }}
 .QComboBox QAbstractItemView {{ background: {popup_bg}; color: {TEXT};
-    border: 1px solid {border}; border-radius: 6px; outline: none;
+    border: 1px solid {border}; border-radius: 12px; outline: none;
     selection-background-color: {MUTED}; selection-color: {TEXT}; }}
 .QLineEdit, .QTextEdit {{ background: transparent; color: {TEXT}; border: none; }}
 /* 填写框兜底可见性：Fluent 版自带深色面，应用级规则补齐边框/焦点；
    回退版靠这里拿到深色面 + 1px 边框。设置页的框必须一眼能看见。 */
 FLineEdit, FTextEdit {{ background: {card}; color: {TEXT};
-    border: 1px solid {border}; border-radius: 6px; padding: 5px 8px;
+    border: 1px solid {border}; border-radius: 10px; padding: 5px 8px;
     min-height: 31px; selection-background-color: {SECONDARY}; }}
 FLineEdit:hover, FTextEdit:hover {{ border-color: {BORDER_STRONG}; }}
-FLineEdit:focus, FTextEdit:focus {{ border: 1px solid {ACCENT}; }}
+FLineEdit:focus, FTextEdit:focus {{ border: 1px solid {ACCENT}; background: {hover}; }}
 QSpinBox {{ background: {card}; color: {TEXT}; border: 1px solid {border};
-    border-radius: 6px; padding: 6px 8px; min-height: 24px;
+    border-radius: 10px; padding: 6px 8px; min-height: 24px;
     selection-background-color: {SECONDARY}; }}
 QSpinBox:hover {{ border-color: {BORDER_STRONG}; }}
 QSpinBox:focus {{ border: 1px solid {ACCENT}; }}
 QSpinBox::up-button, QSpinBox::down-button {{ background: {hover};
     border-left: 1px solid {border}; width: 18px; }}
-QSpinBox::up-button {{ border-top-right-radius: 6px; }}
-QSpinBox::down-button {{ border-bottom-right-radius: 6px; }}
+QSpinBox::up-button {{ border-top-right-radius: 10px; }}
+QSpinBox::down-button {{ border-bottom-right-radius: 10px; }}
 QFrame#composer, CardWidget#composer {{ background: {composer_bg};
-    border: 1px solid {BORDER_STRONG}; border-radius: 10px; }}
+    border: 1px solid {border}; border-radius: 16px; }}
 QFrame#card, CardWidget#card {{ background: {card}; border: 1px solid {border};
-    border-radius: 8px; }}
+    border-radius: 16px; }}
 .QTabWidget::pane {{ border: none; background: transparent; }}
 .QTabBar::tab {{ background: transparent; color: {TEXT_DIM}; padding: 4px 12px;
-    border: none; border-radius: 6px; }}
+    border: none; border-radius: 10px; }}
 .QTabBar::tab:hover {{ color: {TEXT}; background: {hover}; }}
 .QTabBar::tab:selected {{ background: {MUTED}; color: {TEXT};
     border-bottom: 2px solid {ACCENT}; }}
@@ -438,35 +475,35 @@ QFrame#msg {{ background: transparent; border: none; }}
 /* 类型选择器匹配 Fluent ScrollArea 子类；只作用于滚动区本身，
    不像控件级无选择器样式表那样级联抹掉子控件背景/边框。 */
 QScrollArea {{ border: none; background: transparent; }}
-QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px; }}
-QScrollBar::handle:vertical {{ background: {SECONDARY}; border-radius: 4px;
+QScrollBar:vertical {{ background: transparent; width: 6px; margin: 2px; }}
+QScrollBar::handle:vertical {{ background: {BORDER_STRONG}; border-radius: 3px;
     min-height: 28px; }}
-QScrollBar::handle:vertical:hover {{ background: {BORDER_STRONG}; }}
-QScrollBar:horizontal {{ background: transparent; height: 8px; margin: 2px; }}
-QScrollBar::handle:horizontal {{ background: {SECONDARY}; border-radius: 4px;
+QScrollBar::handle:vertical:hover {{ background: {GRAY}; }}
+QScrollBar:horizontal {{ background: transparent; height: 6px; margin: 2px; }}
+QScrollBar::handle:horizontal {{ background: {BORDER_STRONG}; border-radius: 3px;
     min-width: 28px; }}
-QScrollBar::handle:horizontal:hover {{ background: {BORDER_STRONG}; }}
+QScrollBar::handle:horizontal:hover {{ background: {GRAY}; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 QDialog {{ background: {dialog_bg}; color: {TEXT}; }}
 QDialog .QLineEdit, QDialog QSpinBox {{ background: {card}; color: {TEXT};
-    border: 1px solid {border}; border-radius: 6px; padding: 5px 8px; }}
+    border: 1px solid {border}; border-radius: 10px; padding: 5px 8px; }}
 QDialog .QLineEdit:hover, QDialog QSpinBox:hover,
 QDialog .QTextEdit:hover {{ border-color: {BORDER_STRONG}; }}
 QDialog .QLineEdit:focus, QDialog QSpinBox:focus, QDialog .QTextEdit:focus {{
     border: 1px solid {ACCENT}; }}
 .QCheckBox:focus {{ color: {TEXT}; }}
 QDialog .QTextEdit {{ background: {card}; color: {TEXT};
-    border: 1px solid {border}; border-radius: 6px; }}
+    border: 1px solid {border}; border-radius: 10px; }}
 .QCheckBox {{ spacing: 6px; background: transparent; color: {TEXT}; }}
 .QMenu {{ background: {popup_bg}; color: {TEXT}; border: 1px solid {border};
-    border-radius: 8px; padding: 4px; }}
-.QMenu::item {{ padding: 6px 22px; border-radius: 4px; }}
+    border-radius: 14px; padding: 6px; }}
+.QMenu::item {{ padding: 6px 22px; border-radius: 10px; }}
 .QMenu::item:selected {{ background: {MUTED}; color: {TEXT}; }}
 .QMenu::separator {{ height: 1px; background: {border}; margin: 4px 8px; }}
 QFrame#quotaPanel {{ background: {card}; border: 1px solid {border};
-    border-radius: 10px; }}
+    border-radius: 16px; }}
 QFrame#quotaCard, CardWidget#quotaCard {{ background: {inner_card};
-    border: 1px solid {border}; border-radius: 8px; }}
+    border: 1px solid {border}; border-radius: 12px; }}
 .QPushButton#quotaTitle {{ background: transparent; border: none; color: {TEXT};
     font-family: {FONT_MONO}; font-size: 14px; font-weight: bold;
     padding: 4px 2px; text-align: left; }}
@@ -474,42 +511,55 @@ QFrame#quotaCard, CardWidget#quotaCard {{ background: {inner_card};
     border: none; }}
 .QPushButton#quotaTitle:focus {{ border: 1px solid {ACCENT}; }}
 .QPushButton#quotaTab {{ background: transparent; border: 1px solid transparent;
-    color: {TEXT_DIM}; border-radius: 6px; padding: 5px 12px; }}
+    color: {TEXT_DIM}; border-radius: 10px; padding: 5px 12px; }}
 .QPushButton#quotaTab:hover {{ background: {hover}; color: {TEXT}; }}
 .QPushButton#quotaTab:checked {{ background: {MUTED}; color: {TEXT};
     border: 1px solid {border}; border-bottom: 2px solid {ACCENT}; }}
-.QPushButton#quotaSmallBtn {{ border-radius: 6px; padding: 5px 12px; font-size: 12px; }}
+.QPushButton#quotaSmallBtn {{ border-radius: 10px; padding: 5px 12px; font-size: 12px; }}
+QToolTip {{ background: {popup_bg}; color: {TEXT}; border: 1px solid {border};
+    border-radius: 10px; padding: 6px 10px; }}
 QFrame#statusStrip {{ background: {card}; border: 1px solid {border};
-    border-radius: 8px; }}
+    border-radius: 12px; }}
 QFrame#stationCard, CardWidget#stationCard {{ background: {card};
-    border: 1px solid {border}; border-radius: 8px; }}
+    border: 1px solid {border}; border-radius: 16px; }}
 QFrame#stationSummary {{ background: {inner_card}; border: 1px solid {border};
-    border-radius: 6px; }}
+    border-radius: 12px; }}
 QFrame#inboxCard, CardWidget#inboxCard {{ background: {card};
-    border: 1px solid {border}; border-radius: 8px; }}
+    border: 1px solid {border}; border-radius: 16px; }}
 QFrame#inboxItem {{ background: {inner_card}; border: 1px solid {border};
-    border-radius: 6px; }}
+    border-radius: 12px; }}
 QFrame#approvalBanner {{ background: {WARN_SURFACE}; border: 1px solid {WARN_BORDER};
-    border-left: 3px solid {AMBER}; border-radius: 8px; }}
+    border-left: 3px solid {AMBER}; border-radius: 14px; }}
 QFrame#blockedBanner {{ background: {BLOCK_SURFACE}; border: 1px solid {BLOCK_BORDER};
-    border-left: 3px solid {RED}; border-radius: 8px; }}
-QPushButton#dangerBtn {{ background: {DANGER_BG}; color: #FFFFFF; font-weight: bold;
-    border: 1px solid {DANGER_BORDER}; border-radius: 6px; padding: 6px 14px; }}
-QPushButton#dangerBtn:hover {{ background: {DANGER_HOVER}; border-color: {RED}; }}
-QPushButton#dangerBtn:pressed {{ background: {DANGER_PRESSED}; }}
-QPushButton#dangerBtn:disabled {{ background: {SECONDARY}; color: {TEXT_DIM};
+    border-left: 3px solid {RED}; border-radius: 14px; }}
+QPushButton#dangerBtn, PushButton#dangerBtn {{ background: {DANGER_BG}; color: #FFFFFF; font-weight: bold;
+    border: 1px solid {DANGER_BORDER}; border-radius: 10px; padding: 6px 14px; }}
+QPushButton#dangerBtn:hover, PushButton#dangerBtn:hover {{ background: {DANGER_HOVER}; border-color: {RED}; }}
+QPushButton#dangerBtn:pressed, PushButton#dangerBtn:pressed {{ background: {DANGER_PRESSED}; }}
+QPushButton#dangerBtn:focus, PushButton#dangerBtn:focus {{ border: 1px solid {RED_TEXT}; }}
+QPushButton#dangerBtn:disabled, PushButton#dangerBtn:disabled {{ background: {SECONDARY}; color: {TEXT_DIM};
     border-color: {border}; }}
-QPushButton#secondaryActionBtn {{ background: {inner_card}; color: {TEXT};
-    border: 1px solid {BORDER_STRONG}; border-radius: 6px; padding: 6px 14px;
+QPushButton#secondaryActionBtn, PushButton#secondaryActionBtn {{ background: {inner_card}; color: {TEXT};
+    border: 1px solid {border}; border-radius: 10px; padding: 6px 14px;
     font-weight: bold; }}
-QPushButton#secondaryActionBtn:hover {{ background: {hover}; border-color: {ACCENT}; }}
-QPushButton#secondaryActionBtn:pressed {{ background: {SECONDARY}; }}
-QPushButton#secondaryActionBtn:disabled {{ background: {card}; color: {TEXT_DIM};
+QPushButton#secondaryActionBtn:hover, PushButton#secondaryActionBtn:hover {{ background: {hover}; border-color: {ACCENT}; }}
+QPushButton#secondaryActionBtn:pressed, PushButton#secondaryActionBtn:pressed {{ background: {SECONDARY}; }}
+QPushButton#secondaryActionBtn:focus, PushButton#secondaryActionBtn:focus {{ border: 1px solid {ACCENT}; }}
+QPushButton#secondaryActionBtn:disabled, PushButton#secondaryActionBtn:disabled {{ background: {card}; color: {TEXT_DIM};
     border-color: {border}; }}
-QPushButton#viewTabBtn {{ background: transparent; border: 1px solid transparent;
-    color: {TEXT_DIM}; border-radius: 6px; padding: 5px 12px; font-weight: bold; }}
-QPushButton#viewTabBtn:hover {{ background: {hover}; color: {TEXT}; }}
-QPushButton#viewTabBtn:checked {{ background: {MUTED}; color: {TEXT};
+QPushButton#sendBtn, PushButton#sendBtn {{ background: {ACCENT_STRONG}; color: #FFFFFF;
+    border: 1px solid {ACCENT}; border-radius: 10px; padding: 6px 16px; font-weight: bold; }}
+QPushButton#sendBtn:hover, PushButton#sendBtn:hover {{ background: {ACCENT_HOVER}; }}
+QPushButton#sendBtn:pressed, PushButton#sendBtn:pressed {{ background: {ACCENT_PRESSED}; }}
+QPushButton#sendBtn:focus, PushButton#sendBtn:focus {{ border: 1px solid {GREEN_TEXT}; }}
+QPushButton#sendBtn:disabled, PushButton#sendBtn:disabled {{ background: {SECONDARY}; color: {TEXT_DIM};
+    border-color: {border}; }}
+QPushButton#viewTabBtn, PushButton#viewTabBtn {{ background: transparent; border: 1px solid transparent;
+    color: {TEXT_DIM}; border-radius: 10px; padding: 5px 14px; font-weight: bold; }}
+QPushButton#viewTabBtn:hover, PushButton#viewTabBtn:hover {{ background: {hover}; color: {TEXT}; }}
+QPushButton#viewTabBtn:pressed, PushButton#viewTabBtn:pressed {{ background: {SECONDARY}; }}
+QPushButton#viewTabBtn:focus, PushButton#viewTabBtn:focus {{ border: 1px solid {ACCENT}; }}
+QPushButton#viewTabBtn:checked, PushButton#viewTabBtn:checked {{ background: {MUTED}; color: {TEXT};
     border: 1px solid {border}; border-bottom: 2px solid {ACCENT}; }}
 """
 
@@ -931,7 +981,7 @@ class SettingsDialog(QDialog):
     def _page_roles(self):
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setSpacing(10)
+        lay.setSpacing(8)
         lay.addWidget(_section_title("工位与员工"))
         lay.addWidget(_dim_label("工位固定、员工可换：下拉即一键换人，旧员工自动进替补队列头部；"
                                  "监工登录/额度出错时自动切替补。顶部药丸下拉是监工/执行的快捷入口。"))
@@ -990,7 +1040,7 @@ class SettingsDialog(QDialog):
     def _page_archived(self):
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setSpacing(10)
+        lay.setSpacing(8)
         lay.addWidget(_section_title("已归档会话"))
         lay.addWidget(_dim_label("归档的会话不在左侧列表显示，可在这里恢复、打开查看或删除。"))
         self.archived_list = FListWidget()
@@ -1054,7 +1104,7 @@ class SettingsDialog(QDialog):
     def _page_mcp(self):
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setSpacing(10)
+        lay.setSpacing(8)
         lay.addWidget(_section_title("MCP 服务器"))
         lay.addWidget(_dim_label(
             "登记 MCP 服务器后，任务运行时平台会把启用的服务器写进任务目录的 mcp.json，"
@@ -1138,7 +1188,7 @@ class SettingsDialog(QDialog):
     def _page_connectors(self):
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setSpacing(10)
+        lay.setSpacing(8)
         lay.addWidget(_section_title("连接器"))
         lay.addWidget(_dim_label(
             "本地连接器登记表：记录外部工具/服务的检查命令并可一键测试。"
@@ -1241,7 +1291,7 @@ class SettingsDialog(QDialog):
     def _page_browser(self):
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setSpacing(10)
+        lay.setSpacing(8)
         lay.addWidget(_section_title("浏览器"))
         lay.addWidget(_dim_label("浏览器偏好会写进每次任务的监工提示词环境说明，"
                                  "员工需要打开网页时按这个来。"))
@@ -1304,7 +1354,7 @@ class SettingsDialog(QDialog):
     def _page_data(self):
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setSpacing(10)
+        lay.setSpacing(8)
         lay.addWidget(_section_title("数据管理"))
         self.data_stats_label = _dim_label("")
         lay.addWidget(self.data_stats_label)
@@ -1425,7 +1475,7 @@ class SettingsDialog(QDialog):
     def _page_safety(self):
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setSpacing(10)
+        lay.setSpacing(8)
         lay.addWidget(_section_title("安全与权限"))
         safety = self.cfg.get("safety") or {}
         self.s_forbid_delete = FSwitch("禁止员工删除文件（写进监工提示词安全规则）")
@@ -1457,7 +1507,7 @@ class SettingsDialog(QDialog):
     def _page_about(self):
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setSpacing(10)
+        lay.setSpacing(8)
         lay.addWidget(_section_title("关于"))
         lay.addWidget(QLabel(f"三 Agent 闭环平台 v{engine.APP_VERSION}"))
         lay.addWidget(_dim_label(
@@ -1747,7 +1797,7 @@ class QuotaPanel(QFrame):
         lay.setContentsMargins(12, 8, 12, 8)
         lay.setSpacing(8)
         head = QHBoxLayout()
-        head.setSpacing(6)
+        head.setSpacing(8)
         head.addWidget(dot_label(color))
         title = QLabel(ROLE_SHORT.get(emp_id, emp.get("name") or "执行员工"))
         title.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: 13px; font-weight: bold; background: transparent;")
@@ -1873,7 +1923,7 @@ class QuotaPanel(QFrame):
 
         for row_data in (data.get("models") or [])[:5]:
             row = QHBoxLayout()
-            row.setSpacing(10)
+            row.setSpacing(8)
             name = QLabel(row_data["name"])
             name.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: 12px; background: transparent;")
             name.setFixedWidth(190)
@@ -2121,7 +2171,7 @@ class MainWindow(QMainWindow):
 
         # 详情视图切换：工位视图（默认）/ 日志视图（原样保留）
         view_row = QHBoxLayout()
-        view_row.setSpacing(6)
+        view_row.setSpacing(8)
         self._view_btns = []
         for idx, label in enumerate(("工位视图", "日志视图")):
             btn = FButton(label)
@@ -2219,12 +2269,13 @@ class MainWindow(QMainWindow):
         frame = QFrame()
         frame.setObjectName("approvalBanner")
         lay = QHBoxLayout(frame)
-        lay.setContentsMargins(12, 8, 12, 8)
-        lay.setSpacing(8)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(16)
         self.approval_label = QLabel()
         self.approval_label.setWordWrap(True)
         self.approval_label.setStyleSheet(
-            f"color: {AMBER_TEXT}; font-size: 13px; background: transparent;")
+            f"color: {AMBER_TEXT}; font-size: 13px; font-weight: bold;"
+            " background: transparent;")
         lay.addWidget(self.approval_label, 1)
         self.approve_btn = FButton("批准并运行")
         self.approve_btn.setObjectName("secondaryActionBtn")
@@ -2246,7 +2297,8 @@ class MainWindow(QMainWindow):
         self.blocked_label = QLabel()
         self.blocked_label.setWordWrap(True)
         self.blocked_label.setStyleSheet(
-            f"color: {RED_TEXT}; font-size: 13px; background: transparent;")
+            f"color: {RED_TEXT}; font-size: 13px; font-weight: bold;"
+            " background: transparent;")
         lay.addWidget(self.blocked_label, 1)
         frame.setVisible(False)
         self.blocked_banner = frame
@@ -2257,38 +2309,43 @@ class MainWindow(QMainWindow):
         scroll.setWidgetResizable(True)
         holder = QWidget()
         lay = QVBoxLayout(holder)
-        lay.setContentsMargins(0, 4, 0, 4)
-        lay.setSpacing(10)
+        lay.setContentsMargins(0, 8, 0, 8)
+        lay.setSpacing(16)
         grid = QGridLayout()
-        grid.setSpacing(10)
+        grid.setSpacing(16)
         self._station_widgets = {}
         for i, (role, label, color) in enumerate(STATIONS):
             card = QFrame(); card.setObjectName("stationCard")
+            # 顶部 2px 身份色条：四卡一眼可分，克制不做渐变洗
+            card.setStyleSheet(
+                f"QFrame#stationCard {{ border-top: 2px solid {color}; }}")
             clay = QVBoxLayout(card)
-            clay.setContentsMargins(12, 10, 12, 10)
-            clay.setSpacing(6)
+            clay.setContentsMargins(16, 12, 16, 12)
+            clay.setSpacing(8)
             head = QHBoxLayout()
-            head.setSpacing(6)
+            head.setSpacing(8)
             head.addWidget(dot_label(color))
             title = QLabel(label)
-            title.setFont(mono_font(13, bold=True))
+            title.setFont(mono_font(14, bold=True))
             title.setStyleSheet(f"color: {color}; background: transparent;")
             head.addWidget(title)
             emp = QLabel("—")
             emp.setObjectName("dim")
+            emp.setFont(body_font(12))
             head.addWidget(emp, 1)
             state = QLabel("—")
             state.setFont(mono_font(11, bold=True))
-            state.setStyleSheet(f"color: {TEXT_DIM}; background: transparent;")
+            state.setStyleSheet(_pill_stylesheet("—"))
+            state.setAlignment(Qt.AlignCenter)
             head.addWidget(state)
             clay.addLayout(head)
             summary = QFrame()
             summary.setObjectName("stationSummary")
             slay = QVBoxLayout(summary)
-            slay.setContentsMargins(8, 6, 8, 6)
+            slay.setContentsMargins(12, 8, 12, 8)
             events = QLabel("暂无事件")
             events.setWordWrap(True)
-            events.setFont(mono_font(11))
+            events.setFont(mono_font(12))
             events.setStyleSheet(f"color: {TEXT_DIM}; background: transparent;")
             events.setTextInteractionFlags(Qt.TextSelectableByMouse)
             events.setMinimumHeight(96)
@@ -2297,7 +2354,9 @@ class MainWindow(QMainWindow):
             clay.addWidget(summary, 1)
             concl = QLabel("最近结论 —")
             concl.setWordWrap(True)
-            concl.setStyleSheet(f"color: {TEXT}; font-size: 12px; background: transparent;")
+            concl.setStyleSheet(
+                f"color: {TEXT}; font-size: 13px; font-weight: bold;"
+                " background: transparent;")
             clay.addWidget(concl)
             self._station_widgets[role] = {
                 "employee": emp, "state": state, "events": events, "conclusion": concl}
@@ -2306,10 +2365,10 @@ class MainWindow(QMainWindow):
         # 留言卡
         inbox = QFrame(); inbox.setObjectName("inboxCard")
         ilay = QVBoxLayout(inbox)
-        ilay.setContentsMargins(12, 10, 12, 10)
+        ilay.setContentsMargins(16, 12, 16, 12)
         ilay.setSpacing(8)
         ititle = QLabel("给监工留言（下一轮 attempt 消费）")
-        ititle.setFont(mono_font(12, bold=True))
+        ititle.setFont(mono_font(13, bold=True))
         ititle.setStyleSheet(f"color: {AMBER_TEXT}; background: transparent;")
         ilay.addWidget(ititle)
         self.inbox_list_label = QLabel("暂无留言")
@@ -2324,7 +2383,7 @@ class MainWindow(QMainWindow):
         self.inbox_edit.returnPressed.connect(self._send_inbox_message)
         row.addWidget(self.inbox_edit, 1)
         self.inbox_send_btn = FButton("发送留言")
-        self.inbox_send_btn.setObjectName("secondaryActionBtn")
+        self.inbox_send_btn.setObjectName("sendBtn")
         self.inbox_send_btn.clicked.connect(self._send_inbox_message)
         row.addWidget(self.inbox_send_btn)
         ilay.addLayout(row)
@@ -2382,7 +2441,8 @@ class MainWindow(QMainWindow):
         if not task_id:
             for w in self._station_widgets.values():
                 w["employee"].setText("—"); w["state"].setText("—")
-                w["events"].setText("暂无事件"); w["conclusion"].setText("最近结论 —")
+                w["state"].setStyleSheet(_pill_stylesheet("—"))
+                w["events"].setText("暂无事件 · 选中任务后显示工位动态"); w["conclusion"].setText("最近结论 —")
             self.inbox_list_label.setText("选中任务后可留言")
             self.inbox_edit.setEnabled(False); self.inbox_send_btn.setEnabled(False)
             self.approval_banner.setVisible(False); self.blocked_banner.setVisible(False)
@@ -2411,13 +2471,26 @@ class MainWindow(QMainWindow):
             w = self._station_widgets[role]
             evs = grouped[role]
             w["employee"].setText(self._employee_display(role, status))
-            w["state"].setText(self._station_state(role, status, evs))
+            state_text = self._station_state(role, status, evs)
+            w["state"].setText(state_text)
+            w["state"].setStyleSheet(_pill_stylesheet(state_text))
             lines = []
             for ev in evs[-8:]:
                 ts = str(ev.get("timestamp") or "")[11:19]
                 summ = _event_summary(ev)
-                lines.append(f"{ts} {ev.get('type')}" + (f"  {summ}" if summ else ""))
-            w["events"].setText("\n".join(lines) if lines else "暂无事件")
+                lines.append(
+                    f'<span style="color:{GRAY}">{ts}</span> '
+                    f'<span style="color:{TEXT}">{ev.get("type")}</span>'
+                    + (f' <span style="color:{TEXT_DIM}">{summ}</span>' if summ else ""))
+            empty_hint = {
+                "planner": "暂无事件 · 派活单与审批记录会出现在这里",
+                "supervisor": "暂无事件 · 任务运行后显示派发与判定",
+                "executor": "暂无事件 · 执行者派发/汇报会出现在这里",
+                "reviewer": "暂无事件 · 监工 PASS 后显示审查结论",
+            }[role]
+            w["events"].setText(
+                '<p style="line-height:150%">' + "<br/>".join(lines) + "</p>"
+                if lines else empty_hint)
             if evs:
                 last = evs[-1]
                 summ = _event_summary(last)
@@ -2442,7 +2515,7 @@ class MainWindow(QMainWindow):
         except Exception:
             msgs = []
         if not msgs:
-            self.inbox_list_label.setText("暂无留言")
+            self.inbox_list_label.setText("暂无留言 · 在下方输入，下一轮监工自动收到")
             return
         lines = []
         for m in msgs[-10:]:
