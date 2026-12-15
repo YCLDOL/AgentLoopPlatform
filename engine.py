@@ -544,7 +544,7 @@ def fill_template(template, employee):
     cmd = _RE_MODEL_FLAG.sub(f"--model {model}" if model else "", cmd)
     cmd = _RE_EFFORT_FLAG.sub(f"--effort {effort}" if effort else "", cmd)
     cmd = cmd.replace("{model}", model).replace("{effort}", effort)
-    cmd = cmd.replace("{prompt}", "$env:AGENT_LOOP_PROMPT" if IS_WIN else '"$AGENT_LOOP_PROMPT"')
+    cmd = cmd.replace("{prompt}", '"$env:AGENT_LOOP_PROMPT"' if IS_WIN else '"$AGENT_LOOP_PROMPT"')
     cmd = cmd.replace("{cwd}", "$env:AGENT_LOOP_CWD" if IS_WIN else '"$AGENT_LOOP_CWD"')
     cmd = cmd.replace("{promptFile}", employee.get("stdinFile") or "executor-prompt.txt")
     return _RE_MULTI_SPACE.sub(" ", cmd).strip()

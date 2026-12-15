@@ -1180,6 +1180,7 @@ def main():
               and ng_audit["riskLevel"] == "high"
               and ng_audit["approvalStatus"] == "skipped")
 
+    check("fill_template prompt quoted", ('"$env:AGENT_LOOP_PROMPT"' in engine.fill_template("agy -p {prompt}", {"model":"","effort":""})) if engine.IS_WIN else True)
     failed = [n for n, ok in PASSED if not ok]
     print(f"\n{len(PASSED) - len(failed)}/{len(PASSED)} 通过")
     sys.exit(1 if failed else 0)
