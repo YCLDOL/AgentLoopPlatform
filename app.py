@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 import json
 import os
+import re
 from pathlib import Path
 import sys
 
@@ -75,11 +76,11 @@ class FButton(PushButton if FLUENT else QPushButton):
                 f"{{ background: {MUTED}; color: {TEXT}; border: 1px solid {BORDER}; "
                 f"border-bottom: 2px solid {ACCENT}; }}"
                 "PushButton#quotaTitle { background: transparent; border: none; "
-                f"color: {TEXT}; font-family: {FONT_MONO}; font-size: 14px; "
+                f"color: {TEXT}; font-family: {FONT_MONO}; font-size: {scaled_font_px(14)}px; "
                 "font-weight: bold; padding: 4px 2px; text-align: left; }"
                 f"PushButton#quotaTitle:hover {{ background: transparent; "
                 f"color: {GREEN_TEXT}; border: none; }}"
-                "PushButton#quotaSmallBtn { padding: 5px 12px; font-size: 12px; }")
+                f"PushButton#quotaSmallBtn {{ padding: 5px 12px; font-size: {scaled_font_px(12)}px; }}")
 
 
 class FPrimaryButton(PrimaryPushButton if FLUENT else QPushButton):
@@ -508,6 +509,36 @@ COMMON_MONO_FONTS = ["JetBrains Mono", "Cascadia Code", "Cascadia Mono",
                      "Consolas", "Source Code Pro", "Fira Code",
                      "Microsoft YaHei UI"]
 
+# 字体大小缩放：settings.fontScale，0.85–1.3，默认 1.0。
+# 全局字体、mono_font/body_font、QSS 与内联样式的 font-size 统一乘此比例，
+# 标题/正文/次级层级比例保持不变。
+FONT_SCALE = 1.0
+FONT_SCALE_OPTIONS = [(0.85, "85%"), (0.9, "90%"), (1.0, "100%（默认）"),
+                      (1.1, "110%"), (1.2, "120%"), (1.3, "130%")]
+
+
+def _valid_font_scale(value):
+    """config fontScale 容错：非法回退 1.0，越界钳制到 0.85–1.3。"""
+    try:
+        scale = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    return min(1.3, max(0.85, scale))
+
+
+def scaled_font_px(size):
+    """基准字号 × FONT_SCALE，四舍五入，下限 9px 保可读。"""
+    return max(9, round(size * FONT_SCALE))
+
+
+def scale_qss_font_sizes(qss):
+    """QSS 里写死的 font-size: NNpx 统一乘 FONT_SCALE。"""
+    if FONT_SCALE == 1.0:
+        return qss
+    return re.sub(r"font-size:\s*(\d+(?:\.\d+)?)px",
+                  lambda m: f"font-size: {scaled_font_px(float(m.group(1)))}px",
+                  qss)
+
 
 def installed_font_families():
     try:
@@ -528,9 +559,12 @@ def _valid_font(name, installed=None):
     return ""
 
 
-def apply_fonts(body_family="", mono_family=""):
-    """界面/等宽字体写入全局字体链；空或未安装 = 系统默认链。"""
-    global BODY_FAMILIES, MONO_FAMILIES, FONT, FONT_MONO
+def apply_fonts(body_family="", mono_family="", scale=None):
+    """界面/等宽字体写入全局字体链；空或未安装 = 系统默认链。
+    scale 非空时同步更新 FONT_SCALE（钳制 0.85–1.3）。"""
+    global BODY_FAMILIES, MONO_FAMILIES, FONT, FONT_MONO, FONT_SCALE
+    if scale is not None:
+        FONT_SCALE = _valid_font_scale(scale)
     installed = installed_font_families()
     body = _valid_font(body_family, installed)
     mono = _valid_font(mono_family, installed)
@@ -556,7 +590,7 @@ def apply_fonts(body_family="", mono_family=""):
 def body_font(pixel_size=13, bold=False):
     font = QFont()
     font.setFamilies(BODY_FAMILIES)
-    font.setPixelSize(pixel_size)
+    font.setPixelSize(scaled_font_px(pixel_size))
     font.setBold(bold)
     return font
 
@@ -565,7 +599,7 @@ def body_font(pixel_size=13, bold=False):
 def mono_font(pixel_size=12, bold=False, letter_spacing=0.0):
     font = QFont()
     font.setFamilies(MONO_FAMILIES)
-    font.setPixelSize(pixel_size)
+    font.setPixelSize(scaled_font_px(pixel_size))
     font.setBold(bold)
     if letter_spacing:
         font.setLetterSpacing(QFont.AbsoluteSpacing, letter_spacing)
@@ -676,7 +710,7 @@ def build_style(glass=True):
         highlight = BORDER_STRONG
         dialog_bg = BG_MAIN
         popup_bg = BG_CARD
-    return f"""
+    qss = f"""
 QMainWindow, .QWidget {{ background: {main_bg}; color: {TEXT};
     font-family: {FONT}; font-size: 13px; }}
 QFrame#sidebar {{ background: {sidebar_bg}; border: none;
@@ -878,6 +912,7 @@ QPushButton#viewTabBtn:focus, PushButton#viewTabBtn:focus {{ border: 1px solid {
 QPushButton#viewTabBtn:checked, PushButton#viewTabBtn:checked {{ background: {MUTED}; color: {TEXT};
     border: 1px solid {border}; border-bottom: 2px solid {ACCENT}; }}
 """
+    return scale_qss_font_sizes(qss)
 
 
 STYLE = build_style(True)
@@ -907,7 +942,7 @@ _BG_THREADS = set()
 
 def dot_label(color):
     lab = QLabel("●")
-    lab.setStyleSheet(f"color: {color}; font-size: 10px; background: transparent;")
+    lab.setStyleSheet(f"color: {color}; font-size: {scaled_font_px(10)}px; background: transparent;")
     lab.setFixedWidth(14)
     return lab
 
@@ -1253,6 +1288,18 @@ class SettingsDialog(QDialog):
                                       settings.get("monoFontFamily"))
         lay.addWidget(self.g_mono_font)
 
+        lay.addWidget(QLabel("字体大小"))
+        self.g_font_scale = FComboBox()
+        _cur_scale = _valid_font_scale(settings.get("fontScale", 1.0))
+        for _value, _label in FONT_SCALE_OPTIONS:
+            self.g_font_scale.addItem(_label, _value)
+            if abs(_value - _cur_scale) < 1e-9:
+                self.g_font_scale.setCurrentIndex(
+                    self.g_font_scale.count() - 1)
+        lay.addWidget(self.g_font_scale)
+        lay.addWidget(_dim_label("保存后全局字号即时按比例缩放（85%–130%）；"
+                                 "个别已有控件重启后完全一致。"))
+
         self.g_glass = FSwitch("液态玻璃效果（半透明层叠 + 高光描边）")
         self.g_glass.setChecked(settings.get("glassEffect") is True)
         self.g_glass.stateChanged.connect(self._on_glass_toggled)
@@ -1317,6 +1364,8 @@ class SettingsDialog(QDialog):
         settings["theme"] = self.g_theme.currentData() or "midnight"
         settings["fontFamily"] = self.g_font.currentData() or ""
         settings["monoFontFamily"] = self.g_mono_font.currentData() or ""
+        settings["fontScale"] = _valid_font_scale(
+            self.g_font_scale.currentData())
         for role, combo in (("supervisor", self.g_sup_effort),
                             ("executor", self.g_exec_effort)):
             emp = engine.get_employee(
@@ -1325,7 +1374,8 @@ class SettingsDialog(QDialog):
                 emp["effort"] = combo.currentData()
         engine.save_config(self.cfg)
         apply_theme(resolve_theme_name(self.cfg))
-        apply_fonts(settings.get("fontFamily"), settings.get("monoFontFamily"))
+        apply_fonts(settings.get("fontFamily"), settings.get("monoFontFamily"),
+                    settings.get("fontScale"))
         self.window._applied_glass = None
         self.window.apply_glass_effect()
         QMessageBox.information(
@@ -2156,13 +2206,13 @@ class QuotaPanel(QFrame):
         head.setSpacing(8)
         head.addWidget(dot_label(color))
         title = QLabel(ROLE_SHORT.get(emp_id, emp.get("name") or "执行员工"))
-        title.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: 13px; font-weight: bold; background: transparent;")
+        title.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: {scaled_font_px(13)}px; font-weight: bold; background: transparent;")
         head.addWidget(title)
         head.addStretch(1)
         state = QLabel(health_text)
         state_color = GREEN_TEXT if ok else (RED_TEXT if ok is False else TEXT_DIM)
         state.setStyleSheet(
-            f"color: {state_color}; font-family: {FONT_MONO}; font-size: 11px; "
+            f"color: {state_color}; font-family: {FONT_MONO}; font-size: {scaled_font_px(11)}px; "
             "font-weight: bold; background: transparent;")
         head.addWidget(state)
         lay.addLayout(head)
@@ -2170,7 +2220,7 @@ class QuotaPanel(QFrame):
         model.setObjectName("dim")
         lay.addWidget(model)
         note = QLabel("额度需在 WorkBuddy 内查看")
-        note.setStyleSheet(f"color: {TEXT_DIM}; font-size: 12px; background: transparent;")
+        note.setStyleSheet(f"color: {TEXT_DIM}; font-size: {scaled_font_px(12)}px; background: transparent;")
         lay.addWidget(note)
         lay.addStretch(1)
         return card
@@ -2181,7 +2231,7 @@ class QuotaPanel(QFrame):
         lay.setContentsMargins(12, 8, 12, 8)
         lay.setSpacing(8)
         title = QLabel(group.get("name") or "模型配额")
-        title.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: 13px; font-weight: bold; background: transparent;")
+        title.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: {scaled_font_px(13)}px; font-weight: bold; background: transparent;")
         lay.addWidget(title)
         labels = {"5h": "5 小时窗口", "weekly": "周配额"}
         for bucket in group.get("buckets") or []:
@@ -2194,7 +2244,7 @@ class QuotaPanel(QFrame):
             row.addStretch(1)
             pct = QLabel(f"{fraction * 100:.0f}%" if fraction >= 0.1
                          else f"{fraction * 100:.1f}%")
-            pct.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: 20px; font-weight: bold; background: transparent;")
+            pct.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: {scaled_font_px(20)}px; font-weight: bold; background: transparent;")
             row.addWidget(pct)
             countdown = _reset_countdown(bucket.get("resetTime"))
             if countdown:
@@ -2240,7 +2290,7 @@ class QuotaPanel(QFrame):
         lab.setObjectName("dim")
         lay.addWidget(lab)
         val = QLabel(str(value))
-        val.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: 20px; font-weight: bold; background: transparent;")
+        val.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: {scaled_font_px(20)}px; font-weight: bold; background: transparent;")
         val.setWordWrap(True)
         lay.addWidget(val)
         if sub:
@@ -2281,7 +2331,7 @@ class QuotaPanel(QFrame):
             row = QHBoxLayout()
             row.setSpacing(8)
             name = QLabel(row_data["name"])
-            name.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: 12px; background: transparent;")
+            name.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: {scaled_font_px(12)}px; background: transparent;")
             name.setFixedWidth(190)
             row.addWidget(name)
             detail = QLabel(
@@ -2292,7 +2342,7 @@ class QuotaPanel(QFrame):
             row.addWidget(detail)
             row.addStretch(1)
             share = QLabel(f"{row_data['share'] * 100:.1f}%")
-            share.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: 13px; font-weight: bold; background: transparent;")
+            share.setStyleSheet(f"color: {TEXT}; font-family: {FONT_MONO}; font-size: {scaled_font_px(13)}px; font-weight: bold; background: transparent;")
             row.addWidget(share)
             self.overview_layout.addLayout(row)
             key = f"model:{row_data['name']}"
@@ -2350,9 +2400,11 @@ class MainWindow(QMainWindow):
         _settings.setdefault("theme", "midnight")
         _settings.setdefault("fontFamily", "")
         _settings.setdefault("monoFontFamily", "")
+        _settings.setdefault("fontScale", 1.0)
         apply_theme(resolve_theme_name(self.cfg))
         apply_fonts(_settings.get("fontFamily"),
-                    _settings.get("monoFontFamily"))
+                    _settings.get("monoFontFamily"),
+                    _settings.get("fontScale"))
         try:
             engine.reconcile_tasks(self.cfg)
         except Exception:
@@ -2638,7 +2690,7 @@ class MainWindow(QMainWindow):
         self.approval_label = QLabel()
         self.approval_label.setWordWrap(True)
         self.approval_label.setStyleSheet(
-            f"color: {AMBER_TEXT}; font-size: 13px; font-weight: bold;"
+            f"color: {AMBER_TEXT}; font-size: {scaled_font_px(13)}px; font-weight: bold;"
             " background: transparent;")
         lay.addWidget(self.approval_label, 1)
         self.approve_btn = FButton("批准并运行")
@@ -2661,7 +2713,7 @@ class MainWindow(QMainWindow):
         self.blocked_label = QLabel()
         self.blocked_label.setWordWrap(True)
         self.blocked_label.setStyleSheet(
-            f"color: {RED_TEXT}; font-size: 13px; font-weight: bold;"
+            f"color: {RED_TEXT}; font-size: {scaled_font_px(13)}px; font-weight: bold;"
             " background: transparent;")
         lay.addWidget(self.blocked_label, 1)
         frame.setVisible(False)
@@ -2719,7 +2771,7 @@ class MainWindow(QMainWindow):
             concl = QLabel("最近结论 —")
             concl.setWordWrap(True)
             concl.setStyleSheet(
-                f"color: {TEXT}; font-size: 13px; font-weight: bold;"
+                f"color: {TEXT}; font-size: {scaled_font_px(13)}px; font-weight: bold;"
                 " background: transparent;")
             clay.addWidget(concl)
             self._station_widgets[role] = {
@@ -2738,7 +2790,7 @@ class MainWindow(QMainWindow):
         self.inbox_list_label = QLabel("暂无留言")
         self.inbox_list_label.setWordWrap(True)
         self.inbox_list_label.setStyleSheet(
-            f"color: {TEXT_DIM}; font-size: 12px; background: transparent;")
+            f"color: {TEXT_DIM}; font-size: {scaled_font_px(12)}px; background: transparent;")
         ilay.addWidget(self.inbox_list_label)
         row = QHBoxLayout()
         row.setSpacing(8)
@@ -3038,7 +3090,7 @@ class MainWindow(QMainWindow):
         head_row.addWidget(head)
         head_row.addStretch(1)
         body = QLabel(text)
-        body.setStyleSheet(f"color: {TEXT}; font-size: 13px; background: transparent;")
+        body.setStyleSheet(f"color: {TEXT}; font-size: {scaled_font_px(13)}px; background: transparent;")
         body.setWordWrap(True)
         body.setTextInteractionFlags(Qt.TextSelectableByMouse)
         body.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -3167,7 +3219,7 @@ class MainWindow(QMainWindow):
             role_lab.setFixedWidth(38)
             row.addWidget(role_lab)
             name = QLabel(ROLE_SHORT.get(emp_id, emp.get("name") or emp_id or "未配置"))
-            name.setStyleSheet(f"color: {TEXT}; font-size: 12px; background: transparent;")
+            name.setStyleSheet(f"color: {TEXT}; font-size: {scaled_font_px(12)}px; background: transparent;")
             tip = emp.get("name") or emp_id
             if emp.get("expiryDate"):
                 tip += f" · 会员到期 {emp['expiryDate']}"
@@ -3182,12 +3234,12 @@ class MainWindow(QMainWindow):
             health_lab = QLabel(health_text)
             health_lab.setStyleSheet(
                 f"color: {health_color}; font-family: {FONT_MONO}; "
-                "font-size: 11px; background: transparent;")
+                f"font-size: {scaled_font_px(11)}px; background: transparent;")
             row.addWidget(health_lab)
             self.pipeline_box.addLayout(row)
             if idx < len(stations) - 1:
                 link = QLabel("│")
-                link.setStyleSheet(f"color: {BORDER_STRONG}; font-size: 10px; background: transparent;")
+                link.setStyleSheet(f"color: {BORDER_STRONG}; font-size: {scaled_font_px(10)}px; background: transparent;")
                 link.setFixedWidth(14)
                 link.setAlignment(Qt.AlignCenter)
                 self.pipeline_box.addWidget(link)
@@ -3208,7 +3260,7 @@ class MainWindow(QMainWindow):
         for dot in self._pipeline_dots:
             color = dot.property("dotColor") or GRAY
             dot.setStyleSheet(
-                f"color: {color}{alpha}; font-size: 10px; background: transparent;")
+                f"color: {color}{alpha}; font-size: {scaled_font_px(10)}px; background: transparent;")
 
     def _pulse_dots(self):
         """任务运行中健康点呼吸脉冲；停跑恢复常亮。"""
@@ -3344,13 +3396,13 @@ class MainWindow(QMainWindow):
                 suffix = "（已归档）" if status.get("archived") else ""
                 title = QLabel(prefix + (status.get("title") or status["id"]) + suffix)
                 title.setStyleSheet(
-                    f"color: {TEXT}; font-size: 13px; background: transparent;")
+                    f"color: {TEXT}; font-size: {scaled_font_px(13)}px; background: transparent;")
                 lay.addWidget(title, 1)
                 state = QLabel(STATUS_LABELS.get(status["status"], status["status"]))
                 state_color = STATUS_COLORS.get(status["status"], TEXT_DIM)
                 state.setStyleSheet(
                     f"color: {state_color}; font-family: {FONT_MONO}; "
-                    "font-size: 11px; font-weight: bold; background: transparent;")
+                    f"font-size: {scaled_font_px(11)}px; font-weight: bold; background: transparent;")
                 lay.addWidget(state)
                 item.setSizeHint(row.sizeHint())
                 self.task_list.addItem(item)
@@ -3717,7 +3769,8 @@ def main():
         _cfg = {}
     _settings = (_cfg.get("settings") or {})
     apply_theme(resolve_theme_name(_cfg))
-    apply_fonts(_settings.get("fontFamily"), _settings.get("monoFontFamily"))
+    apply_fonts(_settings.get("fontFamily"), _settings.get("monoFontFamily"),
+                _settings.get("fontScale", 1.0))
     apply_dark_palette(app)
     if FLUENT:
         # Fluent 明暗跟随主题（灰白版用 LIGHT），主色用主题 accent
