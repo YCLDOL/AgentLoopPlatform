@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import engine  # noqa: E402
 
 PY = sys.executable
+CALL = "& " if engine.IS_WIN else ""
 PASSED = []
 
 
@@ -23,8 +24,8 @@ def fake_employee(tmp, emp_id, body, **extra):
     script.write_text(body, encoding="utf-8")
     emp = {
         "id": emp_id, "name": emp_id, "type": "cli", "enabled": True,
-        "command": f'"{PY}" "{script}" {{prompt}}', "stdinFile": "",
-        "model": "", "effort": "", "healthCheck": f'"{PY}" -c "print(1)"',
+        "command": f'{CALL}"{PY}" "{script}" {{prompt}}', "stdinFile": "",
+        "model": "", "effort": "", "healthCheck": f'{CALL}"{PY}" -c "print(1)"',
         "expiryDate": "", "notes": "",
     }
     emp.update(extra)
@@ -129,7 +130,7 @@ def main():
         ok_health = engine.health_check_employee(cfg, sup_pass)
         check("健康检查正常", ok_health["ok"] is True)
         slow = fake_employee(tmp, "slow", "import time; time.sleep(30)\n",
-                             healthCheck=f'"{PY}" "{Path(tmp) / "slow.py"}"')
+                             healthCheck=f'{CALL}"{PY}" "{Path(tmp) / "slow.py"}"')
         slow_health = engine.health_check_employee(cfg, slow)
         check("健康检查超时被杀", slow_health["ok"] is False and "超时" in slow_health["detail"])
         os.environ.pop("AGENT_LOOP_API_KEY", None)
@@ -215,7 +216,7 @@ def main():
                   "/tmp/task", {"id": "e", "name": "exec", "command": "x"}, 2))
 
         conn_ok = engine.run_connector_check(
-            {"name": "t", "checkCommand": f'"{PY}" -c "print(42)"'}, timeout_ms=8000)
+            {"name": "t", "checkCommand": f'{CALL}"{PY}" -c "print(42)"'}, timeout_ms=8000)
         check("连接器检查命令正常", conn_ok["ok"] is True and "42" in conn_ok["detail"])
         conn_none = engine.run_connector_check({"name": "t", "checkCommand": ""})
         check("连接器无检查命令返回未知", conn_none["ok"] is None)
