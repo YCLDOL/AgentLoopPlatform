@@ -6,8 +6,11 @@
 """
 from datetime import datetime, timezone
 from functools import lru_cache
+import faulthandler
 import json
 import os
+import threading
+import traceback
 import re
 from pathlib import Path
 import sys
@@ -36,6 +39,61 @@ try:
     FLUENT = True
 except Exception:  # noqa: BLE001 - UI 库缺失/损坏都回退原生控件
     FLUENT = False
+
+
+# ---- 全局崩溃日志（防御：异常写 crash.log + 弹窗，不静默退出）----
+_crash_log_file = None      # faulthandler 持有，防 GC 关闭
+_crash_dialog_shown = False
+
+
+def _app_dir():
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def log_crash(exc_type, exc, tb, context=""):
+    """把异常追加写到 exe 同目录 crash.log；本身绝不抛。"""
+    try:
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        head = f"[{stamp}]" + (f" {context}" if context else "") + "\n"
+        body = "".join(traceback.format_exception(exc_type, exc, tb))
+        with open(_app_dir() / "crash.log", "a", encoding="utf-8") as fh:
+            fh.write(head + body + "\n")
+    except Exception:  # noqa: BLE001 - 日志失败不能再引发崩溃
+        pass
+
+
+def _crash_excepthook(exc_type, exc, tb):
+    global _crash_dialog_shown
+    try:
+        log_crash(exc_type, exc, tb, "unhandled")
+        if not _crash_dialog_shown and QApplication.instance() is not None:
+            _crash_dialog_shown = True
+            QMessageBox.critical(
+                None, "程序出错",
+                f"{exc_type.__name__}: {exc}\n\n"
+                f"详情已写入 {_app_dir() / 'crash.log'}")
+            _crash_dialog_shown = False
+    except Exception:  # noqa: BLE001 - hook 本身不能再抛
+        pass
+
+
+def install_crash_handlers():
+    """sys/threading excepthook + faulthandler（原生崩溃也留痕）。"""
+    global _crash_log_file
+    sys.excepthook = _crash_excepthook
+    try:
+        threading.excepthook = lambda args: log_crash(
+            args.exc_type, args.exc_value, args.exc_traceback, "thread")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        _crash_log_file = open(_app_dir() / "crash.log", "a",
+                               encoding="utf-8")
+        faulthandler.enable(file=_crash_log_file)
+    except Exception:  # noqa: BLE001 - 打不开日志不挡启动
+        pass
 
 
 class FButton(PushButton if FLUENT else QPushButton):
@@ -255,7 +313,12 @@ def fade_in(widget, duration=180, start=0.0):
     anim.setStartValue(start)
     anim.setEndValue(1.0)
     anim.setEasingCurve(QEasingCurve.OutCubic)
-    anim.finished.connect(lambda: widget.setGraphicsEffect(None))
+    def _clear_effect():
+        try:
+            widget.setGraphicsEffect(None)
+        except RuntimeError:  # widget 已删除
+            pass
+    anim.finished.connect(_clear_effect)
     anim.start(QPropertyAnimation.DeleteWhenStopped)
     return anim
 
@@ -2102,8 +2165,21 @@ class QuotaPanel(QFrame):
             self.body.setMaximumHeight(16777215)
             self.body.setVisible(not collapsed)
             return
+        try:
+            self._apply_collapsed_anim(collapsed)
+        except Exception as exc:  # noqa: BLE001 - 动画失败回退无动画
+            log_crash(type(exc), exc, exc.__traceback__, "quota-collapse")
+            self._collapse_anim = None
+            self.body.setMaximumHeight(16777215)
+            self.body.setVisible(not collapsed)
+
+    def _apply_collapsed_anim(self, collapsed):
         if self._collapse_anim is not None:
-            self._collapse_anim.stop()
+            try:
+                self._collapse_anim.stop()
+            except RuntimeError:  # DeleteWhenStopped 后引用已失效
+                pass
+            self._collapse_anim = None
         if collapsed:
             start = self.body.height()
             anim = QPropertyAnimation(self.body, b"maximumHeight", self)
@@ -2111,7 +2187,7 @@ class QuotaPanel(QFrame):
             anim.setStartValue(start)
             anim.setEndValue(0)
             anim.setEasingCurve(QEasingCurve.OutCubic)
-            anim.finished.connect(lambda: self.body.setVisible(False))
+            anim.finished.connect(self._collapse_anim_done)
         else:
             self._ensure_tab_rendered(self.body.currentIndex())
             self.body.setVisible(True)
@@ -2122,12 +2198,46 @@ class QuotaPanel(QFrame):
             anim.setStartValue(0)
             anim.setEndValue(target)
             anim.setEasingCurve(QEasingCurve.OutCubic)
-            anim.finished.connect(
-                lambda: self.body.setMaximumHeight(16777215))
+            anim.finished.connect(self._expand_anim_done)
         self._collapse_anim = anim
         anim.start(QPropertyAnimation.DeleteWhenStopped)
 
+    def _collapse_anim_done(self):
+        self._collapse_anim = None
+        try:
+            self.body.setVisible(False)
+        except RuntimeError:
+            pass
+
+    def _expand_anim_done(self):
+        self._collapse_anim = None
+        try:
+            self.body.setMaximumHeight(16777215)
+        except RuntimeError:
+            pass
+
+    def _panel_error(self, exc, layout=None):
+        """额度面板内部异常：写 crash.log + 面板显示错误，不拖死程序。"""
+        log_crash(type(exc), exc, exc.__traceback__, "quota-panel")
+        try:
+            self.status_label.setText(f"额度面板出错：{exc}")
+            if layout is not None:
+                _clear_layout(layout)
+                note = QLabel(f"额度面板渲染出错（{type(exc).__name__}: "
+                              f"{exc}），详情见 crash.log。点「刷新」重试。")
+                note.setObjectName("dim")
+                note.setWordWrap(True)
+                layout.addWidget(note)
+        except Exception:  # noqa: BLE001 - 错误展示本身也不能抛
+            pass
+
     def toggle_collapsed(self):
+        try:
+            self._toggle_collapsed_impl()
+        except Exception as exc:  # noqa: BLE001 - 面板异常不拖死程序
+            self._panel_error(exc)
+
+    def _toggle_collapsed_impl(self):
         collapsed = self.body.isVisible()
         self._apply_collapsed(collapsed, animate=True)
         cfg = self.window.cfg
@@ -2138,6 +2248,14 @@ class QuotaPanel(QFrame):
             pass
 
     def select_tab(self, index):
+        try:
+            self._select_tab_impl(index)
+        except Exception as exc:  # noqa: BLE001 - 面板异常不拖死程序
+            self._panel_error(
+                exc, self.quota_layout if index == 1
+                else self.overview_layout)
+
+    def _select_tab_impl(self, index):
         self.body.setCurrentIndex(index)
         # QStackedWidget 默认按最高页占高；让非当前页不参与高度计算，
         # 免得模型配额页被概览页撑出一大块空白。
@@ -2153,9 +2271,11 @@ class QuotaPanel(QFrame):
                     "overview" if index == 0 else "quota")
             except Exception:  # noqa: BLE001
                 pass
+        if index == 1 and not self._groups and not self._error:
+            self.status_label.setText("正在读取额度…")
         if self.body.isVisible():
             self._ensure_tab_rendered(index)
-            fade_in(self.body, duration=180, start=0.35)
+            # 不再对 QStackedWidget 做 fade_in（Fluent+图形效果嫌疑点）
 
     # ---------- 数据入口 ----------
     def set_loading(self, loading):
@@ -2165,6 +2285,12 @@ class QuotaPanel(QFrame):
             self.status_label.setText("正在读取额度…")
 
     def set_data(self, quota, overview):
+        try:
+            self._set_data_impl(quota, overview)
+        except Exception as exc:  # noqa: BLE001 - 面板异常不拖死程序
+            self._panel_error(exc, self.quota_layout)
+
+    def _set_data_impl(self, quota, overview):
         from datetime import datetime
         self._overview = overview
         if quota.get("ok"):
@@ -2260,6 +2386,12 @@ class QuotaPanel(QFrame):
         return card
 
     def _render_quota(self):
+        try:
+            self._render_quota_impl()
+        except Exception as exc:  # noqa: BLE001 - 面板异常不拖死程序
+            self._panel_error(exc, self.quota_layout)
+
+    def _render_quota_impl(self):
         _clear_layout(self.quota_layout)
         grid = QGridLayout()
         grid.setSpacing(8)
@@ -2300,6 +2432,12 @@ class QuotaPanel(QFrame):
         return card
 
     def _render_overview(self):
+        try:
+            self._render_overview_impl()
+        except Exception as exc:  # noqa: BLE001 - 面板异常不拖死程序
+            self._panel_error(exc, self.overview_layout)
+
+    def _render_overview_impl(self):
         _clear_layout(self.overview_layout)
         data = self._overview
         if not data or not data.get("available"):
@@ -3761,6 +3899,7 @@ def apply_dark_palette(app):
 
 
 def main():
+    install_crash_handlers()
     app = QApplication(sys.argv)
     try:
         engine.ensure_config()
