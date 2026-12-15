@@ -35,6 +35,7 @@ _RE_MULTI_SPACE = re.compile(r"\s+")
 _RE_TASK_ID_BAD = re.compile(r"[\\/]|\.\.")
 _RE_SLUG_BAD = re.compile(r"[^a-z0-9一-龥]+")
 _RE_VERDICT = re.compile(r"\b(PASS|FAIL)\b")
+VALID_REVIEW_VERDICTS = ("PASS", "NEEDS_REVISION", "FAIL")
 
 _ROLLUP_CACHE_LOCK = threading.Lock()
 _ROLLUP_CACHE = {"key": None, "result": None}
@@ -50,6 +51,7 @@ DEFAULT_CONFIG = {
     "settings": {
         "healthTimeoutMs": 15000,
         "maxRounds": 2,
+        "reviewMaxRounds": 2,
         "taskTimeoutMs": 1800000,
         "tasksDir": "tasks",
         "glassEffect": False,
@@ -150,6 +152,7 @@ DEFAULT_CONFIG = {
         "planner": {"label": "规划", "employeeId": "manual", "fallback": ["openai-compat"]},
         "supervisor": {"label": "监工", "employeeId": "agy", "fallback": ["openai-compat"]},
         "executor": {"label": "执行", "employeeId": "codebuddy", "fallback": []},
+        "reviewer": {"label": "审查", "employeeId": "agy", "fallback": []},
     },
 }
 
@@ -321,13 +324,26 @@ def swap_role(cfg, role, employee_id):
     """一键换人：把 employee_id 设为某工位主员工，旧主员工自动进替补队列头部。"""
     r = cfg["roles"].get(role)
     if r is None:
-        raise ValueError(f"未知工位: {role}（可选 planner/supervisor/executor）")
-    if get_employee(cfg, employee_id) is None:
+        raise ValueError(f"未知工位: {role}（可选 planner/supervisor/executor/reviewer）")
+    emp = get_employee(cfg, employee_id)
+    if emp is None:
         raise ValueError(f"未知员工: {employee_id}")
+    if role == "reviewer" and emp.get("type") == "api":
+        raise ValueError(f"API 型员工 {employee_id} 无法读取本地文件，不能担任 reviewer")
     old = r.get("employeeId")
     r["employeeId"] = employee_id
     fb = [i for i in (r.get("fallback") or []) if i != employee_id and i != old]
-    r["fallback"] = ([old] + fb) if old and old != employee_id else fb
+    if role == "reviewer":
+        def _not_api(eid):
+            e = get_employee(cfg, eid)
+            return e is None or e.get("type") != "api"
+        fb = [i for i in fb if _not_api(i)]
+        if old and old != employee_id and _not_api(old):
+            r["fallback"] = [old] + fb
+        else:
+            r["fallback"] = fb
+    else:
+        r["fallback"] = ([old] + fb) if old and old != employee_id else fb
     return {"role": role, "from": old, "to": employee_id, "fallback": list(r["fallback"])}
 
 
@@ -916,6 +932,7 @@ def create_task(cfg, title, brief, acceptance, config_path=None):
         "id": task_id, "title": title or task_id, "status": "created",
         "createdAt": _now_iso(), "updatedAt": _now_iso(),
         "supervisorEmployeeId": None, "executorEmployeeId": None,
+        "reviewerEmployeeId": None, "reviewRounds": 0, "lastReviewVerdict": None,
         "attempts": [], "swaps": [], "report": "",
         "pinned": False, "archived": False,
     }
@@ -1491,8 +1508,23 @@ def _format_inbox_prompt_section(messages):
     return lines
 
 
+def _format_review_findings_section(findings):
+    lines = [
+        "",
+        "===== BEGIN REVIEWER FINDINGS =====",
+        "独立审查员（Reviewer）在上轮复核中判定 NEEDS_REVISION，本轮监工必须逐条修复以下问题并重新派活执行与核验：",
+    ]
+    for idx, item in enumerate(findings, 1):
+        text = str(item or "").strip()
+        if text:
+            lines.append(f"{idx}. {text}")
+    lines.append("===== END REVIEWER FINDINGS =====")
+    return lines
+
+
 def build_supervisor_prompt(
-    task_dir_path, executor, max_rounds, cfg=None, attempt_id=None, inbox_messages=None
+    task_dir_path, executor, max_rounds, cfg=None, attempt_id=None,
+    inbox_messages=None, review_findings=None,
 ):
     dispatch = executor_dispatch_command(executor)
     prompt_file = executor.get("stdinFile") or "executor-prompt.txt"
@@ -1566,7 +1598,204 @@ def build_supervisor_prompt(
         lines += ["", "Environment notes:"] + [f"- {n}" for n in env_notes]
     if inbox_messages:
         lines += _format_inbox_prompt_section(inbox_messages)
+    if review_findings:
+        lines += _format_review_findings_section(review_findings)
     return "\n".join(lines)
+
+
+def _collect_verified_artifacts(task_dir_path):
+    """收集任务目录下所有 executor/report-*.json 对应的 verifiedArtifacts 清单。"""
+    d = Path(task_dir_path)
+    seen_files = set()
+    reports = []
+
+    for ev in read_events(d, limit=None):
+        if ev.get("type") != "executor_reported":
+            continue
+        data = ev.get("data") or {}
+        fname = data.get("file") or ""
+        if fname:
+            seen_files.add(fname)
+        reports.append({
+            "file": fname,
+            "attemptId": data.get("attemptId") or ev.get("attempt_id"),
+            "seq": data.get("seq"),
+            "status": data.get("status"),
+            "verifiedArtifacts": data.get("verifiedArtifacts") or [],
+        })
+
+    exec_dir = d / "executor"
+    if exec_dir.is_dir():
+        try:
+            files = [
+                p for p in exec_dir.iterdir()
+                if p.is_file() and p.name.startswith("report-")
+                and p.suffix.lower() == ".json" and not p.name.startswith(".")
+            ]
+        except OSError:
+            files = []
+        files.sort(key=_executor_file_sort_key)
+        for fpath in files:
+            if fpath.name in seen_files:
+                continue
+            try:
+                payload = json.loads(fpath.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            ev_type, err = _validate_executor_payload(payload)
+            if err or ev_type != "executor_reported":
+                continue
+            verified = verify_claimed_artifacts(d, payload.get("claimedArtifacts") or [])
+            reports.append({
+                "file": fpath.name,
+                "attemptId": payload.get("attemptId"),
+                "seq": payload.get("seq"),
+                "status": payload.get("status"),
+                "verifiedArtifacts": verified,
+            })
+    return reports
+
+
+def build_reviewer_prompt(task_dir_path, attempt_id=None, cfg=None):
+    """构建独立 Reviewer prompt：含 brief/acceptance 原文与 verifiedArtifacts，不含监工总结。"""
+    d = Path(task_dir_path)
+    att_id = attempt_id or "attempt_001"
+    try:
+        brief_text = (d / "brief.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        brief_text = ""
+    try:
+        acceptance_text = (d / "acceptance.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        acceptance_text = ""
+
+    reports = _collect_verified_artifacts(d)
+    artifact_lines = []
+    for rep in reports:
+        header = f"- Report: {rep.get('file') or '(unknown)'} (attempt={rep.get('attemptId')}, seq={rep.get('seq')}, status={rep.get('status')})"
+        artifact_lines.append(header)
+        vlist = rep.get("verifiedArtifacts") or []
+        if not vlist:
+            artifact_lines.append("  (无 verifiedArtifacts 条目)")
+            continue
+        for item in vlist:
+            path_str = item.get("path") or ""
+            resolved = item.get("resolvedPath") or path_str
+            exists = item.get("exists")
+            size = item.get("size")
+            sha = item.get("sha256")
+            artifact_lines.append(
+                f"  * path={path_str} | resolvedPath={resolved} | exists={exists} | size={size} | sha256={sha}"
+            )
+    if not artifact_lines:
+        artifact_lines.append("- (未发现 executor/report-*.json 产物清单，请直接检查任务目录内的产物文件)")
+
+    review_example = json.dumps({
+        "schema": 1,
+        "attemptId": att_id,
+        "verdict": "PASS",
+        "findings": [],
+        "reviewedAt": "2026-01-01T00:00:00Z",
+    }, ensure_ascii=False)
+
+    lines = [
+        "You are the independent REVIEWER in a multi-agent loop. Your job is to independently inspect the produced artifacts against brief.md and acceptance.md.",
+        "",
+        "CRITICAL RULES:",
+        "1. You MUST open and inspect the actual artifact files listed below (and any relevant files in the task directory) yourself.",
+        "2. Do NOT rely on any supervisor summary (no supervisor summary is provided). Verify every acceptance criterion directly from the files.",
+        "3. Do NOT modify any task artifact files, status.json, or events.jsonl. Only write review.json in the task directory.",
+        f"4. Write your structured verdict to review.json in the current working directory ({str(d)}) with exact schema:",
+        f"   {review_example}",
+        '   Allowed verdict values: "PASS", "NEEDS_REVISION", or "FAIL".',
+        "   Put every specific issue or missing requirement as a clear string in findings (empty list [] if PASS).",
+        '5. Your stdout first non-empty line MUST be the exact same verdict word: "PASS", "NEEDS_REVISION", or "FAIL".',
+        "",
+        f"Current attemptId: {att_id}",
+        f"Task directory: {str(d)}",
+        "",
+        "===== BEGIN brief.md =====",
+        brief_text,
+        "===== END brief.md =====",
+        "",
+        "===== BEGIN acceptance.md =====",
+        acceptance_text,
+        "===== END acceptance.md =====",
+        "",
+        "===== BEGIN verifiedArtifacts (from executor/report-*.json) =====",
+    ]
+    lines.extend(artifact_lines)
+    lines.append("===== END verifiedArtifacts =====")
+    return "\n".join(lines)
+
+
+def parse_review_verdict(output):
+    """严格判定 Reviewer stdout 第一非空行：只认 PASS / NEEDS_REVISION / FAIL。"""
+    for line in str(output or "").splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        if text in VALID_REVIEW_VERDICTS:
+            return text
+        return None
+    return None
+
+
+def read_review_result(task_dir_path, stdout, attempt_id=None):
+    """读取并校验任务目录 review.json；缺失/坏 JSON 时回退解析 stdout 首行；都无效按 NEEDS_REVISION 处理。"""
+    review_path = Path(task_dir_path) / "review.json"
+    json_error = None
+
+    if review_path.is_file():
+        try:
+            payload = json.loads(review_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as err:
+            json_error = f"review.json 解析失败: {err}"
+            payload = None
+        if payload is not None:
+            if not isinstance(payload, dict):
+                json_error = "review.json 根节点必须是对象"
+            elif payload.get("schema") != 1:
+                json_error = f"review.json schema 必须为 1，实际为 {payload.get('schema')!r}"
+            elif payload.get("verdict") not in VALID_REVIEW_VERDICTS:
+                json_error = f"review.json verdict 无效: {payload.get('verdict')!r}"
+            elif "findings" in payload and not isinstance(payload["findings"], list):
+                json_error = "review.json findings 必须是数组"
+            else:
+                findings = [str(x) for x in (payload.get("findings") or [])]
+                return {
+                    "valid": True,
+                    "source": "review.json",
+                    "verdict": payload["verdict"],
+                    "findings": findings,
+                    "attemptId": payload.get("attemptId") or attempt_id,
+                    "reviewedAt": payload.get("reviewedAt") or _now_iso(),
+                    "error": None,
+                }
+    else:
+        json_error = "review.json 不存在"
+
+    stdout_verdict = parse_review_verdict(stdout)
+    if stdout_verdict is not None:
+        return {
+            "valid": True,
+            "source": "stdout",
+            "verdict": stdout_verdict,
+            "findings": [],
+            "attemptId": attempt_id,
+            "reviewedAt": _now_iso(),
+            "error": json_error,
+        }
+
+    return {
+        "valid": False,
+        "source": "invalid",
+        "verdict": "NEEDS_REVISION",
+        "findings": [f"Reviewer 输出无效（{json_error}，且 stdout 首行无有效 verdict），请重新核验。"],
+        "attemptId": attempt_id,
+        "reviewedAt": _now_iso(),
+        "error": json_error,
+    }
 
 
 def parse_verdict(output):
@@ -1700,6 +1929,8 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
         status["heartbeatAt"] = _now_iso()
         status["pid"] = pid
         status["attemptId"] = None
+        status["reviewRounds"] = 0
+        status["lastReviewVerdict"] = None
         save_status()
         if heartbeat_interval is not None and heartbeat_interval > 0:
             hb_thread = threading.Thread(
@@ -1715,94 +1946,258 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             log(f"已写入 MCP 配置: {mcp_path.name}（{len(mcp_data['mcpServers'])} 个服务器）")
         check_unconfirmed_inbox_messages(d, task_id=task_id, log=log)
 
+        review_max_rounds = int((cfg.get("settings") or {}).get("reviewMaxRounds", 2))
+        pending_review_findings = None
         last_error = ""
-        for i, candidate_id in enumerate(candidates):
-            sup = get_employee(cfg, candidate_id)
-            if sup is None:
-                log(f"监工候选 {candidate_id} 不存在，跳过")
-                continue
-            attempt_id = f"attempt_{len(status.get('attempts') or []) + 1:03d}"
-            consumed_messages = consume_inbox_messages(
-                d, "supervisor", attempt_id, task_id=task_id, log=log
-            )
-            prompt = build_supervisor_prompt(
-                str(d), executor, cfg["settings"]["maxRounds"], cfg,
-                attempt_id=attempt_id, inbox_messages=consumed_messages,
-            )
-            (d / "supervisor-prompt.txt").write_text(prompt, encoding="utf-8")
-            attempt = {
-                "id": attempt_id,
-                "supervisor": sup["id"], "executor": executor["id"],
-                "startedAt": _now_iso(), "endedAt": None,
-                "code": None, "verdict": None, "timedOut": False,
-            }
-            with status_lock:
-                hb_state["attemptId"] = attempt_id
-                status["supervisorEmployeeId"] = sup["id"]
+
+        while True:
+            sup_passed = False
+            passed_attempt_id = None
+            for i, candidate_id in enumerate(candidates):
+                sup = get_employee(cfg, candidate_id)
+                if sup is None:
+                    log(f"监工候选 {candidate_id} 不存在，跳过")
+                    continue
+                attempt_id = f"attempt_{len(status.get('attempts') or []) + 1:03d}"
+                consumed_messages = consume_inbox_messages(
+                    d, "supervisor", attempt_id, task_id=task_id, log=log
+                )
+                prompt = build_supervisor_prompt(
+                    str(d), executor, cfg["settings"]["maxRounds"], cfg,
+                    attempt_id=attempt_id, inbox_messages=consumed_messages,
+                    review_findings=pending_review_findings,
+                )
+                (d / "supervisor-prompt.txt").write_text(prompt, encoding="utf-8")
+                attempt = {
+                    "id": attempt_id,
+                    "supervisor": sup["id"], "executor": executor["id"],
+                    "startedAt": _now_iso(), "endedAt": None,
+                    "code": None, "verdict": None, "timedOut": False,
+                }
+                with status_lock:
+                    hb_state["attemptId"] = attempt_id
+                    status["supervisorEmployeeId"] = sup["id"]
+                    status["heartbeatAt"] = _now_iso()
+                    status["pid"] = pid
+                    status["attemptId"] = attempt_id
+                    write_status(d, status)
+                emit_event(d, "supervisor", "attempt_started",
+                           {"supervisor": sup["id"], "executor": executor["id"],
+                            "candidateIndex": i + 1, "candidates": len(candidates)},
+                           attempt_id=attempt_id, task_id=task_id)
+                log(f"--- 监工尝试 {i + 1}/{len(candidates)}: {sup['id']} ({sup.get('name')}) ---")
+
+                r = run_employee(
+                    sup, prompt, cwd=str(d), timeout_ms=cfg["settings"]["taskTimeoutMs"],
+                    on_output=lambda s: log(s.rstrip("\n")),
+                )
+                attempt["endedAt"] = _now_iso()
+                attempt["code"] = r["code"]
+                attempt["timedOut"] = r["timedOut"]
+                attempt["command"] = r["command"]
+                output = f"{r['stdout']}\n{r['stderr']}"
+                attempt["verdict"] = parse_verdict(r["stdout"])
+                status["attempts"].append(attempt)
+                status["report"] = output.strip()[-4000:]
                 status["heartbeatAt"] = _now_iso()
-                status["pid"] = pid
-                status["attemptId"] = attempt_id
-                write_status(d, status)
-            emit_event(d, "supervisor", "attempt_started",
-                       {"supervisor": sup["id"], "executor": executor["id"],
-                        "candidateIndex": i + 1, "candidates": len(candidates)},
-                       attempt_id=attempt_id, task_id=task_id)
-            log(f"--- 监工尝试 {i + 1}/{len(candidates)}: {sup['id']} ({sup.get('name')}) ---")
+                ingest_executor_events(d, attempt_id=attempt_id, task_id=task_id, status=status, log=log)
+                save_status()
+                emit_event(d, "supervisor", "attempt_finished",
+                           {"supervisor": sup["id"], "executor": executor["id"],
+                            "code": r["code"], "timedOut": r["timedOut"],
+                            "verdict": attempt["verdict"], "durationMs": r["durationMs"]},
+                           attempt_id=attempt_id, task_id=task_id)
+                log(f"--- 监工 {sup['id']} 结束: exit={r['code']} timedOut={r['timedOut']} "
+                    f"verdict={attempt['verdict'] or '无'} 耗时={round(r['durationMs'] / 1000)}s ---")
 
-            r = run_employee(
-                sup, prompt, cwd=str(d), timeout_ms=cfg["settings"]["taskTimeoutMs"],
-                on_output=lambda s: log(s.rstrip("\n")),
-            )
-            attempt["endedAt"] = _now_iso()
-            attempt["code"] = r["code"]
-            attempt["timedOut"] = r["timedOut"]
-            attempt["command"] = r["command"]
-            output = f"{r['stdout']}\n{r['stderr']}"
-            attempt["verdict"] = parse_verdict(r["stdout"])
-            status["attempts"].append(attempt)
-            status["report"] = output.strip()[-4000:]
-            status["heartbeatAt"] = _now_iso()
-            ingest_executor_events(d, attempt_id=attempt_id, task_id=task_id, status=status, log=log)
-            save_status()
-            emit_event(d, "supervisor", "attempt_finished",
-                       {"supervisor": sup["id"], "executor": executor["id"],
-                        "code": r["code"], "timedOut": r["timedOut"],
-                        "verdict": attempt["verdict"], "durationMs": r["durationMs"]},
-                       attempt_id=attempt_id, task_id=task_id)
-            log(f"--- 监工 {sup['id']} 结束: exit={r['code']} timedOut={r['timedOut']} "
-                f"verdict={attempt['verdict'] or '无'} 耗时={round(r['durationMs'] / 1000)}s ---")
+                if r["code"] == 0 and attempt["verdict"] == "pass":
+                    sup_passed = True
+                    passed_attempt_id = attempt_id
+                    break
+                if r["code"] == 0 and attempt["verdict"] == "fail":
+                    stop_heartbeat()
+                    status["status"] = "fail"
+                    save_status()
+                    emit_event(d, "system", "run_finished", {"verdict": "fail"},
+                               attempt_id=attempt_id, task_id=task_id)
+                    log("结果: FAIL（验收不合格，不换人重试，不跑 Reviewer）")
+                    return status
 
-            if r["code"] == 0 and attempt["verdict"] == "pass":
+                last_error = (r["stderr"] or r["stdout"] or "").strip()[-500:]
+                employee_fault = (r["timedOut"] or is_auth_quota_error(output)
+                                  or sup.get("enabled") is False or sup.get("type") == "manual")
+                if employee_fault and i < len(candidates) - 1:
+                    swap = {
+                        "at": _now_iso(), "role": "supervisor",
+                        "from": sup["id"], "to": candidates[i + 1],
+                        "reason": "监工运行超时" if r["timedOut"] else "监工疑似登录/额度问题",
+                    }
+                    status["swaps"].append(swap)
+                    save_status()
+                    log(f"自动换人: 监工 {swap['from']} -> {swap['to']}（{swap['reason']}）")
+                    continue
+                break
+
+            if not sup_passed:
+                break
+
+            # 监工 PASS -> 运行独立 Reviewer
+            rev_role = cfg["roles"].get("reviewer") or {}
+            raw_rev_ids = []
+            for cid in [rev_role.get("employeeId")] + list(rev_role.get("fallback") or []):
+                if cid and cid not in raw_rev_ids:
+                    raw_rev_ids.append(cid)
+
+            rev_candidates = []
+            for cid in raw_rev_ids:
+                emp = get_employee(cfg, cid)
+                if emp is None:
+                    log(f"[reviewer] 候选 {cid} 不存在，跳过")
+                    continue
+                if emp.get("type") == "api":
+                    log(f"[reviewer] 跳过 API 型员工 {cid}（纯文本无法核验本地产物文件）")
+                    continue
+                if emp.get("type") == "manual":
+                    log(f"[reviewer] 跳过 manual 型员工 {cid}")
+                    continue
+                rev_candidates.append(emp)
+
+            if not rev_candidates:
+                log("[reviewer] 无可用非 API reviewer 员工，跳过独立复核，直接按监工 PASS 完成")
                 stop_heartbeat()
                 status["status"] = "pass"
                 save_status()
                 emit_event(d, "system", "run_finished", {"verdict": "pass"},
-                           attempt_id=attempt_id, task_id=task_id)
+                           attempt_id=passed_attempt_id, task_id=task_id)
                 log("结果: PASS")
                 return status
-            if r["code"] == 0 and attempt["verdict"] == "fail":
+
+            review_round = int(status.get("reviewRounds") or 0) + 1
+            rev_prompt = build_reviewer_prompt(str(d), attempt_id=passed_attempt_id, cfg=cfg)
+            (d / "reviewer-prompt.txt").write_text(rev_prompt, encoding="utf-8")
+
+            review_result = None
+            used_reviewer = None
+            rev_run_res = None
+            for j, rev in enumerate(rev_candidates):
+                try:
+                    rev_file = d / "review.json"
+                    if rev_file.exists():
+                        rev_file.unlink()
+                except OSError:
+                    pass
+                with status_lock:
+                    status["reviewerEmployeeId"] = rev["id"]
+                    status["heartbeatAt"] = _now_iso()
+                    write_status(d, status)
+                emit_event(d, "reviewer", "review_started",
+                           {"reviewer": rev["id"], "attemptId": passed_attempt_id,
+                            "reviewRound": review_round,
+                            "candidateIndex": j + 1, "candidates": len(rev_candidates)},
+                           attempt_id=passed_attempt_id, task_id=task_id)
+                log(f"--- Reviewer 第 {review_round} 轮尝试 {j + 1}/{len(rev_candidates)}: "
+                    f"{rev['id']} ({rev.get('name')}) ---")
+
+                rr = run_employee(
+                    rev, rev_prompt, cwd=str(d), timeout_ms=cfg["settings"]["taskTimeoutMs"],
+                    on_output=lambda s: log(s.rstrip("\n")),
+                )
+                rev_output = f"{rr['stdout']}\n{rr['stderr']}"
+                if rr["code"] == 0:
+                    review_result = read_review_result(d, rr["stdout"], attempt_id=passed_attempt_id)
+                    used_reviewer = rev
+                    rev_run_res = rr
+                    if review_result["source"] == "stdout":
+                        log(f"[reviewer] review.json 无效（{review_result['error']}），"
+                            f"回退使用 stdout 首行判定: {review_result['verdict']}")
+                    elif not review_result["valid"]:
+                        emit_event(d, "reviewer", "review_invalid",
+                                   {"attemptId": passed_attempt_id, "reason": review_result["error"]},
+                                   attempt_id=passed_attempt_id, task_id=task_id)
+                        log(f"[reviewer] review.json 与 stdout 首行均无效（{review_result['error']}），"
+                            "记 review_invalid 并按 NEEDS_REVISION 处理")
+                    break
+
+                last_error = (rr["stderr"] or rr["stdout"] or "").strip()[-500:]
+                rev_fault = (rr["timedOut"] or is_auth_quota_error(rev_output)
+                             or rev.get("enabled") is False)
+                if rev_fault and j < len(rev_candidates) - 1:
+                    swap = {
+                        "at": _now_iso(), "role": "reviewer",
+                        "from": rev["id"], "to": rev_candidates[j + 1]["id"],
+                        "reason": "Reviewer 运行超时" if rr["timedOut"] else "Reviewer 疑似登录/额度问题",
+                    }
+                    status["swaps"].append(swap)
+                    save_status()
+                    log(f"自动换人: Reviewer {swap['from']} -> {swap['to']}（{swap['reason']}）")
+                    continue
+                break
+
+            if review_result is None:
+                break
+
+            verdict = review_result["verdict"]
+            findings = review_result["findings"]
+            status["reviewRounds"] = review_round
+            status["lastReviewVerdict"] = verdict
+            status["reviewerEmployeeId"] = used_reviewer["id"]
+            status["heartbeatAt"] = _now_iso()
+            save_status()
+            emit_event(d, "reviewer", "review_finished",
+                       {"reviewer": used_reviewer["id"],
+                        "attemptId": passed_attempt_id,
+                        "verdict": verdict,
+                        "findingsCount": len(findings),
+                        "findings": findings,
+                        "source": review_result["source"],
+                        "reviewRound": review_round,
+                        "code": rev_run_res["code"],
+                        "timedOut": rev_run_res["timedOut"],
+                        "durationMs": rev_run_res["durationMs"]},
+                       attempt_id=passed_attempt_id, task_id=task_id)
+            log(f"--- Reviewer {used_reviewer['id']} 结束: verdict={verdict} "
+                f"findings={len(findings)} source={review_result['source']} ---")
+
+            if verdict == "PASS":
+                stop_heartbeat()
+                status["status"] = "pass"
+                save_status()
+                emit_event(d, "system", "run_finished", {"verdict": "pass"},
+                           attempt_id=passed_attempt_id, task_id=task_id)
+                log("结果: PASS（独立 Reviewer 复核通过）")
+                return status
+
+            if verdict == "FAIL":
                 stop_heartbeat()
                 status["status"] = "fail"
                 save_status()
                 emit_event(d, "system", "run_finished", {"verdict": "fail"},
-                           attempt_id=attempt_id, task_id=task_id)
-                log("结果: FAIL（验收不合格，不换人重试）")
+                           attempt_id=passed_attempt_id, task_id=task_id)
+                log("结果: FAIL（独立 Reviewer 否决）")
                 return status
 
-            last_error = (r["stderr"] or r["stdout"] or "").strip()[-500:]
-            employee_fault = (r["timedOut"] or is_auth_quota_error(output)
-                              or sup.get("enabled") is False or sup.get("type") == "manual")
-            if employee_fault and i < len(candidates) - 1:
-                swap = {
-                    "at": _now_iso(), "role": "supervisor",
-                    "from": sup["id"], "to": candidates[i + 1],
-                    "reason": "监工运行超时" if r["timedOut"] else "监工疑似登录/额度问题",
-                }
-                status["swaps"].append(swap)
+            # NEEDS_REVISION
+            if status["reviewRounds"] >= review_max_rounds:
+                stop_heartbeat()
+                status["status"] = "blocked"
+                status["blockCause"] = "review_max_rounds"
                 save_status()
-                log(f"自动换人: 监工 {swap['from']} -> {swap['to']}（{swap['reason']}）")
-                continue
-            break
+                emit_event(d, "reviewer", "review_blocked",
+                           {"attemptId": passed_attempt_id,
+                            "reviewRounds": status["reviewRounds"],
+                            "reviewMaxRounds": review_max_rounds,
+                            "findingsCount": len(findings),
+                            "findings": findings},
+                           attempt_id=passed_attempt_id, task_id=task_id)
+                emit_event(d, "system", "run_finished", {"verdict": "blocked"},
+                           attempt_id=passed_attempt_id, task_id=task_id)
+                log(f"结果: BLOCKED（Reviewer 返工已达上限 {review_max_rounds} 轮，等待老板仲裁）")
+                return status
+
+            pending_review_findings = findings if findings else [
+                "Reviewer 判定 NEEDS_REVISION，但未提供具体 findings，请对照 brief.md 和 acceptance.md 全面复查并修复。"
+            ]
+            log(f"[reviewer] 判定 NEEDS_REVISION（第 {status['reviewRounds']}/{review_max_rounds} 轮），将 {len(findings)} 条 findings 拼入下一轮监工 prompt 返工")
 
         stop_heartbeat()
         status["status"] = "error"

@@ -693,6 +693,297 @@ def main():
               and direct_unconf[0]["data"]["attemptId"] == "attempt_099"
               and m_direct not in direct_prompts[0])
 
+        # 14. Batch 2 第四片：独立 Reviewer
+        def make_rev_cfg(employees, supervisor, reviewer, rev_fallback=None,
+                         sup_fallback=None, review_max_rounds=2):
+            c = {
+                "version": 1,
+                "settings": {"healthTimeoutMs": 800, "maxRounds": 2,
+                             "reviewMaxRounds": review_max_rounds,
+                             "taskTimeoutMs": 30000, "tasksDir": "tasks"},
+                "employees": employees,
+                "roles": {
+                    "planner": {"label": "规划", "employeeId": "manual", "fallback": []},
+                    "supervisor": {"label": "监工", "employeeId": supervisor,
+                                   "fallback": sup_fallback or []},
+                    "executor": {"label": "执行", "employeeId": "exec-fake", "fallback": []},
+                    "reviewer": {"label": "审查", "employeeId": reviewer,
+                                 "fallback": rev_fallback or []},
+                },
+            }
+            p = Path(tmp) / "rev_config.json"
+            engine.save_config(c, p)
+            return engine.load_config(p), p
+
+        # 14.1 旧 config 自动补 reviewer 默认值不覆盖现有 + swap_role 支持 reviewer 且拒绝 API 型
+        check("旧 config 自动补 reviewer 默认值且含 reviewMaxRounds",
+              old_cfg["roles"]["reviewer"]["employeeId"] == "agy"
+              and old_cfg["roles"]["reviewer"]["fallback"] == []
+              and old_cfg["settings"]["reviewMaxRounds"] == 2)
+        custom_rev_cfg = engine.merge_config_defaults({
+            "roles": {"reviewer": {"employeeId": "codebuddy", "fallback": ["agy"]}},
+            "settings": {"reviewMaxRounds": 3},
+        })
+        check("已有 reviewer 配置不被默认覆盖",
+              custom_rev_cfg["roles"]["reviewer"]["employeeId"] == "codebuddy"
+              and custom_rev_cfg["roles"]["reviewer"]["fallback"] == ["agy"]
+              and custom_rev_cfg["settings"]["reviewMaxRounds"] == 3)
+        swap_cfg = engine.merge_config_defaults(engine.DEFAULT_CONFIG)
+        sr = engine.swap_role(swap_cfg, "reviewer", "codebuddy")
+        check("swap_role 支持 reviewer",
+              sr["role"] == "reviewer" and sr["from"] == "agy" and sr["to"] == "codebuddy"
+              and swap_cfg["roles"]["reviewer"]["fallback"] == ["agy"])
+        try:
+            engine.swap_role(swap_cfg, "reviewer", "openai-compat")
+            check("swap_role 拒绝 API 型担任 reviewer", False)
+        except ValueError:
+            check("swap_role 拒绝 API 型担任 reviewer", True)
+
+        # 14.2 监工 PASS 后跑 reviewer，prompt 含 brief/acceptance/verifiedArtifacts 且不含监工总结
+        deliv_sha = hashlib.sha256(b"deliverable-payload").hexdigest()
+        sup_with_secret = fake_employee(
+            tmp, "sup-secret",
+            "import json\n"
+            "from pathlib import Path\n"
+            "Path('deliverable.txt').write_bytes(b'deliverable-payload')\n"
+            "ex = Path('executor')\n"
+            "ex.mkdir(exist_ok=True)\n"
+            "rep = {\n"
+            "    'schema': 1, 'type': 'executor_reported',\n"
+            "    'attemptId': 'attempt_001', 'seq': 1,\n"
+            "    'status': 'done', 'summary': 'done',\n"
+            "    'claimedArtifacts': [{'path': 'deliverable.txt', 'description': 'final file'}],\n"
+            "    'reportedAt': '2026-12-15T00:00:00Z',\n"
+            "}\n"
+            "(ex / 'report-attempt_001-1.json').write_text(json.dumps(rep), encoding='utf-8')\n"
+            "print('PASS')\n"
+            "print('SUPERVISOR_SECRET_SUMMARY_DO_NOT_LEAK')\n",
+        )
+        rev_pass = fake_employee(
+            tmp, "rev-pass",
+            "import json, os\n"
+            "from pathlib import Path\n"
+            "Path('captured_rev_prompt.txt').write_text(os.environ.get('AGENT_LOOP_PROMPT', ''), encoding='utf-8')\n"
+            "review = {\n"
+            "    'schema': 1, 'attemptId': 'attempt_001', 'verdict': 'PASS',\n"
+            "    'findings': [], 'reviewedAt': '2026-12-15T00:02:00Z',\n"
+            "}\n"
+            "Path('review.json').write_text(json.dumps(review), encoding='utf-8')\n"
+            "print('PASS')\n",
+        )
+        rcfg, rpath = make_rev_cfg([manual, exec_fake, sup_with_secret, rev_pass],
+                                   "sup-secret", "rev-pass")
+        rtask = engine.create_task(rcfg, "审查通过任务", "UNIQUE_BRIEF_CONTENT_99",
+                                   "UNIQUE_ACCEPTANCE_CONTENT_88", rpath)
+        rdone = engine.run_task(rcfg, rtask["id"], rpath, heartbeat_interval=0)
+        rdir = engine.task_dir(rcfg, rtask["id"], rpath)
+        rprompt = (rdir / "captured_rev_prompt.txt").read_text(encoding="utf-8")
+        revents = engine.read_events(rdir, limit=None)
+        r_started = [e for e in revents if e["type"] == "review_started"]
+        r_finished = [e for e in revents if e["type"] == "review_finished"]
+        check("PASS 后跑 reviewer 且 prompt 含原文与产物清单但不含监工总结",
+              rdone["status"] == "pass"
+              and rdone["reviewRounds"] == 1
+              and rdone["lastReviewVerdict"] == "PASS"
+              and "UNIQUE_BRIEF_CONTENT_99" in rprompt
+              and "UNIQUE_ACCEPTANCE_CONTENT_88" in rprompt
+              and "deliverable.txt" in rprompt
+              and deliv_sha in rprompt
+              and "SUPERVISOR_SECRET_SUMMARY_DO_NOT_LEAK" not in rprompt
+              and len(r_started) == 1
+              and len(r_finished) == 1
+              and r_finished[0]["data"]["verdict"] == "PASS"
+              and r_finished[0]["data"]["findingsCount"] == 0
+              and r_finished[0]["data"]["attemptId"] == "attempt_001")
+
+        # 14.3 监工 FAIL 时不跑 reviewer
+        rev_marker = fake_employee(
+            tmp, "rev-marker",
+            "from pathlib import Path\n"
+            "Path('rev_was_called.txt').write_text('yes', encoding='utf-8')\n"
+            "print('PASS')\n",
+        )
+        rcfg, rpath = make_rev_cfg([manual, exec_fake, sup_fail, rev_marker],
+                                   "sup-fail", "rev-marker")
+        rtask_fail = engine.create_task(rcfg, "监工失败不审查", "b", "a", rpath)
+        rdone_fail = engine.run_task(rcfg, rtask_fail["id"], rpath, heartbeat_interval=0)
+        rdir_fail = engine.task_dir(rcfg, rtask_fail["id"], rpath)
+        check("监工 FAIL 时不跑 reviewer",
+              rdone_fail["status"] == "fail"
+              and rdone_fail["reviewRounds"] == 0
+              and not (rdir_fail / "rev_was_called.txt").exists()
+              and not any(e["type"] == "review_started"
+                          for e in engine.read_events(rdir_fail, limit=None)))
+
+        # 14.4 NEEDS_REVISION 拼 findings 进下一轮监工 prompt 返工，第二轮 PASS
+        rev_rework_then_pass = fake_employee(
+            tmp, "rev-rework",
+            "import json\n"
+            "from pathlib import Path\n"
+            "cnt_file = Path('rev_count.txt')\n"
+            "n = int(cnt_file.read_text(encoding='utf-8')) + 1 if cnt_file.exists() else 1\n"
+            "cnt_file.write_text(str(n), encoding='utf-8')\n"
+            "if n == 1:\n"
+            "    review = {'schema': 1, 'attemptId': 'attempt_001', 'verdict': 'NEEDS_REVISION',\n"
+            "              'findings': ['缺少汇总表', '页脚日期错误'], 'reviewedAt': '2026-12-15T00:02:00Z'}\n"
+            "    Path('review.json').write_text(json.dumps(review, ensure_ascii=False), encoding='utf-8')\n"
+            "    print('NEEDS_REVISION')\n"
+            "else:\n"
+            "    review = {'schema': 1, 'attemptId': 'attempt_002', 'verdict': 'PASS',\n"
+            "              'findings': [], 'reviewedAt': '2026-12-15T00:03:00Z'}\n"
+            "    Path('review.json').write_text(json.dumps(review, ensure_ascii=False), encoding='utf-8')\n"
+            "    print('PASS')\n",
+        )
+        rcfg, rpath = make_rev_cfg([manual, exec_fake, sup_capture, rev_rework_then_pass],
+                                   "sup-capture", "rev-rework")
+        rtask_rw = engine.create_task(rcfg, "审查打回返工任务", "b", "a", rpath)
+        rdone_rw = engine.run_task(rcfg, rtask_rw["id"], rpath, heartbeat_interval=0)
+        rdir_rw = engine.task_dir(rcfg, rtask_rw["id"], rpath)
+        rw_prompts = json.loads((rdir_rw / "captured_prompts.json").read_text(encoding="utf-8"))
+        rw_finished = [e for e in engine.read_events(rdir_rw, limit=None)
+                       if e["type"] == "review_finished"]
+        check("review.json NEEDS_REVISION 拼 findings 进下一轮监工 prompt 返工并 PASS",
+              rdone_rw["status"] == "pass"
+              and rdone_rw["reviewRounds"] == 2
+              and rdone_rw["lastReviewVerdict"] == "PASS"
+              and len(rdone_rw["attempts"]) == 2
+              and len(rw_prompts) == 2
+              and "缺少汇总表" not in rw_prompts[0]
+              and "缺少汇总表" in rw_prompts[1]
+              and "页脚日期错误" in rw_prompts[1]
+              and len(rw_finished) == 2
+              and rw_finished[0]["data"]["verdict"] == "NEEDS_REVISION"
+              and rw_finished[0]["data"]["findingsCount"] == 2
+              and rw_finished[1]["data"]["verdict"] == "PASS")
+
+        # 14.5 review.json FAIL 直接任务 fail
+        rev_fail = fake_employee(
+            tmp, "rev-fail",
+            "import json\n"
+            "from pathlib import Path\n"
+            "review = {'schema': 1, 'attemptId': 'attempt_001', 'verdict': 'FAIL',\n"
+            "          'findings': ['严重偏离 brief'], 'reviewedAt': '2026-12-15T00:02:00Z'}\n"
+            "Path('review.json').write_text(json.dumps(review, ensure_ascii=False), encoding='utf-8')\n"
+            "print('FAIL')\n",
+        )
+        rcfg, rpath = make_rev_cfg([manual, exec_fake, sup_pass, rev_fail],
+                                   "sup-pass", "rev-fail")
+        rtask_rf = engine.create_task(rcfg, "审查否决任务", "b", "a", rpath)
+        rdone_rf = engine.run_task(rcfg, rtask_rf["id"], rpath, heartbeat_interval=0)
+        check("review.json FAIL 任务直接 fail",
+              rdone_rf["status"] == "fail"
+              and rdone_rf["reviewRounds"] == 1
+              and rdone_rf["lastReviewVerdict"] == "FAIL"
+              and len(rdone_rf["attempts"]) == 1)
+
+        # 14.6 返工超限 blocked + review_blocked 事件
+        rev_always_rework = fake_employee(
+            tmp, "rev-loop",
+            "import json\n"
+            "from pathlib import Path\n"
+            "review = {'schema': 1, 'attemptId': 'attempt_x', 'verdict': 'NEEDS_REVISION',\n"
+            "          'findings': ['问题仍存在'], 'reviewedAt': '2026-12-15T00:02:00Z'}\n"
+            "Path('review.json').write_text(json.dumps(review, ensure_ascii=False), encoding='utf-8')\n"
+            "print('NEEDS_REVISION')\n",
+        )
+        rcfg, rpath = make_rev_cfg([manual, exec_fake, sup_pass, rev_always_rework],
+                                   "sup-pass", "rev-loop", review_max_rounds=2)
+        rtask_blk = engine.create_task(rcfg, "审查超限阻塞任务", "b", "a", rpath)
+        rdone_blk = engine.run_task(rcfg, rtask_blk["id"], rpath, heartbeat_interval=0)
+        rdir_blk = engine.task_dir(rcfg, rtask_blk["id"], rpath)
+        blk_evs = [e for e in engine.read_events(rdir_blk, limit=None)
+                   if e["type"] == "review_blocked"]
+        check("返工超限任务状态 blocked 并记录 review_blocked 事件",
+              rdone_blk["status"] == "blocked"
+              and rdone_blk["reviewRounds"] == 2
+              and rdone_blk["lastReviewVerdict"] == "NEEDS_REVISION"
+              and len(rdone_blk["attempts"]) == 2
+              and len(blk_evs) == 1
+              and blk_evs[0]["data"]["reviewRounds"] == 2
+              and blk_evs[0]["data"]["reviewMaxRounds"] == 2)
+
+        # 14.7 review.json 坏数据回退：a) 回退 stdout 首行；b) 均无效记 review_invalid 按 NEEDS_REVISION
+        rev_bad_json_stdout_ok = fake_employee(
+            tmp, "rev-badjson-ok",
+            "from pathlib import Path\n"
+            "Path('review.json').write_text('{not valid json', encoding='utf-8')\n"
+            "print('PASS')\n",
+        )
+        rcfg, rpath = make_rev_cfg([manual, exec_fake, sup_pass, rev_bad_json_stdout_ok],
+                                   "sup-pass", "rev-badjson-ok")
+        rtask_fb = engine.create_task(rcfg, "审查坏JSON回退stdout", "b", "a", rpath)
+        rdone_fb = engine.run_task(rcfg, rtask_fb["id"], rpath, heartbeat_interval=0)
+        rdir_fb = engine.task_dir(rcfg, rtask_fb["id"], rpath)
+        check("review.json 坏 JSON 回退解析 stdout 首行",
+              rdone_fb["status"] == "pass"
+              and rdone_fb["lastReviewVerdict"] == "PASS"
+              and not any(e["type"] == "review_invalid"
+                          for e in engine.read_events(rdir_fb, limit=None)))
+
+        rev_both_invalid_then_pass = fake_employee(
+            tmp, "rev-both-invalid",
+            "import json\n"
+            "from pathlib import Path\n"
+            "c = Path('inv_cnt.txt')\n"
+            "n = int(c.read_text(encoding='utf-8')) + 1 if c.exists() else 1\n"
+            "c.write_text(str(n), encoding='utf-8')\n"
+            "if n == 1:\n"
+            "    Path('review.json').write_text('{broken', encoding='utf-8')\n"
+            "    print('garbage first line')\n"
+            "else:\n"
+            "    review = {'schema': 1, 'attemptId': 'attempt_002', 'verdict': 'PASS',\n"
+            "              'findings': [], 'reviewedAt': '2026-12-15T00:04:00Z'}\n"
+            "    Path('review.json').write_text(json.dumps(review), encoding='utf-8')\n"
+            "    print('PASS')\n",
+        )
+        rcfg, rpath = make_rev_cfg([manual, exec_fake, sup_pass, rev_both_invalid_then_pass],
+                                   "sup-pass", "rev-both-invalid")
+        rtask_inv = engine.create_task(rcfg, "审查全无效回退返工", "b", "a", rpath)
+        rdone_inv = engine.run_task(rcfg, rtask_inv["id"], rpath, heartbeat_interval=0)
+        rdir_inv = engine.task_dir(rcfg, rtask_inv["id"], rpath)
+        inv_rev_evs = [e for e in engine.read_events(rdir_inv, limit=None)
+                       if e["type"] == "review_invalid"]
+        check("review.json 与 stdout 均无效记 review_invalid 并按 NEEDS_REVISION 处理不崩溃",
+              rdone_inv["status"] == "pass"
+              and rdone_inv["reviewRounds"] == 2
+              and len(inv_rev_evs) == 1
+              and inv_rev_evs[0]["role"] == "reviewer")
+
+        # 14.8 API 型替补被跳过并记 log
+        rev_auth = fake_employee(
+            tmp, "rev-auth",
+            "import sys; print('Authentication required: quota exceeded'); sys.exit(1)\n",
+        )
+        api_rev = {
+            "id": "api-rev", "name": "API Reviewer", "type": "api", "enabled": True,
+            "model": "deepseek-chat", "baseUrl": "https://api.deepseek.com/v1",
+            "apiKeyEnv": "AGENT_LOOP_API_KEY",
+        }
+        rev_backup = fake_employee(
+            tmp, "rev-backup",
+            "import json\n"
+            "from pathlib import Path\n"
+            "review = {'schema': 1, 'attemptId': 'attempt_001', 'verdict': 'PASS',\n"
+            "          'findings': [], 'reviewedAt': '2026-12-15T00:05:00Z'}\n"
+            "Path('review.json').write_text(json.dumps(review), encoding='utf-8')\n"
+            "print('PASS')\n",
+        )
+        rcfg, rpath = make_rev_cfg(
+            [manual, exec_fake, sup_pass, rev_auth, api_rev, rev_backup],
+            "sup-pass", "rev-auth", rev_fallback=["api-rev", "rev-backup"],
+        )
+        rtask_api = engine.create_task(rcfg, "审查跳过API替补", "b", "a", rpath)
+        rdone_api = engine.run_task(rcfg, rtask_api["id"], rpath, heartbeat_interval=0)
+        rdir_api = engine.task_dir(rcfg, rtask_api["id"], rpath)
+        api_log = (rdir_api / "log.txt").read_text(encoding="utf-8")
+        check("reviewer 自动切换跳过 API 型替补并记 log",
+              rdone_api["status"] == "pass"
+              and len(rdone_api["swaps"]) == 1
+              and rdone_api["swaps"][0]["role"] == "reviewer"
+              and rdone_api["swaps"][0]["from"] == "rev-auth"
+              and rdone_api["swaps"][0]["to"] == "rev-backup"
+              and "api-rev" in api_log and "跳过 API 型员工" in api_log)
+
     failed = [n for n, ok in PASSED if not ok]
     print(f"\n{len(PASSED) - len(failed)}/{len(PASSED)} 通过")
     sys.exit(1 if failed else 0)

@@ -3,6 +3,7 @@
   "settings": {
     "healthTimeoutMs": 15000,
     "maxRounds": 2,
+    "reviewMaxRounds": 2,
     "taskTimeoutMs": 1800000,
     "tasksDir": "tasks",
     "glassEffect": false,
@@ -117,6 +118,11 @@
     "executor": {
       "label": "执行",
       "employeeId": "codebuddy",
+      "fallback": []
+    },
+    "reviewer": {
+      "label": "审查",
+      "employeeId": "agy",
       "fallback": []
     }
   }
