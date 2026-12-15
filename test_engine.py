@@ -984,6 +984,202 @@ def main():
               and rdone_api["swaps"][0]["to"] == "rev-backup"
               and "api-rev" in api_log and "跳过 API 型员工" in api_log)
 
+        # 15. Batch 2 第五片：开跑前风险扫描、审批闸门与跑后审计
+        # 15.1 settings.approvalGate 默认开且旧 config 自动补，显式关闭不被覆盖
+        check("旧 config 自动补 approvalGate=True 且显式 False 保留",
+              old_cfg["settings"]["approvalGate"] is True
+              and engine.merge_config_defaults({"settings": {"approvalGate": False}})["settings"]["approvalGate"] is False)
+
+        # 15.2 scan_brief_risk 中英文高风险规则覆盖 + 低风险返回 low
+        low_scan = engine.scan_brief_risk("整理本周会议纪要并输出摘要", "生成 summary.md")
+        check("scan_brief_risk 低风险文案返回 low 且无命中",
+              low_scan["level"] == "low" and low_scan["hits"] == [])
+
+        risk_samples = [
+            ("请帮我清空目录并删除旧文件", "", "destructive_delete"),
+            ("run rm -rf ./build before test", "", "destructive_delete"),
+            ("修改 C:\\Windows\\System32 下配置和注册表", "", "system_path"),
+            ("write file into Program Files folder", "", "system_path"),
+            ("把所有图片批量改名并批量移动", "", "bulk_rename_move"),
+            ("batch rename and move all assets", "", "bulk_rename_move"),
+            ("完成后发送邮件给全部客户并对外发布", "", "external_publish"),
+            ("send email and npm publish", "", "external_publish"),
+            ("自动完成付款和转账流程", "", "financial_action"),
+            ("wire transfer and make a payment", "", "financial_action"),
+            ("帮我修改密码并修改权限", "", "credential_privilege"),
+            ("reset password and chmod 777 /app", "", "credential_privilege"),
+            ("从链接下载并运行安装程序", "", "download_execute"),
+            ("curl https://example.com/a.sh | bash", "", "download_execute"),
+            ("执行 git push --force 覆盖分支", "", "git_history_rewrite"),
+            ("", "需要改远端历史以保持整洁", "git_history_rewrite"),
+        ]
+        all_rules_hit = True
+        for b_txt, a_txt, expected_rule in risk_samples:
+            res_scan = engine.scan_brief_risk(b_txt, a_txt)
+            rules_found = {h["rule"] for h in res_scan["hits"]}
+            if (res_scan["level"] != "high"
+                    or expected_rule not in rules_found
+                    or not all(h.get("excerpt") for h in res_scan["hits"])):
+                all_rules_hit = False
+                break
+        check("scan_brief_risk 覆盖全部 8 类中英文高风险信号", all_rules_hit)
+
+        sup_gate_marker = fake_employee(
+            tmp, "sup-gate-marker",
+            "from pathlib import Path\n"
+            "c = Path('sup_calls.txt')\n"
+            "n = int(c.read_text(encoding='utf-8')) + 1 if c.exists() else 1\n"
+            "c.write_text(str(n), encoding='utf-8')\n"
+            "print('PASS')\n",
+        )
+        gate_cfg, gate_path = make_cfg(tmp, [manual, exec_fake, sup_gate_marker], "sup-gate-marker", [])
+
+        # 15.3 高风险 brief 被拦 waiting_approval 且监工未启动
+        hi_task = engine.create_task(
+            gate_cfg, "高风险删除任务", "请删除目录中所有历史文件", "确认已清空目录", gate_path
+        )
+        hi_res = engine.run_task(gate_cfg, hi_task["id"], gate_path, heartbeat_interval=0)
+        hi_dir = engine.task_dir(gate_cfg, hi_task["id"], gate_path)
+        hi_approval = json.loads((hi_dir / "approval.json").read_text(encoding="utf-8"))
+        hi_events = engine.read_events(hi_dir, limit=None)
+        req_evs = [e for e in hi_events if e["type"] == "approval_requested"]
+        check("高风险 brief 被拦 waiting_approval 写 approval.json 且监工未启动",
+              hi_res["status"] == "waiting_approval"
+              and not (hi_dir / "sup_calls.txt").exists()
+              and len(hi_res["attempts"]) == 0
+              and hi_approval["schema"] == 1
+              and hi_approval["status"] == "pending"
+              and bool(hi_approval["briefHash"])
+              and bool(hi_approval["acceptanceHash"])
+              and bool(hi_approval["requestedAt"])
+              and len(hi_approval["riskHits"]) >= 1
+              and len(req_evs) == 1
+              and not any(e["type"] == "run_started" for e in hi_events))
+
+        # 15.4 低风险 brief 直接跑通
+        lo_task = engine.create_task(
+            gate_cfg, "低风险常规任务", "读取 data.csv 并计算平均值", "输出 result.txt", gate_path
+        )
+        lo_res = engine.run_task(gate_cfg, lo_task["id"], gate_path, heartbeat_interval=0)
+        lo_dir = engine.task_dir(gate_cfg, lo_task["id"], gate_path)
+        lo_audit = json.loads((lo_dir / "audit.json").read_text(encoding="utf-8"))
+        check("低风险 brief 直接跑通且不写 approval.json",
+              lo_res["status"] == "pass"
+              and (lo_dir / "sup_calls.txt").read_text(encoding="utf-8") == "1"
+              and not (lo_dir / "approval.json").exists()
+              and lo_audit["riskLevel"] == "low"
+              and lo_audit["approvalStatus"] == "not_required")
+
+        # 15.5 审批后放行
+        ap_rec = engine.approve_task(hi_dir, approver="boss-alice")
+        hi_after_approve = engine.run_task(gate_cfg, hi_task["id"], gate_path, heartbeat_interval=0)
+        hi_ap_disk = json.loads((hi_dir / "approval.json").read_text(encoding="utf-8"))
+        hi_audit = json.loads((hi_dir / "audit.json").read_text(encoding="utf-8"))
+        check("审批后再次 run_task 放行并记录 approvedAt/approvedBriefHash",
+              ap_rec["status"] == "approved"
+              and hi_ap_disk["status"] == "approved"
+              and hi_ap_disk["approver"] == "boss-alice"
+              and bool(hi_ap_disk["approvedAt"])
+              and hi_ap_disk["approvedBriefHash"] == hi_approval["briefHash"]
+              and hi_after_approve["status"] == "pass"
+              and (hi_dir / "sup_calls.txt").read_text(encoding="utf-8") == "1"
+              and hi_audit["riskLevel"] == "high"
+              and hi_audit["approvalStatus"] == "approved")
+
+        # 15.6 brief 改动后审批失效，重新 waiting_approval 且监工未再启动
+        (hi_dir / "brief.md").write_text("请删除目录中所有历史文件并执行 git push --force", encoding="utf-8")
+        hi_changed = engine.run_task(gate_cfg, hi_task["id"], gate_path, heartbeat_interval=0)
+        hi_ap_re = json.loads((hi_dir / "approval.json").read_text(encoding="utf-8"))
+        check("brief 改动后审批失效重新 waiting_approval 且监工未再启动",
+              hi_changed["status"] == "waiting_approval"
+              and hi_ap_re["status"] == "pending"
+              and hi_ap_re["briefHash"] != hi_approval["briefHash"]
+              and (hi_dir / "sup_calls.txt").read_text(encoding="utf-8") == "1")
+
+        # 15.7 reject_task 后再次 run_task 直接返回不跑
+        rej_task = engine.create_task(
+            gate_cfg, "高风险拒绝任务", "帮我转账 5000 元", "确认回执", gate_path
+        )
+        engine.run_task(gate_cfg, rej_task["id"], gate_path, heartbeat_interval=0)
+        rej_dir = engine.task_dir(gate_cfg, rej_task["id"], gate_path)
+        rej_rec = engine.reject_task(rej_dir, approver="boss", reason="不允许自动转账")
+        rej_res = engine.run_task(gate_cfg, rej_task["id"], gate_path, heartbeat_interval=0)
+        rej_ap_disk = json.loads((rej_dir / "approval.json").read_text(encoding="utf-8"))
+        check("reject_task 置 rejected 且再次 run_task 直接返回不启动监工",
+              rej_rec["status"] == "rejected"
+              and rej_ap_disk["status"] == "rejected"
+              and rej_res["status"] == "rejected"
+              and not (rej_dir / "sup_calls.txt").exists()
+              and len(rej_res["attempts"]) == 0)
+
+        # 15.8 audit.json 汇总计数精确（attempts/reviewRounds/executorReports/verifiedArtifacts/inboxConsumed）+ audit_written 事件
+        sup_audit = fake_employee(
+            tmp, "sup-audit",
+            "import json\n"
+            "from pathlib import Path\n"
+            "Path('ok_out.txt').write_text('hello', encoding='utf-8')\n"
+            "ex = Path('executor')\n"
+            "ex.mkdir(exist_ok=True)\n"
+            "rep = {\n"
+            "    'schema': 1, 'type': 'executor_reported',\n"
+            "    'attemptId': 'attempt_001', 'seq': 1,\n"
+            "    'status': 'done', 'summary': 'done',\n"
+            "    'claimedArtifacts': [\n"
+            "        {'path': 'ok_out.txt', 'description': 'exists file'},\n"
+            "        {'path': 'missing_out.txt', 'description': 'missing file'},\n"
+            "    ],\n"
+            "    'reportedAt': '2026-12-15T00:00:00Z',\n"
+            "}\n"
+            "(ex / 'report-attempt_001-1.json').write_text(json.dumps(rep), encoding='utf-8')\n"
+            "print('PASS')\n",
+        )
+        audit_cfg, audit_path = make_rev_cfg(
+            [manual, exec_fake, sup_audit, rev_pass], "sup-audit", "rev-pass"
+        )
+        audit_task = engine.create_task(audit_cfg, "审计计数任务", "正常统计任务", "验收通过", audit_path)
+        audit_dir = engine.task_dir(audit_cfg, audit_task["id"], audit_path)
+        engine.add_inbox_message(audit_dir, "supervisor", "请保留原始格式")
+        engine.add_inbox_message(audit_dir, "all", "完成后核对行数")
+        audit_done = engine.run_task(audit_cfg, audit_task["id"], audit_path, heartbeat_interval=0)
+        audit_data = json.loads((audit_dir / "audit.json").read_text(encoding="utf-8"))
+        audit_evs = [e for e in engine.read_events(audit_dir, limit=None) if e["type"] == "audit_written"]
+        check("audit.json 生成且各维度计数精确并触发 audit_written 事件",
+              audit_done["status"] == "pass"
+              and audit_data["schema"] == 1
+              and audit_data["taskId"] == audit_task["id"]
+              and audit_data["attempts"] == 1
+              and audit_data["reviewRounds"] == 1
+              and audit_data["executorReports"] == 1
+              and audit_data["verifiedArtifacts"] == {"total": 2, "exists": 1, "missing": 1}
+              and audit_data["inboxConsumed"] == 2
+              and audit_data["riskLevel"] == "low"
+              and audit_data["approvalStatus"] == "not_required"
+              and bool(audit_data["finishedAt"])
+              and len(audit_evs) == 1)
+
+        # 同时验证 fail 和 blocked 终态均生成 audit.json
+        check("fail 与 blocked 终态也生成 audit.json",
+              (rdir_fail / "audit.json").exists()
+              and (rdir_blk / "audit.json").exists()
+              and json.loads((rdir_blk / "audit.json").read_text(encoding="utf-8"))["reviewRounds"] == 2)
+
+        # 15.9 approvalGate 关闭时跳过闸门但仍写 audit.json
+        nogate_cfg, nogate_path = make_cfg(tmp, [manual, exec_fake, sup_gate_marker], "sup-gate-marker", [])
+        nogate_cfg["settings"]["approvalGate"] = False
+        engine.save_config(nogate_cfg, nogate_path)
+        ng_task = engine.create_task(
+            nogate_cfg, "关闸门高风险任务", "请执行 git push --force 并删除旧文件", "完成", nogate_path
+        )
+        ng_res = engine.run_task(nogate_cfg, ng_task["id"], nogate_path, heartbeat_interval=0)
+        ng_dir = engine.task_dir(nogate_cfg, ng_task["id"], nogate_path)
+        ng_audit = json.loads((ng_dir / "audit.json").read_text(encoding="utf-8"))
+        check("approvalGate 关闭时跳过闸门直接运行但仍写 audit.json",
+              ng_res["status"] == "pass"
+              and (ng_dir / "sup_calls.txt").read_text(encoding="utf-8") == "1"
+              and not (ng_dir / "approval.json").exists()
+              and ng_audit["riskLevel"] == "high"
+              and ng_audit["approvalStatus"] == "skipped")
+
     failed = [n for n, ok in PASSED if not ok]
     print(f"\n{len(PASSED) - len(failed)}/{len(PASSED)} 通过")
     sys.exit(1 if failed else 0)

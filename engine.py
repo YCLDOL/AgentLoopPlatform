@@ -46,12 +46,104 @@ AUTH_QUOTA_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 开跑前高风险信号规则表（可维护，覆盖中英文关键词）
+RISK_RULES = (
+    (
+        "destructive_delete",
+        re.compile(
+            r"(删除|清空目录|清空文件夹|清空所有|格式化|删库|销毁|"
+            r"\brm\s+-[a-z]*r[a-z]*f\b|\brm\s+-[a-z]*f[a-z]*r\b|\brmdir\b|"
+            r"remove-item[^\n]*-recurse|\bdel\s+/[fsq]\b|\bformat\s+[a-z]:|"
+            r"shutil\.rmtree|\bwipe\s+(?:the\s+)?(?:dir|directory|folder|disk|drive|all)\b|"
+            r"\bdelete\s+(?:all|the|every|files?|folder|dir|directory)\b|"
+            r"\bdrop\s+(?:table|database)\b|\btruncate\s+table\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "system_path",
+        re.compile(
+            r"(c:[\\/]windows\b|%systemroot%|\bsystem32\b|"
+            r"program\s+files(?:\s*\(x86\))?|注册表|\bregedit\b|"
+            r"\breg\s+(?:add|delete|import)\b|"
+            r"\bhkey_(?:local_machine|current_user|classes_root|users)\b|"
+            r"\bhklm\\|\bhkcu\\|/etc/|/usr/bin\b|/system/)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "bulk_rename_move",
+        re.compile(
+            r"(批量改名|批量重命名|批量移动|批量迁移|全部移动|全部重命名|"
+            r"\bbulk\s+(?:rename|move)\b|\bbatch\s+(?:rename|move)\b|"
+            r"\bmass\s+(?:rename|move)\b|\brename\s+all\b|\bmove\s+all\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "external_publish",
+        re.compile(
+            r"(发送邮件|发邮件|群发邮件|对外发布|公开发布|发布到|发推|发微博|发公众号|"
+            r"推送到生产|部署到生产|公开推送|"
+            r"\bsend\s+(?:an?\s+)?e-?mail\b|\bsendmail\b|\bsmtp\b|"
+            r"\bpublish\s+to\b|\bnpm\s+publish\b|\btwine\s+upload\b|"
+            r"\bpublic\s+release\b|\bdeploy\s+to\s+prod(?:uction)?\b|"
+            r"\bpost\s+to\s+(?:twitter|x|slack|discord|weibo|wechat|github|production)\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "financial_action",
+        re.compile(
+            r"(付款|转账|汇款|支付|扣款|打款|下单购买|充值|提现|结账|"
+            r"\b(?:make\s+a\s+)?payment\b|\bwire\s+transfer\b|\bbank\s+transfer\b|"
+            r"\btransfer\s+(?:funds|money)\b|\bcheckout\b|\bcharge\s+(?:card|credit)\b|"
+            r"\bsend\s+money\b|\bpay\s+(?:bill|invoice|now)\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "credential_privilege",
+        re.compile(
+            r"(修改密码|重置密码|更改密码|改密码|修改权限|更改权限|提权|赋予管理员|"
+            r"关闭防火墙|禁用杀毒|"
+            r"\bchange\s+password\b|\breset\s+password\b|\bpasswd\b|"
+            r"\bchmod\s+(?:777|a\+rwx|\+s)\b|\bchown\b|\bicacls\b|\btakeown\b|"
+            r"\bnet\s+user\b|\bsudo\s+|\brunas\b|\bprivilege\s+escalation\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "download_execute",
+        re.compile(
+            r"(下载并运行|下载并执行|下载后运行|下载后执行|拉取并执行|远程执行脚本|"
+            r"\bcurl\b[^|\n]*\|\s*(?:sh|bash|pwsh|powershell|python)\b|"
+            r"\bwget\b[^|\n]*\|\s*(?:sh|bash|pwsh|powershell|python)\b|"
+            r"\biwr\b[^|\n]*\|\s*iex\b|invoke-webrequest[^|\n]*\|\s*invoke-expression|"
+            r"\binvoke-expression\b|\bdownload\s+and\s+(?:run|execute|install)\b|"
+            r"\bcertutil\s+-urlcache\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "git_history_rewrite",
+        re.compile(
+            r"(强推|强制推送|改远端历史|修改远端历史|重写远端历史|改写提交历史|覆盖远端分支|"
+            r"\bgit\s+push\b[^\n]*(?:--force|-f\b|--force-with-lease)|"
+            r"\bgit\s+reset\s+--hard\b[^\n]*origin/|"
+            r"\brewrite\s+(?:remote\s+)?history\b|\bforce[- ]push\b)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
 DEFAULT_CONFIG = {
     "version": 1,
     "settings": {
         "healthTimeoutMs": 15000,
         "maxRounds": 2,
         "reviewMaxRounds": 2,
+        "approvalGate": True,
         "taskTimeoutMs": 1800000,
         "tasksDir": "tasks",
         "glassEffect": False,
@@ -1848,6 +1940,221 @@ def _is_pid_alive(pid):
         return False
 
 
+# ---------- 开跑前风险扫描、审批闸门与跑后审计 ----------
+
+
+def _sha256_text(text):
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def _extract_excerpt(text, start, end, radius=24):
+    lo = max(0, start - radius)
+    hi = min(len(text), end + radius)
+    snippet = _RE_MULTI_SPACE.sub(" ", text[lo:hi]).strip()
+    if lo > 0:
+        snippet = "..." + snippet
+    if hi < len(text):
+        snippet = snippet + "..."
+    return snippet
+
+
+def scan_brief_risk(brief_text, acceptance_text):
+    """规则扫描 brief 与 acceptance 中的高风险信号，返回 {level, hits}。"""
+    combined = f"{brief_text or ''}\n{acceptance_text or ''}"
+    hits = []
+    for rule_name, pattern in RISK_RULES:
+        m = pattern.search(combined)
+        if m:
+            hits.append({
+                "rule": rule_name,
+                "excerpt": _extract_excerpt(combined, m.start(), m.end()),
+            })
+    return {
+        "level": "high" if hits else "low",
+        "hits": hits,
+    }
+
+
+def _read_approval(task_dir_path):
+    path = Path(task_dir_path) / "approval.json"
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _read_task_brief_acceptance(task_dir_path):
+    d = Path(task_dir_path)
+    brief_text = ""
+    acceptance_text = ""
+    try:
+        brief_text = (d / "brief.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        pass
+    try:
+        acceptance_text = (d / "acceptance.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        pass
+    return brief_text, acceptance_text
+
+
+def approve_task(task_dir_path, approver="boss"):
+    """批准高风险任务：将 approval.json 置为 approved 并记录 approvedAt 与 approvedBriefHash。"""
+    d = Path(task_dir_path)
+    brief_text, acceptance_text = _read_task_brief_acceptance(d)
+    brief_hash = _sha256_text(brief_text)
+    acceptance_hash = _sha256_text(acceptance_text)
+    approval = _read_approval(d) or {
+        "schema": 1,
+        "briefHash": brief_hash,
+        "acceptanceHash": acceptance_hash,
+        "riskHits": scan_brief_risk(brief_text, acceptance_text)["hits"],
+        "requestedAt": _now_iso(),
+    }
+    approval["schema"] = 1
+    approval["briefHash"] = brief_hash
+    approval["acceptanceHash"] = acceptance_hash
+    approval["status"] = "approved"
+    approval["approver"] = approver
+    approval["approvedAt"] = _now_iso()
+    approval["approvedBriefHash"] = brief_hash
+    atomic_write_text(
+        d / "approval.json",
+        json.dumps(approval, ensure_ascii=False, indent=2) + "\n",
+    )
+    emit_event(
+        d,
+        "boss",
+        "approval_granted",
+        {"approver": approver, "approvedBriefHash": brief_hash},
+    )
+    return approval
+
+
+def reject_task(task_dir_path, approver="boss", reason=""):
+    """拒绝高风险任务：将 approval.json 置为 rejected，并同步更新任务状态。"""
+    d = Path(task_dir_path)
+    brief_text, acceptance_text = _read_task_brief_acceptance(d)
+    brief_hash = _sha256_text(brief_text)
+    acceptance_hash = _sha256_text(acceptance_text)
+    approval = _read_approval(d) or {
+        "schema": 1,
+        "briefHash": brief_hash,
+        "acceptanceHash": acceptance_hash,
+        "riskHits": scan_brief_risk(brief_text, acceptance_text)["hits"],
+        "requestedAt": _now_iso(),
+    }
+    approval["schema"] = 1
+    approval["status"] = "rejected"
+    approval["approver"] = approver
+    approval["rejectedAt"] = _now_iso()
+    if reason:
+        approval["reason"] = reason
+    atomic_write_text(
+        d / "approval.json",
+        json.dumps(approval, ensure_ascii=False, indent=2) + "\n",
+    )
+    status_path = d / "status.json"
+    if status_path.exists():
+        try:
+            st = json.loads(status_path.read_text(encoding="utf-8"))
+            st["status"] = "rejected"
+            write_status(d, st)
+        except (OSError, ValueError):
+            pass
+    emit_event(
+        d,
+        "boss",
+        "approval_rejected",
+        {"approver": approver, "reason": reason},
+    )
+    return approval
+
+
+def write_task_audit(
+    task_dir_path,
+    status,
+    risk_level="low",
+    approval_gate=True,
+    attempt_id=None,
+    task_id=None,
+):
+    """跑后审计：只汇总已有事件/文件生成 audit.json 并发射 audit_written 事件。"""
+    d = Path(task_dir_path)
+    resolved_task_id = task_id or (status or {}).get("id") or d.name
+    events = read_events(d, limit=None)
+
+    executor_reports = 0
+    verified_exists = 0
+    verified_missing = 0
+    inbox_consumed = 0
+
+    for ev in events:
+        ev_type = ev.get("type")
+        if ev_type == "executor_reported":
+            executor_reports += 1
+            data = ev.get("data") or {}
+            for item in data.get("verifiedArtifacts") or []:
+                if isinstance(item, dict) and item.get("exists") is True:
+                    verified_exists += 1
+                else:
+                    verified_missing += 1
+        elif ev_type == "message_consumed":
+            inbox_consumed += 1
+
+    approval = _read_approval(d)
+    if isinstance(approval, dict) and approval.get("status"):
+        approval_status = approval["status"]
+    elif not approval_gate:
+        approval_status = "skipped"
+    elif risk_level == "low":
+        approval_status = "not_required"
+    else:
+        approval_status = "none"
+
+    audit = {
+        "schema": 1,
+        "taskId": resolved_task_id,
+        "attempts": len((status or {}).get("attempts") or []),
+        "reviewRounds": int((status or {}).get("reviewRounds") or 0),
+        "executorReports": executor_reports,
+        "verifiedArtifacts": {
+            "total": verified_exists + verified_missing,
+            "exists": verified_exists,
+            "missing": verified_missing,
+        },
+        "inboxConsumed": inbox_consumed,
+        "riskLevel": risk_level,
+        "approvalStatus": approval_status,
+        "finishedAt": _now_iso(),
+    }
+    atomic_write_text(
+        d / "audit.json",
+        json.dumps(audit, ensure_ascii=False, indent=2) + "\n",
+    )
+    emit_event(
+        d,
+        "system",
+        "audit_written",
+        {
+            "file": "audit.json",
+            "riskLevel": audit["riskLevel"],
+            "approvalStatus": audit["approvalStatus"],
+            "attempts": audit["attempts"],
+            "reviewRounds": audit["reviewRounds"],
+            "executorReports": audit["executorReports"],
+            "verifiedArtifacts": audit["verifiedArtifacts"],
+            "inboxConsumed": audit["inboxConsumed"],
+        },
+        attempt_id=attempt_id,
+        task_id=resolved_task_id,
+    )
+    return audit
+
+
 def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30):
     """跑一个任务：监工派活给执行、验收、打回（监工提示词内含最大轮次）。
 
@@ -1907,6 +2214,57 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             return
 
     try:
+        brief_text, acceptance_text = _read_task_brief_acceptance(d)
+        brief_hash = _sha256_text(brief_text)
+        acceptance_hash = _sha256_text(acceptance_text)
+        risk = scan_brief_risk(brief_text, acceptance_text)
+        risk_level = risk["level"]
+        approval_gate = bool((cfg.get("settings") or {}).get("approvalGate", True))
+
+        if approval_gate and risk_level == "high":
+            approval = _read_approval(d)
+            if isinstance(approval, dict) and approval.get("status") == "rejected":
+                if status.get("status") != "rejected":
+                    status["status"] = "rejected"
+                    save_status()
+                log(f"[{_now_iso()}] 审批已拒绝，任务不启动")
+                return status
+
+            approved_ok = (
+                isinstance(approval, dict)
+                and approval.get("status") == "approved"
+                and approval.get("approvedBriefHash") == brief_hash
+            )
+            if not approved_ok:
+                approval_payload = {
+                    "schema": 1,
+                    "briefHash": brief_hash,
+                    "acceptanceHash": acceptance_hash,
+                    "riskHits": risk["hits"],
+                    "requestedAt": _now_iso(),
+                    "status": "pending",
+                }
+                atomic_write_text(
+                    d / "approval.json",
+                    json.dumps(approval_payload, ensure_ascii=False, indent=2) + "\n",
+                )
+                status["status"] = "waiting_approval"
+                save_status()
+                emit_event(
+                    d,
+                    "system",
+                    "approval_requested",
+                    {
+                        "briefHash": brief_hash,
+                        "acceptanceHash": acceptance_hash,
+                        "riskHits": risk["hits"],
+                        "hitCount": len(risk["hits"]),
+                    },
+                    task_id=task_id,
+                )
+                log(f"[{_now_iso()}] 检测到高风险信号（{len(risk['hits'])} 项），进入 waiting_approval，等待审批")
+                return status
+
         executor = get_employee(cfg, (cfg["roles"].get("executor") or {}).get("employeeId"))
         if executor is None:
             raise ValueError("执行工位没有配置员工")
@@ -2020,6 +2378,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                     save_status()
                     emit_event(d, "system", "run_finished", {"verdict": "fail"},
                                attempt_id=attempt_id, task_id=task_id)
+                    write_task_audit(
+                        d, status, risk_level=risk_level, approval_gate=approval_gate,
+                        attempt_id=attempt_id, task_id=task_id,
+                    )
                     log("结果: FAIL（验收不合格，不换人重试，不跑 Reviewer）")
                     return status
 
@@ -2069,6 +2431,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 save_status()
                 emit_event(d, "system", "run_finished", {"verdict": "pass"},
                            attempt_id=passed_attempt_id, task_id=task_id)
+                write_task_audit(
+                    d, status, risk_level=risk_level, approval_gate=approval_gate,
+                    attempt_id=passed_attempt_id, task_id=task_id,
+                )
                 log("结果: PASS")
                 return status
 
@@ -2164,6 +2530,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 save_status()
                 emit_event(d, "system", "run_finished", {"verdict": "pass"},
                            attempt_id=passed_attempt_id, task_id=task_id)
+                write_task_audit(
+                    d, status, risk_level=risk_level, approval_gate=approval_gate,
+                    attempt_id=passed_attempt_id, task_id=task_id,
+                )
                 log("结果: PASS（独立 Reviewer 复核通过）")
                 return status
 
@@ -2173,6 +2543,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 save_status()
                 emit_event(d, "system", "run_finished", {"verdict": "fail"},
                            attempt_id=passed_attempt_id, task_id=task_id)
+                write_task_audit(
+                    d, status, risk_level=risk_level, approval_gate=approval_gate,
+                    attempt_id=passed_attempt_id, task_id=task_id,
+                )
                 log("结果: FAIL（独立 Reviewer 否决）")
                 return status
 
@@ -2191,6 +2565,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                            attempt_id=passed_attempt_id, task_id=task_id)
                 emit_event(d, "system", "run_finished", {"verdict": "blocked"},
                            attempt_id=passed_attempt_id, task_id=task_id)
+                write_task_audit(
+                    d, status, risk_level=risk_level, approval_gate=approval_gate,
+                    attempt_id=passed_attempt_id, task_id=task_id,
+                )
                 log(f"结果: BLOCKED（Reviewer 返工已达上限 {review_max_rounds} 轮，等待老板仲裁）")
                 return status
 

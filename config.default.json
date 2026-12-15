@@ -4,6 +4,7 @@
     "healthTimeoutMs": 15000,
     "maxRounds": 2,
     "reviewMaxRounds": 2,
+    "approvalGate": true,
     "taskTimeoutMs": 1800000,
     "tasksDir": "tasks",
     "glassEffect": false,
