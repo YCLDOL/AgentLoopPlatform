@@ -38,7 +38,48 @@ except Exception:  # noqa: BLE001 - UI 库缺失/损坏都回退原生控件
 
 
 class FButton(PushButton if FLUENT else QPushButton):
-    """普通按钮：Fluent PushButton / 原生 QPushButton，构造签名一致。"""
+    """普通按钮：Fluent PushButton / 原生 QPushButton，构造签名一致。
+
+    Fluent 版自带浅色绘制忽略应用 QSS，故组件级锁定午夜蓝面 +
+    10px 圆角；objectName 变体一并写全，避免组件样式盖掉应用级变体。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if FLUENT:
+            self.setStyleSheet(
+                f"PushButton {{ background: {SURFACE}; color: {TEXT}; "
+                f"border: 1px solid {BORDER}; border-radius: 10px; "
+                "padding: 6px 12px; }"
+                f"PushButton:hover {{ background: {MUTED}; "
+                f"border-color: {BORDER_STRONG}; }}"
+                f"PushButton:pressed {{ background: {SECONDARY}; }}"
+                f"PushButton:focus {{ border: 1px solid {ACCENT}; }}"
+                f"PushButton:disabled {{ color: {GRAY}; background: {SURFACE}; }}"
+                "PushButton#settingsBtn { text-align: left; padding: 8px 12px; }"
+                f"PushButton#dangerBtn {{ background: {DANGER_BG}; color: #FFFFFF; "
+                f"font-weight: bold; border-color: {DANGER_BORDER}; padding: 6px 14px; }}"
+                f"PushButton#dangerBtn:hover {{ background: {DANGER_HOVER}; }}"
+                f"PushButton#dangerBtn:pressed {{ background: {DANGER_PRESSED}; }}"
+                f"PushButton#secondaryActionBtn {{ background: {PRIMARY_SURFACE}; "
+                "font-weight: bold; padding: 6px 14px; }"
+                f"PushButton#sendBtn {{ background: {ACCENT_STRONG}; color: #FFFFFF; "
+                f"border-color: {ACCENT}; font-weight: bold; padding: 6px 16px; }}"
+                f"PushButton#sendBtn:hover {{ background: {ACCENT_HOVER}; }}"
+                f"PushButton#sendBtn:pressed {{ background: {ACCENT_PRESSED}; }}"
+                "PushButton#viewTabBtn, PushButton#quotaTab { background: transparent; "
+                f"border: 1px solid transparent; color: {TEXT_DIM}; "
+                "padding: 5px 14px; font-weight: bold; }"
+                f"PushButton#viewTabBtn:hover, PushButton#quotaTab:hover "
+                f"{{ background: {MUTED}; color: {TEXT}; }}"
+                f"PushButton#viewTabBtn:checked, PushButton#quotaTab:checked "
+                f"{{ background: {MUTED}; color: {TEXT}; border: 1px solid {BORDER}; "
+                f"border-bottom: 2px solid {ACCENT}; }}"
+                "PushButton#quotaTitle { background: transparent; border: none; "
+                f"color: {TEXT}; font-family: {FONT_MONO}; font-size: 14px; "
+                "font-weight: bold; padding: 4px 2px; text-align: left; }"
+                f"PushButton#quotaTitle:hover {{ background: transparent; "
+                f"color: {GREEN_TEXT}; border: none; }}"
+                "PushButton#quotaSmallBtn { padding: 5px 12px; font-size: 12px; }")
 
 
 class FPrimaryButton(PrimaryPushButton if FLUENT else QPushButton):
@@ -64,7 +105,24 @@ class FPrimaryButton(PrimaryPushButton if FLUENT else QPushButton):
 
 
 class FComboBox(ComboBox if FLUENT else QComboBox):
-    """下拉框。Fluent 版 addItem 第二参是 icon，这里统一成 (text, userData)。"""
+    """下拉框。Fluent 版 addItem 第二参是 icon，这里统一成 (text, userData)。
+    Fluent 版自带浅色绘制，组件级锁定午夜蓝面 + 10px 圆角 + 深色弹窗。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if FLUENT:
+            self.setStyleSheet(
+                f"ComboBox {{ background: {SURFACE}; color: {TEXT}; "
+                f"border: 1px solid {BORDER}; border-radius: 10px; "
+                "padding: 5px 10px; min-height: 20px; }"
+                f"ComboBox:hover {{ background: {MUTED}; "
+                f"border-color: {BORDER_STRONG}; }}"
+                f"ComboBox:focus {{ border: 1px solid {ACCENT}; }}"
+                f"ComboBox QAbstractItemView {{ background: {SURFACE}; "
+                f"color: {TEXT}; border: 1px solid {BORDER}; "
+                "border-radius: 12px; outline: none; "
+                f"selection-background-color: {MUTED}; "
+                f"selection-color: {TEXT}; }}")
 
     def addItem(self, text, user_data=None):
         if FLUENT:
@@ -127,11 +185,33 @@ class FSwitch(SwitchButton if FLUENT else QCheckBox):
 
 
 class FListWidget(ListWidget if FLUENT else QListWidget):
-    """列表：Fluent 版带平滑滚动，API 与 QListWidget 一致。"""
+    """列表：Fluent 版带平滑滚动，API 与 QListWidget 一致。
+    组件级锁定透明底 + 列表项 10px 圆角，避免 Fluent 浅色面。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if FLUENT:
+            self.setStyleSheet(
+                "ListWidget { background: transparent; border: none; "
+                f"outline: none; color: {TEXT}; }}"
+                "ListWidget::item { border: 1px solid transparent; "
+                "border-left: 3px solid transparent; border-radius: 10px; "
+                "padding: 4px 6px; }"
+                f"ListWidget::item:hover {{ background: {MUTED}; }}"
+                f"ListWidget::item:selected {{ background: {MUTED}; "
+                f"color: {TEXT}; border: 1px solid {BORDER}; "
+                f"border-left: 3px solid {ACCENT}; }}")
 
 
 class FScrollArea(ScrollArea if FLUENT else QScrollArea):
-    """滚动区：Fluent 版带平滑滚动。"""
+    """滚动区：Fluent 版带平滑滚动。透明底融入主区，不露浅色块。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if FLUENT:
+            self.setStyleSheet(
+                "ScrollArea { background: transparent; border: none; }"
+                "ScrollArea > QWidget > QWidget { background: transparent; }")
 
 
 class FProgressBar(ProgressBar if FLUENT else QProgressBar):
@@ -154,8 +234,11 @@ class FMenu(RoundMenu if FLUENT else QMenu):
 
 
 def make_card(object_name=None):
-    """卡片容器：Fluent CardWidget（自带圆角/悬停）/ 原生 QFrame + QSS。"""
-    card = CardWidget() if FLUENT else QFrame()
+    """卡片容器：一律 QFrame + QSS。
+
+    Fluent CardWidget 自带浅色绘制、忽略应用 QSS 底色（截图浅灰大块
+    的来源），故不用；圆角/边框/底色全走五档圆角体系的 QSS。"""
+    card = QFrame()
     if object_name:
         card.setObjectName(object_name)
     return card
@@ -179,6 +262,10 @@ def style_segmented(segmented):
     """把 Fluent 分段页签指示条锁定为降饱和 accent。"""
     if FLUENT and hasattr(segmented, "setIndicatorColor"):
         segmented.setIndicatorColor(ACCENT, ACCENT)
+    if FLUENT:
+        segmented.setStyleSheet(
+            f"SegmentedWidget {{ background: {SURFACE}; "
+            f"border: 1px solid {BORDER}; border-radius: 10px; }}")
     return segmented
 
 
@@ -385,7 +472,9 @@ def build_style(glass=True):
     return f"""
 QMainWindow, .QWidget {{ background: {main_bg}; color: {TEXT};
     font-family: {FONT}; font-size: 13px; }}
-QFrame#sidebar {{ background: {sidebar_bg}; border: none; }}
+QFrame#sidebar {{ background: {sidebar_bg}; border: none;
+    border-right: 1px solid {border}; }}
+QWidget#mainArea {{ background: {main_bg}; }}
 /* 左右分隔手柄：命中区 6px，视觉 1px 发丝线，悬停变 accent。 */
 QSplitter#mainSplitter {{ background: transparent; border: none; }}
 QSplitter#mainSplitter::handle {{ background: transparent; border: none; }}
@@ -472,9 +561,29 @@ QFrame#card, CardWidget#card {{ background: {card}; border: 1px solid {border};
     border-bottom: 2px solid {ACCENT}; }}
 QFrame#msg {{ background: transparent; border: none; }}
 .QScrollArea {{ border: none; background: transparent; }}
+QScrollArea > QWidget > QWidget {{ background: transparent; }}
+QWidget#qt_scrollarea_viewport {{ background: transparent; }}
+/* Fluent 控件类型选择器兜底（组件级样式为主，这里防漏网浅色面） */
+PushButton {{ background: {card}; color: {TEXT}; border: 1px solid {border};
+    border-radius: 10px; padding: 6px 12px; }}
+ComboBox {{ background: {card}; color: {TEXT}; border: 1px solid {border};
+    border-radius: 10px; padding: 5px 10px; }}
+ListWidget {{ background: transparent; border: none; color: {TEXT}; }}
+SegmentedWidget {{ background: {card}; border: 1px solid {border};
+    border-radius: 10px; }}
 /* 类型选择器匹配 Fluent ScrollArea 子类；只作用于滚动区本身，
    不像控件级无选择器样式表那样级联抹掉子控件背景/边框。 */
 QScrollArea {{ border: none; background: transparent; }}
+QScrollArea > QWidget > QWidget {{ background: transparent; }}
+QWidget#qt_scrollarea_viewport {{ background: transparent; }}
+/* Fluent 控件类型选择器兜底（组件级样式为主，这里防漏网浅色面） */
+PushButton {{ background: {card}; color: {TEXT}; border: 1px solid {border};
+    border-radius: 10px; padding: 6px 12px; }}
+ComboBox {{ background: {card}; color: {TEXT}; border: 1px solid {border};
+    border-radius: 10px; padding: 5px 10px; }}
+ListWidget {{ background: transparent; border: none; color: {TEXT}; }}
+SegmentedWidget {{ background: {card}; border: 1px solid {border};
+    border-radius: 10px; }}
 QScrollBar:vertical {{ background: transparent; width: 6px; margin: 2px; }}
 QScrollBar::handle:vertical {{ background: {BORDER_STRONG}; border-radius: 3px;
     min-height: 28px; }}
@@ -2139,6 +2248,7 @@ class MainWindow(QMainWindow):
 
     def _build_main(self):
         main = QWidget()
+        main.setObjectName("mainArea")
         lay = QVBoxLayout(main)
         lay.setContentsMargins(16, 12, 16, 12)
         lay.setSpacing(8)
