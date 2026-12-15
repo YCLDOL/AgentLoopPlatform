@@ -26,6 +26,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
 
 IS_WIN = os.name == "nt"
 if IS_WIN:
@@ -41,6 +42,9 @@ _RE_TASK_ID_BAD = re.compile(r"[\\/]|\.\.")
 _RE_SLUG_BAD = re.compile(r"[^a-z0-9一-龥]+")
 _RE_VERDICT = re.compile(r"\b(PASS|FAIL)\b")
 VALID_REVIEW_VERDICTS = ("PASS", "NEEDS_REVISION", "FAIL")
+VALID_EMPLOYEE_TYPES = ("cli", "api", "manual")
+ALLOWED_COMMAND_PLACEHOLDERS = frozenset({"model", "effort", "prompt", "cwd", "promptFile"})
+_RE_CMD_PLACEHOLDER = re.compile(r"\{([^{}]+)\}")
 
 _ROLLUP_CACHE_LOCK = threading.Lock()
 _ROLLUP_CACHE = {"key": None, "result": None}
@@ -485,9 +489,15 @@ def validate_config_dict(data):
         if key in data and not isinstance(data[key], list):
             raise ValueError(f"配置段 {key} 必须是列表")
     for emp in data.get("employees") or []:
-        if not isinstance(emp, dict) or not emp.get("id"):
-            raise ValueError("employees 里有条目缺少 id")
-    return merge_config_defaults(data)
+        validate_employee_config(emp)
+    merged = merge_config_defaults(data)
+    for role_name in ("executor", "reviewer"):
+        emp_id = (merged.get("roles", {}).get(role_name) or {}).get("employeeId")
+        if emp_id:
+            emp = get_employee(merged, emp_id)
+            if emp is not None:
+                validate_employee_config(emp, role=role_name)
+    return merged
 
 
 def export_config(cfg, dest):
@@ -590,17 +600,22 @@ def swap_role(cfg, role, employee_id):
     emp = get_employee(cfg, employee_id)
     if emp is None:
         raise ValueError(f"未知员工: {employee_id}")
-    if role == "reviewer" and emp.get("type") == "api":
-        raise ValueError(f"API 型员工 {employee_id} 无法读取本地文件，不能担任 reviewer")
+    if role in ("executor", "reviewer"):
+        validate_employee_config(emp, role=role)
     old = r.get("employeeId")
     r["employeeId"] = employee_id
     fb = [i for i in (r.get("fallback") or []) if i != employee_id and i != old]
     if role == "reviewer":
-        def _not_api(eid):
+        def _can_review(eid):
             e = get_employee(cfg, eid)
-            return e is None or e.get("type") != "api"
-        fb = [i for i in fb if _not_api(i)]
-        if old and old != employee_id and _not_api(old):
+            if e is None:
+                return True
+            try:
+                return bool(make_adapter(e).capabilities().get("can_review"))
+            except ValueError:
+                return False
+        fb = [i for i in fb if _can_review(i)]
+        if old and old != employee_id and _can_review(old):
             r["fallback"] = [old] + fb
         else:
             r["fallback"] = fb
@@ -734,100 +749,350 @@ def executor_dispatch_command(employee):
     return filled
 
 
+# ---------- 员工适配器接口层（v2.6） ----------
+
+@runtime_checkable
+class EmployeeAdapter(Protocol):
+    """统一员工适配器协议：屏蔽 CLI / API / Manual 调用差异。"""
+
+    def health_check(self, timeout_ms: int | None = None) -> dict[str, Any]:
+        """返回 {ok: bool|None, detail: str}"""
+        ...
+
+    def run(
+        self,
+        prompt: str,
+        workdir: str | Path | None = None,
+        timeout: float | int | None = None,
+        env: dict[str, str] | None = None,
+        on_output: Any = None,
+    ) -> dict[str, Any]:
+        """返回 {exit_code, stdout, stderr, duration_ms, session_id}（可含 timed_out/command）"""
+        ...
+
+    def capabilities(self) -> dict[str, Any]:
+        """返回 {type, can_execute, can_review, supports_stdin_file, supports_session_resume}"""
+        ...
+
+
+class CliAdapter:
+    """CLI 型员工适配器：命令模板 + stdinFile + 进程树超时杀。"""
+
+    def __init__(self, employee_config: dict[str, Any]):
+        self.config = employee_config
+
+    def capabilities(self) -> dict[str, Any]:
+        return {
+            "type": "cli",
+            "can_execute": True,
+            "can_review": True,
+            "supports_stdin_file": bool(self.config.get("stdinFile")),
+            "supports_session_resume": True,
+        }
+
+    def health_check(self, timeout_ms: int | None = None) -> dict[str, Any]:
+        if self.config.get("enabled") is False:
+            return {"ok": False, "detail": "未启用（enabled=false）"}
+        hc = self.config.get("healthCheck")
+        if not hc:
+            return {"ok": None, "detail": "未配置健康检查命令"}
+        effective_timeout = 15000 if timeout_ms is None else timeout_ms
+        r = spawn_with_timeout(hc, timeout_ms=effective_timeout)
+        if r["timedOut"]:
+            return {"ok": False, "detail": f"健康检查超时（>{effective_timeout}ms）: {hc}"}
+        lines = (r["stdout"] or r["stderr"] or "").strip().splitlines()
+        first = lines[0] if lines else ""
+        return {"ok": r["code"] == 0, "detail": f"exit={r['code']} {first}".strip()}
+
+    def run(
+        self,
+        prompt: str,
+        workdir: str | Path | None = None,
+        timeout: float | int | None = None,
+        env: dict[str, str] | None = None,
+        on_output: Any = None,
+    ) -> dict[str, Any]:
+        if self.config.get("enabled") is False:
+            return {
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": f"员工 {self.config.get('id', '')} 未启用（enabled=false）",
+                "duration_ms": 0,
+                "session_id": None,
+                "timed_out": False,
+                "command": "",
+            }
+        if self.config.get("stdinFile") and workdir:
+            Path(workdir, self.config["stdinFile"]).write_text(prompt, encoding="utf-8")
+            command = executor_dispatch_command(self.config)
+        else:
+            command = fill_template(self.config.get("command"), self.config)
+        run_env = {"AGENT_LOOP_PROMPT": prompt, "AGENT_LOOP_CWD": str(workdir or "")}
+        if env:
+            run_env.update(env)
+        timeout_ms = int(timeout * 1000) if timeout is not None else None
+        r = spawn_with_timeout(
+            command, cwd=workdir, timeout_ms=timeout_ms, env=run_env, on_output=on_output,
+        )
+        session_id = _extract_session_id(f"{r['stdout']}\n{r['stderr']}")
+        return {
+            "exit_code": r["code"],
+            "stdout": r["stdout"],
+            "stderr": r["stderr"],
+            "duration_ms": r["durationMs"],
+            "session_id": session_id,
+            "timed_out": r["timedOut"],
+            "command": command,
+        }
+
+
+class ApiAdapter:
+    """API 型员工适配器：OpenAI 兼容纯文本接口，不能执行本地命令或审查本地产物。"""
+
+    def __init__(self, employee_config: dict[str, Any]):
+        self.config = employee_config
+
+    def capabilities(self) -> dict[str, Any]:
+        return {
+            "type": "api",
+            "can_execute": False,
+            "can_review": False,
+            "supports_stdin_file": False,
+            "supports_session_resume": False,
+        }
+
+    def health_check(self, timeout_ms: int | None = None) -> dict[str, Any]:
+        if self.config.get("enabled") is False:
+            return {"ok": False, "detail": "未启用（enabled=false）"}
+        key_env = self.config.get("apiKeyEnv") or "AGENT_LOOP_API_KEY"
+        has = bool(os.environ.get(key_env))
+        return {
+            "ok": has,
+            "detail": (f"环境变量 {key_env} 已设置（未做联网验证）" if has
+                       else f"环境变量 {key_env} 未设置"),
+        }
+
+    def run(
+        self,
+        prompt: str,
+        workdir: str | Path | None = None,
+        timeout: float | int | None = None,
+        env: dict[str, str] | None = None,
+        on_output: Any = None,
+    ) -> dict[str, Any]:
+        if self.config.get("enabled") is False:
+            return {
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": f"员工 {self.config.get('id', '')} 未启用（enabled=false）",
+                "duration_ms": 0,
+                "session_id": None,
+                "timed_out": False,
+                "command": "",
+            }
+        key_env = self.config.get("apiKeyEnv") or "AGENT_LOOP_API_KEY"
+        key = (env or {}).get(key_env) or os.environ.get(key_env)
+        base = str(self.config.get("baseUrl") or "").rstrip("/")
+        cmd_desc = f"POST {base}/chat/completions (model={self.config.get('model')})"
+        if not key:
+            err_msg = f"Authentication required: 环境变量 {key_env} 未设置（API Key 只从环境变量读）"
+            if on_output:
+                on_output(err_msg)
+            return {
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": err_msg,
+                "duration_ms": 0,
+                "session_id": None,
+                "timed_out": False,
+                "command": cmd_desc,
+            }
+        started = time.time()
+        req = urllib.request.Request(
+            f"{base}/chat/completions",
+            data=json.dumps({
+                "model": self.config.get("model"),
+                "messages": [{"role": "user", "content": prompt}],
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as res:
+                data = json.loads(res.read().decode("utf-8", "replace"))
+            out = ""
+            choices = data.get("choices") or []
+            if choices:
+                out = (choices[0].get("message") or {}).get("content") or ""
+            if on_output and out:
+                on_output(out)
+            return {
+                "exit_code": 0,
+                "stdout": out,
+                "stderr": "",
+                "duration_ms": int((time.time() - started) * 1000),
+                "session_id": None,
+                "timed_out": False,
+                "command": cmd_desc,
+            }
+        except urllib.error.HTTPError as err:
+            body = err.read().decode("utf-8", "replace")[:500] if err.fp else ""
+            err_msg = f"API HTTP {err.code}: {body}"
+            if on_output:
+                on_output(err_msg)
+            return {
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": err_msg,
+                "duration_ms": int((time.time() - started) * 1000),
+                "session_id": None,
+                "timed_out": False,
+                "command": cmd_desc,
+            }
+        except Exception as err:  # noqa: BLE001
+            timed_out = isinstance(err, TimeoutError) or "timed out" in str(err).lower()
+            err_msg = "API 请求超时" if timed_out else str(err)
+            if on_output:
+                on_output(err_msg)
+            return {
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": err_msg,
+                "duration_ms": int((time.time() - started) * 1000),
+                "session_id": None,
+                "timed_out": timed_out,
+                "command": cmd_desc,
+            }
+
+
+class ManualAdapter:
+    """外部/人工工位占位适配器：平台不直接调用。"""
+
+    def __init__(self, employee_config: dict[str, Any]):
+        self.config = employee_config
+
+    def capabilities(self) -> dict[str, Any]:
+        return {
+            "type": "manual",
+            "can_execute": False,
+            "can_review": False,
+            "supports_stdin_file": False,
+            "supports_session_resume": False,
+        }
+
+    def health_check(self, timeout_ms: int | None = None) -> dict[str, Any]:
+        return {"ok": True, "detail": "外部/人工员工，无需检查"}
+
+    def run(
+        self,
+        prompt: str,
+        workdir: str | Path | None = None,
+        timeout: float | int | None = None,
+        env: dict[str, str] | None = None,
+        on_output: Any = None,
+    ) -> dict[str, Any]:
+        return {
+            "exit_code": 1,
+            "stdout": "",
+            "stderr": f"员工 {self.config.get('id', '')} 是外部/人工员工，平台无法直接调用",
+            "duration_ms": 0,
+            "session_id": None,
+            "timed_out": False,
+            "command": "",
+        }
+
+
+def make_adapter(employee_config: dict[str, Any]) -> EmployeeAdapter:
+    """按 employee_config['type'] 分发适配器；未知 type 抛 ValueError。"""
+    if not isinstance(employee_config, dict):
+        raise ValueError("员工配置必须是对象")
+    emp_type = employee_config.get("type")
+    if emp_type == "cli":
+        return CliAdapter(employee_config)
+    if emp_type == "api":
+        return ApiAdapter(employee_config)
+    if emp_type == "manual":
+        return ManualAdapter(employee_config)
+    raise ValueError(f"未知员工类型: {emp_type!r}（仅支持 {'/'.join(VALID_EMPLOYEE_TYPES)}）")
+
+
+def validate_employee_config(employee_config: dict[str, Any], role: str | None = None) -> dict[str, Any]:
+    """校验员工配置：必填字段、command 占位合法性、角色能力约束（如 api 型禁任 executor/reviewer）。"""
+    if not isinstance(employee_config, dict):
+        raise ValueError("员工配置必须是对象")
+    emp_id = employee_config.get("id")
+    if not isinstance(emp_id, str) or not emp_id.strip():
+        raise ValueError("employees 里有条目缺少有效 id")
+    emp_type = employee_config.get("type")
+    if emp_type not in VALID_EMPLOYEE_TYPES:
+        raise ValueError(f"员工 {emp_id} 的 type 非法: {emp_type!r}（仅支持 {'/'.join(VALID_EMPLOYEE_TYPES)}）")
+
+    if emp_type == "cli":
+        cmd = employee_config.get("command")
+        if not isinstance(cmd, str) or not cmd.strip():
+            raise ValueError(f"CLI 员工 {emp_id} 缺少必填字段 command")
+        unknown_ph = [p for p in _RE_CMD_PLACEHOLDER.findall(cmd) if p not in ALLOWED_COMMAND_PLACEHOLDERS]
+        if unknown_ph:
+            raise ValueError(
+                f"CLI 员工 {emp_id} 的 command 含非法占位符: {', '.join('{' + p + '}' for p in unknown_ph)}"
+            )
+    elif emp_type == "api":
+        base_url = employee_config.get("baseUrl")
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise ValueError(f"API 员工 {emp_id} 缺少必填字段 baseUrl")
+        model = employee_config.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError(f"API 员工 {emp_id} 缺少必填字段 model")
+
+    if role in ("executor", "reviewer"):
+        caps = make_adapter(employee_config).capabilities()
+        if role == "executor" and not caps.get("can_execute"):
+            raise ValueError(f"{emp_type} 型员工 {emp_id} 不具备本地执行能力，不能担任 executor")
+        if role == "reviewer" and not caps.get("can_review"):
+            raise ValueError(f"{emp_type} 型员工 {emp_id} 无法读取本地文件，不能担任 reviewer")
+
+    return employee_config
+
+
 def run_api_employee(employee, prompt, timeout_ms=None):
-    key_env = employee.get("apiKeyEnv") or "AGENT_LOOP_API_KEY"
-    key = os.environ.get(key_env)
-    if not key:
-        return {"code": 1, "stdout": "",
-                "stderr": f"Authentication required: 环境变量 {key_env} 未设置（API Key 只从环境变量读）",
-                "timedOut": False, "durationMs": 0}
-    base = str(employee.get("baseUrl") or "").rstrip("/")
-    started = time.time()
-    req = urllib.request.Request(
-        f"{base}/chat/completions",
-        data=json.dumps({
-            "model": employee.get("model"),
-            "messages": [{"role": "user", "content": prompt}],
-        }).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=(timeout_ms / 1000.0) if timeout_ms else None) as res:
-            data = json.loads(res.read().decode("utf-8", "replace"))
-        out = ""
-        choices = data.get("choices") or []
-        if choices:
-            out = (choices[0].get("message") or {}).get("content") or ""
-        return {"code": 0, "stdout": out, "stderr": "", "timedOut": False,
-                "durationMs": int((time.time() - started) * 1000)}
-    except urllib.error.HTTPError as err:
-        body = err.read().decode("utf-8", "replace")[:500] if err.fp else ""
-        return {"code": 1, "stdout": "", "stderr": f"API HTTP {err.code}: {body}",
-                "timedOut": False, "durationMs": int((time.time() - started) * 1000)}
-    except Exception as err:  # noqa: BLE001
-        timed_out = isinstance(err, TimeoutError) or "timed out" in str(err).lower()
-        return {"code": 1, "stdout": "",
-                "stderr": "API 请求超时" if timed_out else str(err),
-                "timedOut": timed_out,
-                "durationMs": int((time.time() - started) * 1000)}
+    adapter = ApiAdapter(employee)
+    res = adapter.run(prompt, timeout=(timeout_ms / 1000.0) if timeout_ms is not None else None)
+    return {
+        "code": res["exit_code"],
+        "stdout": res["stdout"],
+        "stderr": res["stderr"],
+        "timedOut": res["timed_out"],
+        "durationMs": res["duration_ms"],
+    }
 
 
 def run_employee(employee, prompt, cwd=None, timeout_ms=None, on_output=None):
-    """调用一个员工干一轮活。返回 {code, stdout, stderr, timedOut, durationMs, command}"""
+    """调用一个员工干一轮活（经 EmployeeAdapter）。返回 {code, stdout, stderr, timedOut, durationMs, command, session_id}"""
     if employee is None:
         raise ValueError("员工不存在")
-    if employee.get("enabled") is False:
-        return {"code": 1, "stdout": "", "stderr": f"员工 {employee['id']} 未启用（enabled=false）",
-                "timedOut": False, "durationMs": 0, "command": ""}
-    if employee.get("type") == "manual":
-        return {"code": 1, "stdout": "", "stderr": f"员工 {employee['id']} 是外部/人工员工，平台无法直接调用",
-                "timedOut": False, "durationMs": 0, "command": ""}
-    if employee.get("type") == "api":
-        r = run_api_employee(employee, prompt, timeout_ms=timeout_ms)
-        if on_output and r["stdout"]:
-            on_output(r["stdout"])
-        if on_output and r["stderr"]:
-            on_output(r["stderr"])
-        r["command"] = f"POST {employee.get('baseUrl')}/chat/completions (model={employee.get('model')})"
-        return r
-    # cli 型员工（能自己调工具：读写文件、跑命令）
-    if employee.get("stdinFile") and cwd:
-        Path(cwd, employee["stdinFile"]).write_text(prompt, encoding="utf-8")
-        command = executor_dispatch_command(employee)
-    else:
-        command = fill_template(employee.get("command"), employee)
-    r = spawn_with_timeout(
-        command, cwd=cwd, timeout_ms=timeout_ms,
-        env={"AGENT_LOOP_PROMPT": prompt, "AGENT_LOOP_CWD": str(cwd or "")},
+    adapter = make_adapter(employee)
+    res = adapter.run(
+        prompt,
+        workdir=cwd,
+        timeout=(timeout_ms / 1000.0) if timeout_ms is not None else None,
         on_output=on_output,
     )
-    r["command"] = command
-    return r
+    return {
+        "code": res["exit_code"],
+        "stdout": res["stdout"],
+        "stderr": res["stderr"],
+        "timedOut": res["timed_out"],
+        "durationMs": res["duration_ms"],
+        "command": res["command"],
+        "session_id": res["session_id"],
+    }
 
 
 def health_check_employee(cfg, employee):
     timeout_ms = cfg["settings"]["healthTimeoutMs"]
-    if employee.get("type") == "manual":
-        return {"id": employee["id"], "ok": True, "detail": "外部/人工员工，无需检查"}
-    if employee.get("enabled") is False:
-        return {"id": employee["id"], "ok": False, "detail": "未启用（enabled=false）"}
-    if employee.get("type") == "api":
-        key_env = employee.get("apiKeyEnv") or "AGENT_LOOP_API_KEY"
-        has = bool(os.environ.get(key_env))
-        return {"id": employee["id"], "ok": has,
-                "detail": f"环境变量 {key_env} 已设置（未做联网验证）" if has
-                          else f"环境变量 {key_env} 未设置"}
-    if not employee.get("healthCheck"):
-        return {"id": employee["id"], "ok": None, "detail": "未配置健康检查命令"}
-    r = spawn_with_timeout(employee["healthCheck"], timeout_ms=timeout_ms)
-    if r["timedOut"]:
-        return {"id": employee["id"], "ok": False,
-                "detail": f"健康检查超时（>{timeout_ms}ms）: {employee['healthCheck']}"}
-    lines = (r["stdout"] or r["stderr"] or "").strip().splitlines()
-    first = lines[0] if lines else ""
-    return {"id": employee["id"], "ok": r["code"] == 0,
-            "detail": f"exit={r['code']} {first}".strip()}
+    adapter = make_adapter(employee)
+    res = adapter.health_check(timeout_ms=timeout_ms)
+    return {"id": employee["id"], "ok": res["ok"], "detail": res["detail"]}
 
 
 def health_all(cfg):
@@ -896,19 +1161,25 @@ def parse_agy_quota(data):
 
 
 def fetch_agy_quota(timeout_ms=30000):
-    """跑 `agy usage --json` 取模型配额。失败返回结构化错误，绝不抛异常。
+    """跑 `agy usage --json` 取模型配额（经 CliAdapter）。失败返回结构化错误，绝不抛异常。
 
-    agy usage 历史上可能挂起，所以走 spawn_with_timeout（超时杀整棵进程树）。
+    agy usage 历史上可能挂起，所以走 CliAdapter -> spawn_with_timeout（超时杀整棵进程树）。
     """
-    r = spawn_with_timeout("agy usage --json", timeout_ms=timeout_ms)
-    if r.get("timedOut"):
+    adapter = make_adapter({
+        "id": "agy",
+        "type": "cli",
+        "command": "agy usage --json",
+        "enabled": True,
+    })
+    r = adapter.run("", timeout=(timeout_ms / 1000.0) if timeout_ms is not None else None)
+    if r.get("timed_out"):
         return {"ok": False, "groups": [],
                 "error": f"agy usage 超时（>{timeout_ms // 1000} 秒）"}
     groups = parse_agy_quota(r.get("stdout") or "")
     if groups:
         return {"ok": True, "groups": groups, "error": ""}
     detail = (r.get("stderr") or r.get("stdout") or "").strip().splitlines()
-    msg = detail[0] if detail else f"exit={r.get('code')}"
+    msg = detail[0] if detail else f"exit={r.get('exit_code')}"
     return {"ok": False, "groups": [], "error": f"agy usage 失败: {msg}"}
 
 
@@ -3283,7 +3554,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 attempt["timedOut"] = r["timedOut"]
                 attempt["command"] = r["command"]
                 output = f"{r['stdout']}\n{r['stderr']}"
-                sup_session_id = _extract_session_id(output)
+                sup_session_id = r.get("session_id") or _extract_session_id(output)
                 attempt["verdict"] = parse_verdict(r["stdout"])
                 status["attempts"].append(attempt)
                 status["report"] = output.strip()[-4000:]
@@ -3376,11 +3647,16 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 if emp is None:
                     log(f"[reviewer] 候选 {cid} 不存在，跳过")
                     continue
-                if emp.get("type") == "api":
-                    log(f"[reviewer] 跳过 API 型员工 {cid}（纯文本无法核验本地产物文件）")
+                try:
+                    caps = make_adapter(emp).capabilities()
+                except ValueError as err:
+                    log(f"[reviewer] 候选 {cid} 适配器无效（{err}），跳过")
                     continue
-                if emp.get("type") == "manual":
-                    log(f"[reviewer] 跳过 manual 型员工 {cid}")
+                if not caps.get("can_review"):
+                    if caps.get("type") == "api":
+                        log(f"[reviewer] 跳过 API 型员工 {cid}（纯文本无法核验本地产物文件）")
+                    else:
+                        log(f"[reviewer] 跳过不支持审查的 {caps.get('type')} 型员工 {cid}")
                     continue
                 rev_candidates.append(emp)
 
@@ -3477,8 +3753,9 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
 
             verdict = review_result["verdict"]
             findings = list(review_result["findings"])
-            rev_session_id = _extract_session_id(
-                f"{rev_run_res['stdout']}\n{rev_run_res['stderr']}"
+            rev_session_id = (
+                rev_run_res.get("session_id")
+                or _extract_session_id(f"{rev_run_res['stdout']}\n{rev_run_res['stderr']}")
             )
             tampered = verify_checkpoint_artifacts(
                 d, passed_attempt_id, emit=True, task_id=task_id

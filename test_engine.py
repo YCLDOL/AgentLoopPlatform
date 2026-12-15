@@ -1895,6 +1895,122 @@ def main():
               and not (d_idem / "attempts" / "attempt_001" / "checkpoint.json").exists()
               and latest_cp is not None and latest_cp["task"]["attempt_id"] == "attempt_002")
 
+    # 21. v2.6 Employee Adapter 接口层：协议、工厂分发、capabilities、配置校验、假 CLI 全流程
+    with tempfile.TemporaryDirectory() as tmp26:
+        # 21.1 工厂分发 + Protocol 契约 + 未知 type 报错
+        cli_emp = {
+            "id": "demo-cli", "type": "cli", "enabled": True,
+            "command": "demo --model {model} --effort {effort}",
+            "stdinFile": "prompt.txt", "model": "m1", "effort": "low",
+            "healthCheck": "demo --version",
+        }
+        api_emp = {
+            "id": "demo-api", "type": "api", "enabled": True,
+            "baseUrl": "https://api.example.com/v1", "model": "gpt-test",
+            "apiKeyEnv": "DEMO_API_KEY",
+        }
+        man_emp = {"id": "demo-manual", "type": "manual", "enabled": True}
+
+        a_cli = engine.make_adapter(cli_emp)
+        a_api = engine.make_adapter(api_emp)
+        a_man = engine.make_adapter(man_emp)
+        unknown_err = False
+        try:
+            engine.make_adapter({"id": "bad", "type": "ssh"})
+        except ValueError:
+            unknown_err = True
+        check("make_adapter 按 type 分发且满足 EmployeeAdapter 协议，未知 type 抛 ValueError",
+              isinstance(a_cli, engine.CliAdapter) and isinstance(a_cli, engine.EmployeeAdapter)
+              and isinstance(a_api, engine.ApiAdapter) and isinstance(a_api, engine.EmployeeAdapter)
+              and isinstance(a_man, engine.ManualAdapter) and isinstance(a_man, engine.EmployeeAdapter)
+              and unknown_err)
+
+        # 21.2 capabilities 规则（API 型 can_execute/can_review=False）
+        c_cli = a_cli.capabilities()
+        c_cli_no_stdin = engine.make_adapter({**cli_emp, "stdinFile": ""}).capabilities()
+        c_api = a_api.capabilities()
+        c_man = a_man.capabilities()
+        check("capabilities 规则正确：CLI 可执行可审查、API/Manual 禁执行禁审查",
+              c_cli == {"type": "cli", "can_execute": True, "can_review": True,
+                        "supports_stdin_file": True, "supports_session_resume": True}
+              and c_cli_no_stdin["supports_stdin_file"] is False
+              and c_api == {"type": "api", "can_execute": False, "can_review": False,
+                            "supports_stdin_file": False, "supports_session_resume": False}
+              and c_man == {"type": "manual", "can_execute": False, "can_review": False,
+                            "supports_stdin_file": False, "supports_session_resume": False})
+
+        # 21.3 validate_employee_config 必填字段与 command 占位校验 + 现有 config.json 零改动兼容
+        def _raises_val(fn):
+            try:
+                fn()
+                return False
+            except ValueError:
+                return True
+
+        val_ok = (
+            engine.validate_employee_config(cli_emp) is cli_emp
+            and engine.validate_employee_config(api_emp) is api_emp
+            and engine.validate_employee_config(man_emp) is man_emp
+            and _raises_val(lambda: engine.validate_employee_config({"type": "cli", "command": "x"}))
+            and _raises_val(lambda: engine.validate_employee_config({"id": "x", "type": "unknown"}))
+            and _raises_val(lambda: engine.validate_employee_config({"id": "x", "type": "cli", "command": ""}))
+            and _raises_val(lambda: engine.validate_employee_config({"id": "x", "type": "cli", "command": "run {bad_var}"}))
+            and _raises_val(lambda: engine.validate_employee_config({"id": "x", "type": "api", "baseUrl": "", "model": "m"}))
+            and _raises_val(lambda: engine.validate_employee_config({"id": "x", "type": "api", "baseUrl": "https://x", "model": ""}))
+        )
+        real_cfg_path = Path(engine.__file__).resolve().parent / "config.json"
+        real_cfg_ok = True
+        if real_cfg_path.exists():
+            engine.validate_config_dict(json.loads(real_cfg_path.read_text(encoding="utf-8")))
+        check("validate_employee_config 校验必填字段与非法占位符，且现有 config.json 零改动通过",
+              val_ok and real_cfg_ok)
+
+        # 21.4 API 型担任 executor/reviewer 在校验层与 swap_role 均被拒
+        api_exec_rejected = _raises_val(lambda: engine.validate_employee_config(api_emp, role="executor"))
+        api_rev_rejected = _raises_val(lambda: engine.validate_employee_config(api_emp, role="reviewer"))
+        cfg26 = json.loads(json.dumps(engine.DEFAULT_CONFIG))
+        swap_exec_rejected = _raises_val(lambda: engine.swap_role(cfg26, "executor", "openai-compat"))
+        bad_role_cfg = json.loads(json.dumps(engine.DEFAULT_CONFIG))
+        bad_role_cfg["roles"]["executor"]["employeeId"] = "openai-compat"
+        cfg_exec_rejected = _raises_val(lambda: engine.validate_config_dict(bad_role_cfg))
+        check("API 型担任 executor/reviewer 在校验层与 swap_role 均被拒绝",
+              api_exec_rejected and api_rev_rejected and swap_exec_rejected and cfg_exec_rejected)
+
+        # 21.5 假 CLI 员工经 adapter health_check / run 及 run_task 全流程跑通
+        v26_sup = fake_employee(
+            tmp26,
+            "v26-sup",
+            "print('PASS\\nsession_id: sess_v26_sup_001')\n",
+            stdinFile="supervisor-prompt.txt",
+        )
+        v26_rev = fake_employee(
+            tmp26,
+            "v26-rev",
+            "import json, pathlib\n"
+            "pathlib.Path('review.json').write_text(json.dumps({'verdict':'PASS','findings':[],'summary':'ok'}), encoding='utf-8')\n"
+            "print('PASS\\nsession_id: sess_v26_rev_001')\n",
+            stdinFile="reviewer-prompt.txt",
+        )
+        sup_adapter = engine.make_adapter(v26_sup)
+        hc_res = sup_adapter.health_check()
+        run_res = sup_adapter.run("hello adapter", workdir=tmp26, timeout=15, env={"V26_TEST": "1"})
+        v26_cfg, v26_cfg_path = make_cfg(tmp26, [v26_sup, v26_rev], "v26-sup", [], executor="v26-sup")
+        v26_cfg["roles"]["reviewer"] = {"label": "审查", "employeeId": "v26-rev", "fallback": []}
+        v26_cfg["settings"]["approvalGate"] = False
+        engine.save_config(v26_cfg, v26_cfg_path)
+        t26 = engine.create_task(v26_cfg, "v26-adapter全流程", "实现并验收", "输出 PASS", v26_cfg_path)
+        st26 = engine.run_task(v26_cfg, t26["id"], v26_cfg_path, heartbeat_interval=0)
+        cp26 = engine.read_attempt_checkpoint(engine.task_dir(v26_cfg, t26["id"], v26_cfg_path))
+        check("假 CLI 员工经 adapter 完成 health_check/run 及 run_task 全流程",
+              hc_res["ok"] is True
+              and run_res["exit_code"] == 0
+              and run_res["session_id"] == "sess_v26_sup_001"
+              and isinstance(run_res["duration_ms"], int)
+              and st26["status"] == "completed"
+              and st26.get("lastReviewVerdict") == "PASS"
+              and cp26 is not None
+              and cp26.get("recovery", {}).get("session_id") == "sess_v26_rev_001")
+
     check("fill_template prompt quoted", ('"$env:AGENT_LOOP_PROMPT"' in engine.fill_template("agy -p {prompt}", {"model":"","effort":""})) if engine.IS_WIN else True)
     failed = [n for n, ok in PASSED if not ok]
     print(f"\n{len(PASSED) - len(failed)}/{len(PASSED)} 通过")
