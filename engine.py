@@ -1307,22 +1307,38 @@ def transition_status(
     extra_fields=None,
     guard=None,
     task_id=None,
+    transition_id=None,
     timeout=5,
 ):
     """唯一状态转换入口：校验转换表 -> 原子更新 status.json -> 发射 state_changed 事件。
 
     非法转换抛出 InvalidTransition 且不写盘、不发事件。
     若传入 guard(fresh) 且返回 False，则取消本次转换并返回 None。
+    支持幂等 transition_id：相同 transition_id 重复调用时跳过写盘与发事件。
     """
     if to not in TASK_STATES:
         raise InvalidTransition(None, to, event=event, actor=actor)
     d = Path(task_dir_path)
-    meta = {"applied": False, "from": None, "task_id": task_id}
+    explicit_tid = bool(transition_id)
+    resolved_tid = str(transition_id) if explicit_tid else f"tr_{uuid.uuid4().hex[:12]}"
+    if explicit_tid:
+        for ev in read_events(d, limit=None):
+            if ev.get("type") == "state_changed" and (ev.get("data") or {}).get("transition_id") == resolved_tid:
+                try:
+                    return normalize_status_dict(json.loads((d / "status.json").read_text(encoding="utf-8")))
+                except (OSError, ValueError):
+                    return None
+
+    meta = {"applied": False, "idempotent_hit": False, "from": None, "task_id": task_id, "existing": None}
 
     def _mutate(st):
         if not st:
             st = {}
         normalize_status_dict(st)
+        if explicit_tid and st.get("lastTransitionId") == resolved_tid:
+            meta["idempotent_hit"] = True
+            meta["existing"] = dict(st)
+            return False
         if guard is not None and not guard(st):
             return False
         from_state = normalize_status(st.get("status"))
@@ -1334,6 +1350,7 @@ def transition_status(
         st["statusEvent"] = event
         st["statusActor"] = actor
         st["statusChangedAt"] = _now_iso()
+        st["lastTransitionId"] = resolved_tid
         if detail is not None:
             st["statusDetail"] = detail
         if extra_fields:
@@ -1347,6 +1364,8 @@ def transition_status(
         return st
 
     written = update_status(d, _mutate, timeout=timeout)
+    if meta["idempotent_hit"]:
+        return meta["existing"]
     if not meta["applied"]:
         return None
     ev_data = {
@@ -1354,6 +1373,7 @@ def transition_status(
         "to": to,
         "event": event,
         "actor": actor,
+        "transition_id": resolved_tid,
     }
     if detail is not None:
         ev_data["detail"] = detail
@@ -1738,8 +1758,9 @@ def ingest_executor_events(
     return emitted
 
 
-# ---------- 原子留言消费 inbox ----------
+# ---------- 原子留言消费 inbox（v2.5 四态：pending -> claimed -> started -> completed） ----------
 
+INBOX_STATES = ("pending", "claimed", "started", "completed")
 _INBOX_BEGIN_MARKER = "===== BEGIN BOSS INBOX MESSAGES ====="
 _INBOX_END_MARKER = "===== END BOSS INBOX MESSAGES ====="
 
@@ -1814,11 +1835,78 @@ def list_inbox_messages(task_dir_path, role=None, status=None):
     return out
 
 
-def consume_inbox_messages(task_dir_path, role, attempt_id, task_id=None, log=None):
-    """原子消费匹配 role（或 role='all'）的 pending 留言。
+def _collect_attempt_lifecycle_sets(task_dir_path):
+    """从 events.jsonl 收集 started / finished attempt 集合及已标注 unconfirmed 集合。"""
+    started_attempts = set()
+    finished_attempts = set()
+    already_marked = set()
+    for ev in read_events(Path(task_dir_path), limit=None):
+        if not isinstance(ev, dict):
+            continue
+        ev_type = ev.get("type")
+        if ev_type == "attempt_started":
+            att = ev.get("attempt_id") or (ev.get("data") or {}).get("attemptId")
+            if att:
+                started_attempts.add(str(att))
+        elif ev_type == "attempt_finished":
+            att = ev.get("attempt_id") or (ev.get("data") or {}).get("attemptId")
+            if att:
+                finished_attempts.add(str(att))
+        elif ev_type == "message_consumed_unconfirmed":
+            ev_data = ev.get("data") or {}
+            mid = ev_data.get("messageId")
+            att = ev_data.get("attemptId") or ev.get("attempt_id")
+            if mid and att:
+                already_marked.add((str(mid), str(att)))
+    return started_attempts, finished_attempts, already_marked
 
-    顺序：先原子改写留言文件为 status='consumed' 并记录 consumedAt/consumedAttemptId，
-    再 emit_event('message_consumed')，最后返回供 prompt 拼接的留言列表。不删除留言文件。
+
+def normalize_inbox_message(payload, started_attempts=None, finished_attempts=None):
+    """兼容旧 inbox 两态格式（pending/consumed）并映射到四态（pending/claimed/started/completed）。
+
+    返回 (normalized_payload, changed)。不丢消息。
+    """
+    if not isinstance(payload, dict):
+        return payload, False
+    out = dict(payload)
+    changed = False
+    st = out.get("status")
+    att_id = out.get("attemptId") or out.get("consumedAttemptId")
+    if att_id and not out.get("attemptId"):
+        out["attemptId"] = str(att_id)
+        changed = True
+    started_set = started_attempts or set()
+    finished_set = finished_attempts or set()
+
+    if st == "consumed":
+        if att_id and str(att_id) in finished_set:
+            out["status"] = "completed"
+            if not out.get("claimedAt") and out.get("consumedAt"):
+                out["claimedAt"] = out["consumedAt"]
+            if not out.get("completedAt"):
+                out["completedAt"] = out.get("consumedAt") or _now_iso()
+        elif att_id and str(att_id) in started_set:
+            out["status"] = "started"
+            if not out.get("claimedAt") and out.get("consumedAt"):
+                out["claimedAt"] = out["consumedAt"]
+            if not out.get("startedAt"):
+                out["startedAt"] = out.get("consumedAt") or _now_iso()
+        else:
+            out["status"] = "claimed"
+            if not out.get("claimedAt") and out.get("consumedAt"):
+                out["claimedAt"] = out["consumedAt"]
+        changed = True
+    elif st not in INBOX_STATES:
+        out["status"] = "pending"
+        changed = True
+    return out, changed
+
+
+def consume_inbox_messages(task_dir_path, role, attempt_id, task_id=None, log=None):
+    """原子认领匹配 role（或 role='all'）的 pending 留言（pending -> claimed）。
+
+    顺序：先原子改写留言文件为 status='claimed' 并记录 claimedAt/attemptId（同时保留 consumedAt/consumedAttemptId 兼容），
+    再 emit_event('message_consumed')，最后返回供 prompt 拼接的留言列表。同一 message_id 不重复认领，不删除留言文件。
     """
     d = Path(task_dir_path)
     resolved_task_id = task_id or d.name
@@ -1830,8 +1918,11 @@ def consume_inbox_messages(task_dir_path, role, attempt_id, task_id=None, log=No
         if msg_role not in (role, "all"):
             continue
         msg_id = str(payload.get("messageId") or fpath.stem)
-        payload["status"] = "consumed"
-        payload["consumedAt"] = _now_iso()
+        now = _now_iso()
+        payload["status"] = "claimed"
+        payload["attemptId"] = attempt_id
+        payload["claimedAt"] = now
+        payload["consumedAt"] = now
         payload["consumedAttemptId"] = attempt_id
         atomic_write_text(fpath, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         emit_event(
@@ -1841,6 +1932,7 @@ def consume_inbox_messages(task_dir_path, role, attempt_id, task_id=None, log=No
             {
                 "messageId": msg_id,
                 "attemptId": attempt_id,
+                "status": "claimed",
                 "targetRole": msg_role,
                 "author": payload.get("author", "boss"),
             },
@@ -1848,13 +1940,225 @@ def consume_inbox_messages(task_dir_path, role, attempt_id, task_id=None, log=No
             task_id=resolved_task_id,
         )
         if log:
-            log(f"[inbox] 已消费留言 {msg_id} (role={msg_role}) -> {attempt_id}")
+            log(f"[inbox] 已认领留言 {msg_id} (role={msg_role}) -> {attempt_id}")
         consumed.append(payload)
     return consumed
 
 
+def mark_inbox_started(task_dir_path, attempt_id, message_ids=None, task_id=None, log=None):
+    """将指定 attempt 已认领（claimed）的留言推进为 started，记录 startedAt 与 attemptId。幂等。"""
+    d = Path(task_dir_path)
+    resolved_task_id = task_id or d.name
+    id_filter = set(str(x) for x in message_ids) if message_ids is not None else None
+    updated = []
+    for fpath, payload in _iter_inbox_files(d):
+        msg_id = str(payload.get("messageId") or fpath.stem)
+        if id_filter is not None and msg_id not in id_filter:
+            continue
+        att = payload.get("attemptId") or payload.get("consumedAttemptId")
+        if str(att or "") != str(attempt_id):
+            continue
+        if payload.get("status") != "claimed":
+            continue
+        now = _now_iso()
+        payload["status"] = "started"
+        payload["attemptId"] = str(attempt_id)
+        payload["startedAt"] = now
+        atomic_write_text(fpath, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        target_role = payload.get("role")
+        event_role = target_role if target_role in ("planner", "supervisor", "executor") else "supervisor"
+        emit_event(
+            d,
+            event_role,
+            "message_started",
+            {
+                "messageId": msg_id,
+                "attemptId": str(attempt_id),
+                "startedAt": now,
+                "targetRole": target_role,
+            },
+            attempt_id=str(attempt_id),
+            task_id=resolved_task_id,
+        )
+        if log:
+            log(f"[inbox] 留言已随 attempt 启动 {msg_id} -> {attempt_id}")
+        updated.append(payload)
+    return updated
+
+
+def mark_inbox_completed(task_dir_path, attempt_id, message_ids=None, task_id=None, log=None):
+    """将指定 attempt 已启动/已认领（started/claimed）的留言推进为 completed，记录 completedAt。幂等。"""
+    d = Path(task_dir_path)
+    resolved_task_id = task_id or d.name
+    id_filter = set(str(x) for x in message_ids) if message_ids is not None else None
+    updated = []
+    for fpath, payload in _iter_inbox_files(d):
+        msg_id = str(payload.get("messageId") or fpath.stem)
+        if id_filter is not None and msg_id not in id_filter:
+            continue
+        att = payload.get("attemptId") or payload.get("consumedAttemptId")
+        if str(att or "") != str(attempt_id):
+            continue
+        if payload.get("status") not in ("started", "claimed"):
+            continue
+        now = _now_iso()
+        payload["status"] = "completed"
+        payload["attemptId"] = str(attempt_id)
+        payload["completedAt"] = now
+        atomic_write_text(fpath, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        target_role = payload.get("role")
+        event_role = target_role if target_role in ("planner", "supervisor", "executor") else "supervisor"
+        emit_event(
+            d,
+            event_role,
+            "message_completed",
+            {
+                "messageId": msg_id,
+                "attemptId": str(attempt_id),
+                "completedAt": now,
+                "targetRole": target_role,
+            },
+            attempt_id=str(attempt_id),
+            task_id=resolved_task_id,
+        )
+        if log:
+            log(f"[inbox] 留言已完成 {msg_id} -> {attempt_id}")
+        updated.append(payload)
+    return updated
+
+
+def recover_inbox_messages(task_dir_path, task_id=None, log=None, exclude_attempt_id=None):
+    """v2.5 inbox 四态崩溃恢复（幂等）：
+    - 旧格式 consumed：有 consumedAttemptId 且 attempt 已结束 -> completed；有 attempt_started -> started；否则 -> claimed
+    - claimed 但无 attempt_started -> 回滚 pending，发射 message_requeued 事件（下一轮重新注入）
+    - started 但无 attempt_finished -> 保持 started 并标注 message_consumed_unconfirmed（不重复注入）
+    - started/claimed 但已有 attempt_finished -> 补推进为 completed
+    - completed / pending -> 不动
+    """
+    d = Path(task_dir_path)
+    entries = _iter_inbox_files(d)
+    result = {"requeued": [], "unconfirmed": [], "migrated": [], "completed": []}
+    if not entries:
+        return result
+
+    started_attempts, finished_attempts, already_marked = _collect_attempt_lifecycle_sets(d)
+    resolved_task_id = task_id or d.name
+
+    for fpath, raw_payload in entries:
+        msg_id = str(raw_payload.get("messageId") or fpath.stem)
+        old_status = raw_payload.get("status")
+        payload, migrated = normalize_inbox_message(
+            raw_payload,
+            started_attempts=started_attempts,
+            finished_attempts=finished_attempts,
+        )
+        if migrated:
+            atomic_write_text(fpath, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            result["migrated"].append({"messageId": msg_id, "from": old_status, "to": payload["status"]})
+
+        st = payload.get("status")
+        if st in ("pending", "completed"):
+            continue
+
+        att_id = str(payload.get("attemptId") or payload.get("consumedAttemptId") or "")
+        if exclude_attempt_id and att_id and att_id == str(exclude_attempt_id):
+            continue
+
+        target_role = payload.get("role")
+        event_role = target_role if target_role in ("planner", "supervisor", "executor") else "supervisor"
+
+        if att_id and att_id in finished_attempts:
+            now = _now_iso()
+            payload["status"] = "completed"
+            payload["attemptId"] = att_id
+            payload["completedAt"] = payload.get("completedAt") or now
+            atomic_write_text(fpath, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            result["completed"].append(msg_id)
+            continue
+
+        if st == "claimed":
+            if att_id and att_id in started_attempts:
+                payload["status"] = "started"
+                payload["attemptId"] = att_id
+                payload["startedAt"] = payload.get("startedAt") or _now_iso()
+                atomic_write_text(fpath, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+                st = "started"
+            else:
+                now = _now_iso()
+                payload["status"] = "pending"
+                payload.pop("attemptId", None)
+                payload.pop("claimedAt", None)
+                payload.pop("consumedAt", None)
+                payload.pop("consumedAttemptId", None)
+                payload["requeuedAt"] = now
+                payload["requeueCount"] = int(payload.get("requeueCount") or 0) + 1
+                atomic_write_text(fpath, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+                emit_event(
+                    d,
+                    event_role,
+                    "message_requeued",
+                    {
+                        "messageId": msg_id,
+                        "previousAttemptId": att_id or None,
+                        "targetRole": target_role,
+                        "requeuedAt": now,
+                        "reason": "claimed without attempt_started",
+                    },
+                    attempt_id=att_id or None,
+                    task_id=resolved_task_id,
+                )
+                note = (
+                    f"[{now}] [inbox] message_requeued: "
+                    f"{msg_id}（attempt={att_id or 'unknown'} 未启动，已回滚 pending 等待重投）"
+                )
+                if log:
+                    log(note)
+                else:
+                    try:
+                        with open(d / "log.txt", "a", encoding="utf-8") as fh:
+                            fh.write(note + "\n")
+                    except OSError:
+                        pass
+                result["requeued"].append(msg_id)
+                continue
+
+        if st == "started":
+            if att_id and (msg_id, att_id) not in already_marked:
+                already_marked.add((msg_id, att_id))
+                emit_event(
+                    d,
+                    event_role,
+                    "message_consumed_unconfirmed",
+                    {
+                        "messageId": msg_id,
+                        "attemptId": att_id,
+                        "startedAt": payload.get("startedAt"),
+                        "claimedAt": payload.get("claimedAt"),
+                        "targetRole": target_role,
+                        "reason": "started attempt has no attempt_finished event",
+                    },
+                    attempt_id=att_id,
+                    task_id=resolved_task_id,
+                )
+                note = (
+                    f"[{_now_iso()}] [inbox] message_consumed_unconfirmed: "
+                    f"{msg_id}（attempt={att_id} 已启动但未找到 attempt_finished 事件，保持 started 不自动重投）"
+                )
+                if log:
+                    log(note)
+                else:
+                    try:
+                        with open(d / "log.txt", "a", encoding="utf-8") as fh:
+                            fh.write(note + "\n")
+                    except OSError:
+                        pass
+                result["unconfirmed"].append(msg_id)
+
+    return result
+
+
 def check_unconfirmed_inbox_messages(task_dir_path, task_id=None, log=None, exclude_attempt_id=None):
-    """检测已消费但对应 attempt 缺少 attempt_finished 事件的留言并标注。
+    """检测已消费/已认领/已启动但对应 attempt 缺少 attempt_finished 事件的留言并标注。
 
     仅写事件 message_consumed_unconfirmed 与日志，不自动重投、不修改/删除留言文件。
     对同一 (messageId, attemptId) 幂等去重。返回本次新标注的列表。
@@ -1866,33 +2170,18 @@ def check_unconfirmed_inbox_messages(task_dir_path, task_id=None, log=None, excl
 
     consumed_entries = [
         (fpath, payload) for fpath, payload in entries
-        if payload.get("status") == "consumed" and payload.get("consumedAttemptId")
+        if payload.get("status") in ("consumed", "claimed", "started")
+        and (payload.get("attemptId") or payload.get("consumedAttemptId"))
     ]
     if not consumed_entries:
         return []
 
-    events = read_events(d, limit=None)
-    finished_attempts = set()
-    already_marked = set()
-    for ev in events:
-        if not isinstance(ev, dict):
-            continue
-        ev_type = ev.get("type")
-        if ev_type == "attempt_finished":
-            att = ev.get("attempt_id") or (ev.get("data") or {}).get("attemptId")
-            if att:
-                finished_attempts.add(att)
-        elif ev_type == "message_consumed_unconfirmed":
-            ev_data = ev.get("data") or {}
-            mid = ev_data.get("messageId")
-            att = ev_data.get("attemptId") or ev.get("attempt_id")
-            if mid and att:
-                already_marked.add((mid, att))
+    _, finished_attempts, already_marked = _collect_attempt_lifecycle_sets(d)
 
     resolved_task_id = task_id or d.name
     marked = []
     for fpath, payload in consumed_entries:
-        att_id = str(payload.get("consumedAttemptId"))
+        att_id = str(payload.get("attemptId") or payload.get("consumedAttemptId"))
         if exclude_attempt_id and att_id == exclude_attempt_id:
             continue
         if att_id in finished_attempts:
@@ -1911,7 +2200,7 @@ def check_unconfirmed_inbox_messages(task_dir_path, task_id=None, log=None, excl
             {
                 "messageId": msg_id,
                 "attemptId": att_id,
-                "consumedAt": payload.get("consumedAt"),
+                "consumedAt": payload.get("consumedAt") or payload.get("claimedAt"),
                 "targetRole": target_role,
                 "reason": "consumed attempt has no attempt_finished event",
             },
@@ -2666,7 +2955,7 @@ def write_task_audit(
     else:
         approval_status = "none"
 
-    audit = {
+    audit_core = {
         "schema": 1,
         "taskId": resolved_task_id,
         "acceptanceHash": acceptance_hash,
@@ -2682,18 +2971,20 @@ def write_task_audit(
         "inboxConsumed": inbox_consumed,
         "riskLevel": risk_level,
         "approvalStatus": approval_status,
-        "finishedAt": _now_iso(),
     }
+    audit_id = "aud_" + _sha256_text(json.dumps(audit_core, ensure_ascii=False, sort_keys=True))[:16]
+    audit = dict(audit_core)
+    audit["audit_id"] = audit_id
+    audit["finishedAt"] = _now_iso()
 
-    # 幂等：若已有 audit.json 且核心字段一致，复用原 finishedAt 保证重写内容完全一致
+    # 幂等：若已有 audit.json 且 audit_id/核心字段一致，复用原 finishedAt 保证重写内容完全一致
     audit_path = d / "audit.json"
     if audit_path.is_file():
         try:
             prev_audit = json.loads(audit_path.read_text(encoding="utf-8"))
             if isinstance(prev_audit, dict):
-                prev_core = {k: v for k, v in prev_audit.items() if k != "finishedAt"}
-                cur_core = {k: v for k, v in audit.items() if k != "finishedAt"}
-                if prev_core == cur_core and prev_audit.get("finishedAt"):
+                prev_core = {k: v for k, v in prev_audit.items() if k not in ("finishedAt", "audit_id")}
+                if (prev_audit.get("audit_id") == audit_id or prev_core == audit_core) and prev_audit.get("finishedAt"):
                     audit["finishedAt"] = prev_audit["finishedAt"]
         except (OSError, ValueError):
             pass
@@ -2707,6 +2998,7 @@ def write_task_audit(
         "system",
         "audit_written",
         {
+            "audit_id": audit_id,
             "file": "audit.json",
             "riskLevel": audit["riskLevel"],
             "approvalStatus": audit["approvalStatus"],
@@ -2971,6 +3263,12 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                            {"supervisor": sup["id"], "executor": executor["id"],
                             "candidateIndex": i + 1, "candidates": len(candidates)},
                            attempt_id=attempt_id, task_id=task_id)
+                if consumed_messages:
+                    mark_inbox_started(
+                        d, attempt_id,
+                        message_ids=[m["messageId"] for m in consumed_messages],
+                        task_id=task_id, log=log,
+                    )
                 write_attempt_checkpoint(
                     d, attempt_id, status=status, stage="attempt_started", task_id=task_id
                 )
@@ -2997,6 +3295,12 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                             "code": r["code"], "timedOut": r["timedOut"],
                             "verdict": attempt["verdict"], "durationMs": r["durationMs"]},
                            attempt_id=attempt_id, task_id=task_id)
+                if consumed_messages:
+                    mark_inbox_completed(
+                        d, attempt_id,
+                        message_ids=[m["messageId"] for m in consumed_messages],
+                        task_id=task_id, log=log,
+                    )
                 write_attempt_checkpoint(
                     d, attempt_id, status=status, stage="attempt_finished",
                     session_id=sup_session_id, task_id=task_id,
@@ -3571,6 +3875,31 @@ def _collect_verified_artifact_hashes(task_dir_path, attempt_id=None):
     return dict(sorted(hashes.items()))
 
 
+def _attempt_seq(attempt_id):
+    """从 attempt_id（如 attempt_003）解析数字序号，失败返回 None。"""
+    if not attempt_id:
+        return None
+    m = _RE_ATTEMPT_SEQ.match(_normalize_attempt_id(attempt_id))
+    return int(m.group(1)) if m else None
+
+
+def _max_checkpoint_seq(task_dir_path):
+    """返回任务 attempts/ 下已有 checkpoint.json 的最大 attempt 序号，无则返回 None。"""
+    attempts_dir = Path(task_dir_path) / "attempts"
+    if not attempts_dir.is_dir():
+        return None
+    max_seq = None
+    try:
+        for child in attempts_dir.iterdir():
+            if child.is_dir() and (child / "checkpoint.json").is_file():
+                seq = _attempt_seq(child.name)
+                if seq is not None and (max_seq is None or seq > max_seq):
+                    max_seq = seq
+    except OSError:
+        return None
+    return max_seq
+
+
 def write_attempt_checkpoint(
     task_dir_path,
     attempt_id,
@@ -3581,9 +3910,19 @@ def write_attempt_checkpoint(
     review_verdict=None,
     task_id=None,
 ):
-    """原子写入三级检查点 attempts/attempt_<seq>/checkpoint.json。"""
+    """原子写入三级检查点 attempts/attempt_<seq>/checkpoint.json。
+
+    v2.5 幂等与单调校验：
+    - 旧 attempt（seq < 已有最大检查点 seq）不覆盖/不写入新检查点，直接返回 None。
+    - 同 attempt 同 stage 且核心内容一致时，复用原 updatedAt 保证文件内容完全一致。
+    """
     d = Path(task_dir_path)
     norm_id = _normalize_attempt_id(attempt_id)
+    cur_seq = _attempt_seq(norm_id)
+    max_seq = _max_checkpoint_seq(d)
+    if cur_seq is not None and max_seq is not None and cur_seq < max_seq:
+        return None
+
     cp_file = checkpoint_path(d, norm_id)
 
     if status is None:
@@ -3659,6 +3998,12 @@ def write_attempt_checkpoint(
             "session_id": resolved_session,
         },
     }
+    if isinstance(prev_cp, dict) and prev_cp.get("stage") == cp["stage"]:
+        prev_core = {k: v for k, v in prev_cp.items() if k != "updatedAt"}
+        cur_core = {k: v for k, v in cp.items() if k != "updatedAt"}
+        if prev_core == cur_core and prev_cp.get("updatedAt"):
+            cp["updatedAt"] = prev_cp["updatedAt"]
+
     cp_file.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(
         cp_file,
@@ -3692,7 +4037,7 @@ def read_attempt_checkpoint(task_dir_path, attempt_id=None):
         return None
     if not candidates:
         return None
-    candidates.sort(key=lambda p: p.name)
+    candidates.sort(key=lambda p: (_attempt_seq(p.name) if _attempt_seq(p.name) is not None else -1, p.name))
     try:
         data = json.loads((candidates[-1] / "checkpoint.json").read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else None
@@ -3871,26 +4216,33 @@ def recover_tasks(tasks_dir, stale_seconds=180):
                             )
                         except OSError:
                             pass
+                    inbox_rec = recover_inbox_messages(d, task_id=tid)
                     report.append({
                         "task_id": tid,
                         "from": cur_state,
                         "to": "interrupted",
                         "last_event": _last_event_summary(d),
                         "checkpoint_attempt": cp_attempt,
+                        "inbox_recovery": inbox_rec,
                     })
                     continue
 
+            inbox_rec = recover_inbox_messages(
+                d, task_id=tid, exclude_attempt_id=status.get("attemptId")
+            )
             report.append({
                 "task_id": tid,
                 "from": cur_state,
                 "to": cur_state,
                 "last_event": _last_event_summary(d),
                 "checkpoint_attempt": cp_attempt,
+                "inbox_recovery": inbox_rec,
             })
             continue
 
         if cur_state == "blocked":
             block_cause = status.get("blockCause") or "unknown"
+            inbox_rec = recover_inbox_messages(d, task_id=tid)
             report.append({
                 "task_id": tid,
                 "from": "blocked",
@@ -3898,16 +4250,19 @@ def recover_tasks(tasks_dir, stale_seconds=180):
                 "blockCause": block_cause,
                 "last_event": _last_event_summary(d),
                 "checkpoint_attempt": cp_attempt,
+                "inbox_recovery": inbox_rec,
             })
             continue
 
         # completed / failed / interrupted / idle / paused / waiting_approval / rejected：不动
+        inbox_rec = recover_inbox_messages(d, task_id=tid)
         report.append({
             "task_id": tid,
             "from": cur_state,
             "to": cur_state,
             "last_event": _last_event_summary(d),
             "checkpoint_attempt": cp_attempt,
+            "inbox_recovery": inbox_rec,
         })
 
     return report

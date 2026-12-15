@@ -600,13 +600,18 @@ def main():
         inbox_events = engine.read_events(inbox_dir, limit=None)
         consumed_evs = [e for e in inbox_events if e["type"] == "message_consumed"]
 
-        check("attempt 启动消费匹配留言进 prompt 且文件变 consumed 带 attemptId",
+        check("attempt 启动消费匹配留言进 prompt 且文件流转至 completed 带 attemptId",
               inbox_done["status"] == "completed"
               and m1_file.exists()
-              and m1_after["status"] == "consumed"
+              and m1_after["status"] == "completed"
+              and m1_after.get("attemptId") == "attempt_001"
               and m1_after.get("consumedAttemptId") == "attempt_001"
+              and bool(m1_after.get("claimedAt"))
+              and bool(m1_after.get("startedAt"))
+              and bool(m1_after.get("completedAt"))
               and bool(m1_after.get("consumedAt"))
-              and m2_after["status"] == "consumed"
+              and m2_after["status"] == "completed"
+              and m2_after.get("attemptId") == "attempt_001"
               and m2_after.get("consumedAttemptId") == "attempt_001"
               and len(consumed_evs) == 2
               and [e["data"]["messageId"] for e in consumed_evs] == [m1, m2]
@@ -662,13 +667,13 @@ def main():
         unconf_evs = [e for e in crash_events if e["type"] == "message_consumed_unconfirmed"]
         crash_log = (crash_dir / "log.txt").read_text(encoding="utf-8")
         m_crash_data = json.loads((crash_dir / "inbox" / f"{m_crash}.json").read_text(encoding="utf-8"))
-        check("reconcile 标注 consumed 未确认留言且不重投不删文件",
+        check("reconcile 标注 consumed/claimed 未确认留言且不重投不删文件",
               len(unconf_evs) == 1
               and unconf_evs[0]["data"]["messageId"] == m_crash
               and unconf_evs[0]["data"]["attemptId"] == "attempt_001"
               and "message_consumed_unconfirmed" in crash_log
               and m_crash in crash_log
-              and m_crash_data["status"] == "consumed")
+              and m_crash_data["status"] == "claimed")
 
         # 再次 reconcile 和 run_task：幂等不重复标注，且绝不自动重投进 prompt
         engine.reconcile_tasks(inbox_cfg, inbox_path)
@@ -1743,6 +1748,152 @@ def main():
               and brief_unique in rev_trunc_prompt
               and acc_unique in rev_trunc_prompt
               and sup_v24_sentinel not in rev_trunc_prompt)
+
+        # 20. Batch 3 第四片 v2.5：inbox 四态恢复 + 幂等性
+        v25_tasks_root = Path(tmp) / "v25_tasks"
+        v25_tasks_root.mkdir(exist_ok=True)
+        v25_cfg, v25_path = make_cfg(tmp, [manual, exec_fake, sup_capture], "sup-capture", [])
+        v25_cfg["settings"]["tasksDir"] = str(v25_tasks_root)
+        engine.save_config(v25_cfg, v25_path)
+
+        # 20.1 四态流转时间戳（pending -> claimed -> started -> completed）且同一 message_id 不重复执行
+        t_flow = engine.create_task(v25_cfg, "v25四态流转", "brief", "acc", v25_path)
+        d_flow = engine.task_dir(v25_cfg, t_flow["id"], v25_path)
+        mf = engine.add_inbox_message(d_flow, "supervisor", "四态流转指令")
+        mf_path = d_flow / "inbox" / f"{mf}.json"
+        st_pending = json.loads(mf_path.read_text(encoding="utf-8"))
+        claimed_list = engine.consume_inbox_messages(d_flow, "supervisor", "attempt_001", task_id=t_flow["id"])
+        st_claimed = json.loads(mf_path.read_text(encoding="utf-8"))
+        # 同一 message_id 再次 consume 不会重复认领
+        claimed_again = engine.consume_inbox_messages(d_flow, "supervisor", "attempt_002", task_id=t_flow["id"])
+        engine.mark_inbox_started(d_flow, "attempt_001", message_ids=[mf], task_id=t_flow["id"])
+        st_started = json.loads(mf_path.read_text(encoding="utf-8"))
+        engine.mark_inbox_completed(d_flow, "attempt_001", message_ids=[mf], task_id=t_flow["id"])
+        st_completed = json.loads(mf_path.read_text(encoding="utf-8"))
+        # 幂等：重复 mark_started / mark_completed 不覆盖不发重复事件
+        engine.mark_inbox_started(d_flow, "attempt_001", message_ids=[mf], task_id=t_flow["id"])
+        engine.mark_inbox_completed(d_flow, "attempt_001", message_ids=[mf], task_id=t_flow["id"])
+        flow_evs = engine.read_events(d_flow, limit=None)
+        check("inbox 四态流转时间戳齐全且同一 message_id 不重复执行",
+              st_pending["status"] == "pending"
+              and len(claimed_list) == 1 and len(claimed_again) == 0
+              and st_claimed["status"] == "claimed" and st_claimed.get("attemptId") == "attempt_001" and bool(st_claimed.get("claimedAt"))
+              and st_started["status"] == "started" and bool(st_started.get("startedAt"))
+              and st_completed["status"] == "completed" and bool(st_completed.get("completedAt"))
+              and len([e for e in flow_evs if e["type"] == "message_started"]) == 1
+              and len([e for e in flow_evs if e["type"] == "message_completed"]) == 1)
+
+        # 20.2 claimed 崩溃（无 attempt_started）-> recover_tasks 回滚 pending 并记 message_requeued，下一轮重新注入
+        t_requeue = engine.create_task(v25_cfg, "v25-claimed崩溃回滚", "brief", "acc", v25_path)
+        d_requeue = engine.task_dir(v25_cfg, t_requeue["id"], v25_path)
+        m_req = engine.add_inbox_message(d_requeue, "supervisor", "崩溃前刚认领未启动的指令")
+        engine.consume_inbox_messages(d_requeue, "supervisor", "attempt_001", task_id=t_requeue["id"])
+        # 模拟崩溃在 attempt_started 之前
+        dead_p3 = subprocess.Popen([PY, "-c", "pass"])
+        dead_pid3 = dead_p3.pid
+        dead_p3.wait(timeout=10)
+        req_st = json.loads((d_requeue / "status.json").read_text(encoding="utf-8"))
+        req_st["status"] = "running"
+        req_st["heartbeatAt"] = "2020-01-01T00:00:00Z"
+        req_st["pid"] = dead_pid3
+        req_st["attemptId"] = "attempt_001"
+        engine.write_status(d_requeue, req_st)
+
+        rec1 = engine.recover_tasks(v25_tasks_root, stale_seconds=60)
+        m_req_after_rec = json.loads((d_requeue / "inbox" / f"{m_req}.json").read_text(encoding="utf-8"))
+        requeue_evs = [e for e in engine.read_events(d_requeue, limit=None) if e["type"] == "message_requeued"]
+        # 重复 recover_tasks 幂等
+        rec2 = engine.recover_tasks(v25_tasks_root, stale_seconds=60)
+        requeue_evs_2 = [e for e in engine.read_events(d_requeue, limit=None) if e["type"] == "message_requeued"]
+        # 下一轮 run_task 重新注入并完成
+        engine.run_task(v25_cfg, t_requeue["id"], v25_path, heartbeat_interval=0)
+        req_prompts = json.loads((d_requeue / "captured_prompts.json").read_text(encoding="utf-8"))
+        m_req_final = json.loads((d_requeue / "inbox" / f"{m_req}.json").read_text(encoding="utf-8"))
+        check("claimed 无 attempt_started 恢复回滚 pending 并记 message_requeued，重跑后重新注入并 completed",
+              m_req_after_rec["status"] == "pending"
+              and "attemptId" not in m_req_after_rec
+              and len(requeue_evs) == 1
+              and requeue_evs[0]["data"]["messageId"] == m_req
+              and len(requeue_evs_2) == 1
+              and m_req in req_prompts[0]
+              and "崩溃前刚认领未启动的指令" in req_prompts[0]
+              and m_req_final["status"] == "completed")
+
+        # 20.3 started 但 attempt 未结束 -> 保持 started 并标注 unconfirmed，重跑不重复注入
+        t_started = engine.create_task(v25_cfg, "v25-started崩溃不重投", "brief", "acc", v25_path)
+        d_started = engine.task_dir(v25_cfg, t_started["id"], v25_path)
+        m_st = engine.add_inbox_message(d_started, "supervisor", "已启动但中途崩溃的指令")
+        engine.consume_inbox_messages(d_started, "supervisor", "attempt_001", task_id=t_started["id"])
+        engine.emit_event(d_started, "supervisor", "attempt_started", {"supervisor": "sup-capture"}, attempt_id="attempt_001", task_id=t_started["id"])
+        engine.mark_inbox_started(d_started, "attempt_001", message_ids=[m_st], task_id=t_started["id"])
+        st_s = json.loads((d_started / "status.json").read_text(encoding="utf-8"))
+        st_s["status"] = "running"
+        st_s["heartbeatAt"] = "2020-01-01T00:00:00Z"
+        st_s["pid"] = dead_pid3
+        st_s["attemptId"] = "attempt_001"
+        engine.write_status(d_started, st_s)
+
+        engine.recover_tasks(v25_tasks_root, stale_seconds=60)
+        engine.recover_tasks(v25_tasks_root, stale_seconds=60)
+        m_st_after_rec = json.loads((d_started / "inbox" / f"{m_st}.json").read_text(encoding="utf-8"))
+        unconf_st_evs = [e for e in engine.read_events(d_started, limit=None) if e["type"] == "message_consumed_unconfirmed"]
+        engine.run_task(v25_cfg, t_started["id"], v25_path, heartbeat_interval=0)
+        started_prompts = json.loads((d_started / "captured_prompts.json").read_text(encoding="utf-8"))
+        check("started 未结束恢复保持 started 并幂等标注 unconfirmed，重跑不重复注入",
+              m_st_after_rec["status"] == "started"
+              and len(unconf_st_evs) == 1
+              and m_st not in started_prompts[0]
+              and "已启动但中途崩溃的指令" not in started_prompts[0])
+
+        # 20.4 旧格式 inbox（仅 pending/consumed）兼容映射不丢消息
+        t_legacy = engine.create_task(v25_cfg, "v25-旧格式兼容", "brief", "acc", v25_path)
+        d_legacy = engine.task_dir(v25_cfg, t_legacy["id"], v25_path)
+        engine.emit_event(d_legacy, "supervisor", "attempt_started", {}, attempt_id="attempt_001", task_id=t_legacy["id"])
+        engine.emit_event(d_legacy, "supervisor", "attempt_finished", {}, attempt_id="attempt_001", task_id=t_legacy["id"])
+        (d_legacy / "inbox" / "msg_legacy_done.json").write_text(json.dumps({
+            "schema": 1, "messageId": "msg_legacy_done", "role": "supervisor", "author": "boss",
+            "text": "旧已完成", "createdAt": "2026-12-15T00:00:01Z",
+            "status": "consumed", "consumedAt": "2026-12-15T00:00:02Z", "consumedAttemptId": "attempt_001",
+        }), encoding="utf-8")
+        (d_legacy / "inbox" / "msg_legacy_unconf.json").write_text(json.dumps({
+            "schema": 1, "messageId": "msg_legacy_unconf", "role": "supervisor", "author": "boss",
+            "text": "旧未启动崩溃", "createdAt": "2026-12-15T00:00:03Z",
+            "status": "consumed", "consumedAt": "2026-12-15T00:00:04Z", "consumedAttemptId": "attempt_002",
+        }), encoding="utf-8")
+        engine.recover_tasks(v25_tasks_root, stale_seconds=60)
+        leg_done = json.loads((d_legacy / "inbox" / "msg_legacy_done.json").read_text(encoding="utf-8"))
+        leg_unconf = json.loads((d_legacy / "inbox" / "msg_legacy_unconf.json").read_text(encoding="utf-8"))
+        check("旧格式 consumed 映射为 completed（已结束）或 claimed->pending（未启动），不丢消息",
+              leg_done["status"] == "completed"
+              and leg_done.get("attemptId") == "attempt_001"
+              and leg_unconf["status"] == "pending"
+              and leg_unconf.get("requeueCount") == 1)
+
+        # 20.5 幂等总则：transition_id 幂等、audit_id 内容哈希、checkpoint 同 stage 幂等 + seq 单调校验
+        t_idem = engine.create_task(v25_cfg, "v25-幂等总则", "brief", "acc", v25_path)
+        d_idem = engine.task_dir(v25_cfg, t_idem["id"], v25_path)
+        r_tr1 = engine.transition_status(d_idem, "running", "run_started", "system", transition_id="tr_fixed_001")
+        r_tr2 = engine.transition_status(d_idem, "running", "run_started", "system", transition_id="tr_fixed_001")
+        tr_evs = [e for e in engine.read_events(d_idem, limit=None) if e["type"] == "state_changed"]
+        aud1 = engine.write_task_audit(d_idem, r_tr1, attempt_id="attempt_001", task_id=t_idem["id"])
+        aud2 = engine.write_task_audit(d_idem, r_tr1, attempt_id="attempt_001", task_id=t_idem["id"])
+        cp_att2_a = engine.write_attempt_checkpoint(d_idem, "attempt_002", status=r_tr1, stage="attempt_started", task_id=t_idem["id"])
+        cp_att2_raw_a = (d_idem / "attempts" / "attempt_002" / "checkpoint.json").read_text(encoding="utf-8")
+        cp_att2_b = engine.write_attempt_checkpoint(d_idem, "attempt_002", status=r_tr1, stage="attempt_started", task_id=t_idem["id"])
+        cp_att2_raw_b = (d_idem / "attempts" / "attempt_002" / "checkpoint.json").read_text(encoding="utf-8")
+        cp_old_att1 = engine.write_attempt_checkpoint(d_idem, "attempt_001", status=r_tr1, stage="attempt_finished", task_id=t_idem["id"])
+        latest_cp = engine.read_attempt_checkpoint(d_idem)
+        check("transition_id/audit_id 幂等，checkpoint 同 stage 内容一致且旧 attempt 不覆盖新检查点",
+              r_tr1 is not None and r_tr2 is not None
+              and len(tr_evs) == 1
+              and tr_evs[0]["data"].get("transition_id") == "tr_fixed_001"
+              and bool(aud1.get("audit_id")) and aud1["audit_id"] == aud2["audit_id"]
+              and aud1 == aud2
+              and cp_att2_a is not None and cp_att2_b is not None
+              and cp_att2_raw_a == cp_att2_raw_b
+              and cp_old_att1 is None
+              and not (d_idem / "attempts" / "attempt_001" / "checkpoint.json").exists()
+              and latest_cp is not None and latest_cp["task"]["attempt_id"] == "attempt_002")
 
     check("fill_template prompt quoted", ('"$env:AGENT_LOOP_PROMPT"' in engine.fill_template("agy -p {prompt}", {"model":"","effort":""})) if engine.IS_WIN else True)
     failed = [n for n, ok in PASSED if not ok]
