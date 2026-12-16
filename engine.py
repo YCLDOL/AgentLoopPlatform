@@ -122,6 +122,8 @@ TRANSITIONS = {
         "running": "resume",
         "failed": "fail_blocked",
         "idle": "reset",
+        # 仅老板显式跳过审查（无 Reviewer 时）可走此转换，审计留痕
+        "completed": "review_skipped_by_boss",
     },
     "paused": {
         "running": "resume",
@@ -662,6 +664,60 @@ def _kill_tree(proc):
             pass
 
 
+# CLI 员工子进程环境白名单（v2.8.1 安全修复）：不再把平台进程的全部
+# os.environ 继承给员工，避免员工读到平台进程里的 API Key 等无关密钥。
+# 只传系统必需 + 代理（agy 靠代理出网）+ 调用方/员工配置显式声明的 env。
+_CHILD_ENV_WHITELIST = frozenset({
+    # 系统必需（Windows + POSIX）
+    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC",
+    "TEMP", "TMP", "TMPDIR",
+    "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+    "HOMEDRIVE", "HOMEPATH", "HOME",
+    "USERNAME", "USER", "LOGNAME", "USERDOMAIN", "COMPUTERNAME", "HOSTNAME",
+    "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)",
+    "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER",
+    "OS", "SHELL", "TERM",
+    "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+    "PYTHONUTF8", "PYTHONIOENCODING",
+    "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
+    # 代理（大小写都留；agy/CodeBuddy 出网靠它）
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+})
+
+
+def build_child_env(extra=None):
+    """构造员工子进程环境：白名单继承 + 显式 extra 覆盖。
+
+    平台进程里的其它变量（API Key、令牌等）一律不传给 CLI 员工；
+    API 型员工只在 ApiAdapter 内读自己的 apiKeyEnv，不经此函数。
+    员工配置里显式声明的 env 由调用方并入 extra 传入。
+    """
+    env = {}
+    upper = {k.upper(): (k, v) for k, v in os.environ.items()}
+    for name in _CHILD_ENV_WHITELIST:
+        hit = upper.get(name.upper())
+        if hit is not None:
+            env[hit[0]] = hit[1]
+    if extra:
+        for k, v in dict(extra).items():
+            if v is not None:
+                env[str(k)] = str(v)
+    return env
+
+
+def _employee_declared_env(employee):
+    """员工配置显式声明的 env（dict 或 "K=V" 行列表），无则 {}。"""
+    raw = (employee or {}).get("env")
+    if isinstance(raw, dict):
+        return {str(k): str(v) for k, v in raw.items() if v is not None}
+    if isinstance(raw, (list, tuple)):
+        return parse_env_lines("\n".join(str(x) for x in raw))
+    if isinstance(raw, str) and raw.strip():
+        return parse_env_lines(raw)
+    return {}
+
 def spawn_with_timeout(command, cwd=None, timeout_ms=None, env=None, on_output=None):
     """带超时的 shell 子进程。永不因非零退出码抛异常。
 
@@ -673,9 +729,7 @@ def spawn_with_timeout(command, cwd=None, timeout_ms=None, env=None, on_output=N
         argv = ["powershell.exe", "-NoProfile", "-Command", command]
     else:
         argv = ["/bin/sh", "-c", command]
-    full_env = dict(os.environ)
-    if env:
-        full_env.update(env)
+    full_env = build_child_env(env)
     kwargs = dict(
         cwd=str(cwd) if cwd else None,
         env=full_env,
@@ -825,7 +879,8 @@ class CliAdapter:
         if not hc:
             return {"ok": None, "detail": "未配置健康检查命令"}
         effective_timeout = 15000 if timeout_ms is None else timeout_ms
-        r = spawn_with_timeout(hc, timeout_ms=effective_timeout)
+        r = spawn_with_timeout(hc, timeout_ms=effective_timeout,
+                               env=_employee_declared_env(self.config) or None)
         if r["timedOut"]:
             return {"ok": False, "detail": f"健康检查超时（>{effective_timeout}ms）: {hc}"}
         lines = (r["stdout"] or r["stderr"] or "").strip().splitlines()
@@ -855,7 +910,9 @@ class CliAdapter:
             command = executor_dispatch_command(self.config)
         else:
             command = fill_template(self.config.get("command"), self.config)
-        run_env = {"AGENT_LOOP_PROMPT": prompt, "AGENT_LOOP_CWD": str(workdir or "")}
+        run_env = dict(_employee_declared_env(self.config))
+        run_env.update({"AGENT_LOOP_PROMPT": prompt,
+                        "AGENT_LOOP_CWD": str(workdir or "")})
         if env:
             run_env.update(env)
         timeout_ms = int(timeout * 1000) if timeout is not None else None
@@ -3272,6 +3329,7 @@ def write_task_audit(
         "inboxConsumed": inbox_consumed,
         "riskLevel": risk_level,
         "approvalStatus": approval_status,
+        "reviewSkippedByBoss": bool((status or {}).get("reviewSkippedByBoss")),
     }
     audit_id = "aud_" + _sha256_text(json.dumps(audit_core, ensure_ascii=False, sort_keys=True))[:16]
     audit = dict(audit_core)
@@ -3780,10 +3838,24 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 rev_candidates.append(emp)
 
             if not rev_candidates:
-                log("[reviewer] 无可用非 API reviewer 员工，跳过独立复核，直接按监工 PASS 完成")
+                # v2.8.1 P0：无可用 Reviewer 禁止采信监工 PASS 自动完成，
+                # 转 blocked 等老板决策（换审查员工/重跑/显式跳过审查/终止）。
+                log("[reviewer] 无可用非 API reviewer 员工，任务转 BLOCKED 等待老板决策（不自动完成）")
                 stop_heartbeat()
-                _transition("completed", "run_completed", "system", detail="no reviewer; supervisor PASS")
-                emit_event(d, "system", "run_finished", {"verdict": "pass"},
+                _transition(
+                    "blocked", "task_blocked", "system",
+                    detail="no reviewer available; supervisor PASS not auto-completed",
+                    extra_fields={"blockCause": "no_reviewer",
+                                  "failureKind": "needs_human",
+                                  "failureReason": "无可用审查员工，监工 PASS 未经独立复核"},
+                )
+                emit_event(d, "reviewer", "review_blocked",
+                           {"attemptId": passed_attempt_id,
+                            "blockCause": "no_reviewer",
+                            "reason": "无可用非 API reviewer 员工"},
+                           attempt_id=passed_attempt_id, task_id=task_id)
+                emit_event(d, "system", "run_finished",
+                           {"verdict": "blocked", "blockCause": "no_reviewer"},
                            attempt_id=passed_attempt_id, task_id=task_id)
                 write_attempt_checkpoint(
                     d, passed_attempt_id, status=status, stage="terminal", task_id=task_id,
@@ -3795,7 +3867,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                     d, status, risk_level=risk_level, approval_gate=approval_gate,
                     attempt_id=passed_attempt_id, task_id=task_id,
                 )
-                log("结果: PASS")
+                log("结果: BLOCKED（无可用 Reviewer，等待老板决策）")
                 return status
 
             review_round = int(status.get("reviewRounds") or 0) + 1
@@ -5047,6 +5119,18 @@ def needs_you_items(tasks_dir):
                      {"id": "terminate", "label": "终止任务"}],
                     created_at, 1,
                 ))
+            elif cause == "no_reviewer":
+                collected.append(_decision_item(
+                    tid, name, "no_reviewer", st,
+                    "没有可用的审查员工，任务未自动完成",
+                    "监工已判定通过，但没有审查员工独立复核。换一位审查员工继续、配好后重跑，或由你显式跳过审查完成（审计会留痕）。",
+                    "switch_employee",
+                    [{"id": "switch_employee", "label": "换审查员工"},
+                     {"id": "retry", "label": "已配好审查，重跑"},
+                     {"id": "skip_review", "label": "跳过审查，直接完成"},
+                     {"id": "terminate", "label": "终止任务"}],
+                    created_at, 2,
+                ))
             elif cause == "review_max_rounds":
                 collected.append(_decision_item(
                     tid, name, "arbitration", st,
@@ -5171,7 +5255,7 @@ def _decision_switch_employee(d, task_id, status, config, action_id):
         target = action_id.split(":", 1)[1].strip() or None
 
     cause = status.get("blockCause") or ""
-    role_name = "reviewer" if cause == "review_max_rounds" else "supervisor"
+    role_name = "reviewer" if cause in ("review_max_rounds", "no_reviewer") else "supervisor"
     role = cfg["roles"].get(role_name)
     if not isinstance(role, dict):
         return {"ok": False, "detail": f"未配置可用的 {role_name} 工位"}
@@ -5319,6 +5403,21 @@ def apply_decision(task_dir, action_id, config=None):
         return {"ok": True, "detail": "已记录等待，任务保持暂停"}
 
     if action == "retry":
+        if cur == "blocked" and status.get("blockCause") == "no_reviewer":
+            try:
+                updated = transition_status(
+                    d, "running", "resume", "boss",
+                    detail="retry after no_reviewer block",
+                    extra_fields={"blockCause": None, "failureKind": None,
+                                  "failureReason": "",
+                                  "retryRequestedAt": _now_iso()},
+                    task_id=task_id,
+                )
+            except InvalidTransition as exc:
+                return {"ok": False, "detail": f"状态转换失败：{exc}"}
+            if not isinstance(updated, dict) or normalize_status(updated.get("status")) != "running":
+                return {"ok": False, "detail": "重试状态切换失败"}
+            return {"ok": True, "detail": "已重新启动任务（将再次走独立审查）"}
         if cur not in ("failed", "interrupted"):
             return {"ok": False, "detail": "当前任务状态不支持重试"}
         brief_text, acceptance_text = _read_task_brief_acceptance(d)
@@ -5361,6 +5460,30 @@ def apply_decision(task_dir, action_id, config=None):
         if not isinstance(updated, dict) or normalize_status(updated.get("status")) != "running":
             return {"ok": False, "detail": "重试状态切换失败"}
         return {"ok": True, "detail": "已重新启动任务"}
+
+    if action == "skip_review":
+        if cur != "blocked" or status.get("blockCause") != "no_reviewer":
+            return {"ok": False, "detail": "只有无审查员工被阻塞的任务才能跳过审查"}
+        try:
+            updated = transition_status(
+                d, "completed", "review_skipped_by_boss", "boss",
+                detail="boss explicitly skipped independent review (no reviewer)",
+                extra_fields={"blockCause": None, "failureKind": None,
+                              "failureReason": "",
+                              "reviewSkippedByBoss": True,
+                              "lastReviewVerdict": "SKIPPED_BY_BOSS"},
+                task_id=task_id,
+            )
+        except InvalidTransition as exc:
+            return {"ok": False, "detail": f"状态转换失败：{exc}"}
+        if (not isinstance(updated, dict)
+                or normalize_status(updated.get("status")) != "completed"
+                or not updated.get("reviewSkippedByBoss")):
+            return {"ok": False, "detail": "跳过审查状态校验失败"}
+        emit_event(d, "boss", "review_skipped_by_boss",
+                   {"reason": "no_reviewer"}, task_id=task_id)
+        write_task_audit(d, updated, task_id=task_id)
+        return {"ok": True, "detail": "已按你的决定跳过独立审查并完成（审计已留痕）"}
 
     if action == "terminate":
         if cur != "blocked":

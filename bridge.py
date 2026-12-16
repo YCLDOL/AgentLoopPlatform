@@ -1,4 +1,4 @@
-"""v2.8 网页前端桥接层（pywebview js_api）。
+"""v2.8.1 网页前端桥接层（pywebview js_api）。
 
 纪律：
 - 只映射 engine 现有函数，不写第二套业务逻辑；状态判断/验真都在 engine。
@@ -18,7 +18,7 @@ from pathlib import Path
 
 import engine
 
-VERSION = "v2.8"
+VERSION = "v2.8.1"
 QUOTA_TTL = 60  # 秒；过期才后台刷新，状态栏先显旧值
 
 _GLYPH = {"spinner": "◐", "question": "?", "check": "✓", "dot": "●"}

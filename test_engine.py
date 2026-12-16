@@ -36,6 +36,10 @@ def fake_employee(tmp, emp_id, body, **extra):
 
 
 def make_cfg(tmp, employees, supervisor, fallback, executor="exec-fake"):
+    # v2.8.1: 无 Reviewer 不再自动完成，测试配置默认带一位假审查员工
+    employees = list(employees)
+    if not any(e.get("id") == "rev-fake" for e in employees):
+        employees.append(fake_employee(tmp, "rev-fake", "print('PASS')\n"))
     cfg = {
         "version": 1,
         "settings": {"healthTimeoutMs": 800, "maxRounds": 2,
@@ -45,6 +49,7 @@ def make_cfg(tmp, employees, supervisor, fallback, executor="exec-fake"):
             "planner": {"label": "规划", "employeeId": "manual", "fallback": []},
             "supervisor": {"label": "监工", "employeeId": supervisor, "fallback": fallback},
             "executor": {"label": "执行", "employeeId": executor, "fallback": []},
+            "reviewer": {"label": "审查", "employeeId": "rev-fake", "fallback": []},
         },
     }
     path = Path(tmp) / "config.json"
@@ -2311,6 +2316,100 @@ def main():
               stop_again["ok"] is False
               and json.loads((d24 / "status.json").read_text(
                   encoding="utf-8"))["status"] == "interrupted")
+
+
+        # 25. v2.8.1 P0: CLI 员工子进程环境白名单
+        tmp28_root = tempfile.mkdtemp(prefix="v281-")
+        tmp = tmp28_root
+        _saved_env = {k: os.environ.get(k) for k in
+                      ("AGENT_LOOP_API_KEY", "FAKE_SECRET_X", "HTTPS_PROXY")}
+        os.environ["AGENT_LOOP_API_KEY"] = "secret-should-not-leak"
+        os.environ["FAKE_SECRET_X"] = "secret-should-not-leak"
+        os.environ["HTTPS_PROXY"] = "http://127.0.0.1:7897"
+        try:
+            child_env = engine.build_child_env({"AGENT_LOOP_PROMPT": "hi"})
+            check("子进程环境不含无关密钥变量",
+                  "AGENT_LOOP_API_KEY" not in child_env
+                  and "FAKE_SECRET_X" not in child_env)
+            check("子进程环境含 PATH/代理/显式变量",
+                  bool(child_env.get("PATH"))
+                  and child_env.get("HTTPS_PROXY") == "http://127.0.0.1:7897"
+                  and child_env.get("AGENT_LOOP_PROMPT") == "hi")
+            env_probe = Path(tmp) / "env_probe.py"
+            env_probe.write_text(
+                "import json, os\n"
+                "print(json.dumps(sorted(os.environ.keys())))\n",
+                encoding="utf-8")
+            r_env = engine.spawn_with_timeout(
+                f'{CALL}"{PY}" "{env_probe}"', timeout_ms=15000)
+            probe_keys = json.loads(r_env["stdout"].strip().splitlines()[-1])
+            check("真实子进程环境无密钥、有 PATH 与代理",
+                  "AGENT_LOOP_API_KEY" not in probe_keys
+                  and "FAKE_SECRET_X" not in probe_keys
+                  and "PATH" in probe_keys
+                  and "HTTPS_PROXY" in probe_keys)
+            declared = fake_employee(
+                tmp, "env-declared",
+                "import os\nprint(os.environ.get('MY_DECLARED', ''))\n"
+                "print(os.environ.get('AGENT_LOOP_API_KEY', 'ABSENT'))\n",
+                env={"MY_DECLARED": "declared-ok"})
+            r_decl = engine.run_employee(declared, "prompt", cwd=tmp,
+                                         timeout_ms=15000)
+            check("员工配置显式声明的 env 能传入、密钥仍不传",
+                  "declared-ok" in r_decl["stdout"]
+                  and "ABSENT" in r_decl["stdout"]
+                  and "secret-should-not-leak" not in r_decl["stdout"])
+        finally:
+            for k, v in _saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # 26. v2.8.1 P0: 无 Reviewer 禁止自动完成
+        manual26 = {"id": "manual", "name": "manual", "type": "manual",
+                    "enabled": True}
+        exec26 = fake_employee(tmp, "exec26", "print('executor ran')\n")
+        sup26 = fake_employee(tmp, "sup26", "print('PASS')\nprint('ok')\n")
+        cfg26, path26 = make_cfg(tmp, [manual26, exec26, sup26], "sup26", [],
+                                 executor="exec26")
+        cfg26["roles"]["reviewer"] = {"label": "审查",
+                                      "employeeId": "ghost-reviewer",
+                                      "fallback": []}
+        t26 = engine.create_task(cfg26, "no-reviewer", "说明", "验收", path26)
+        done26 = engine.run_task(cfg26, t26["id"], path26)
+        d26 = engine.task_dir(cfg26, t26["id"], path26)
+        ev26 = [e.get("type") for e in engine.read_events(d26)]
+        check("无 Reviewer 时监工 PASS 转 blocked(no_reviewer) 不自动完成",
+              done26["status"] == "blocked"
+              and done26.get("blockCause") == "no_reviewer"
+              and "review_blocked" in ev26)
+        items26 = [it for it in engine.needs_you_items(
+            engine.tasks_root(cfg26, path26)) if it["task_id"] == t26["id"]]
+        check("Needs You 收集 no_reviewer 决策项（含跳过审查动作）",
+              len(items26) == 1 and items26[0]["kind"] == "no_reviewer"
+              and any(a["id"] == "skip_review" for a in items26[0]["actions"]))
+        skip26 = engine.apply_decision(d26, "skip_review", cfg26)
+        st26 = json.loads((d26 / "status.json").read_text(encoding="utf-8"))
+        audit26 = json.loads((d26 / "audit.json").read_text(encoding="utf-8"))
+        check("老板显式跳过审查才完成且审计标记 reviewSkippedByBoss",
+              skip26["ok"] is True and st26["status"] == "completed"
+              and st26.get("reviewSkippedByBoss") is True
+              and audit26.get("reviewSkippedByBoss") is True)
+        # 配好审查后 retry 重跑能真正完成
+        t26b = engine.create_task(cfg26, "no-reviewer-retry", "说明", "验收",
+                                  path26)
+        blocked26b = engine.run_task(cfg26, t26b["id"], path26)
+        d26b = engine.task_dir(cfg26, t26b["id"], path26)
+        cfg26["roles"]["reviewer"] = {"label": "审查",
+                                      "employeeId": "rev-fake", "fallback": []}
+        retry26 = engine.apply_decision(d26b, "retry", cfg26)
+        done26b = engine.run_task(cfg26, t26b["id"], path26)
+        check("no_reviewer 阻塞可 retry，配好审查后重跑完成",
+              blocked26b["status"] == "blocked"
+              and retry26["ok"] is True
+              and done26b["status"] == "completed"
+              and not done26b.get("reviewSkippedByBoss"))
 
     failed = [n for n, ok in PASSED if not ok]
     print(f"\n{len(PASSED) - len(failed)}/{len(PASSED)} 通过")

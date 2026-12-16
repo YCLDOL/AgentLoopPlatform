@@ -66,7 +66,6 @@
       "enabled": true,
       "command": "agy --model {model} --effort {effort} --dangerously-skip-permissions --mode auto",
       "stdinFile": "supervisor-prompt.txt",
-      "stdinFile": "",
       "model": "gemini-4-neon-low",
       "effort": "low",
       "healthCheck": "agy login --status",

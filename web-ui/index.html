@@ -244,7 +244,7 @@ body.settings-mode .set-head{cursor:default}
 </style></head><body>
 <div class="titlebar">
  <span class="dot" style="background:#FF5F57"></span><span class="dot" style="background:#FEBC2E"></span><span class="dot" style="background:#28C840"></span>
- <b>AgentLoopPlatform</b><span class="ver">v2.8</span>
+ <b>AgentLoopPlatform</b><span class="ver">v2.8.1</span>
  <span class="sp"></span>
  <button class="tbtn" onclick="openPanel('employees')">员工</button>
  <button class="tbtn" onclick="openPanel('quota')">额度</button>
@@ -303,7 +303,7 @@ body.settings-mode .set-head{cursor:default}
    前端不暴露内部状态名（status 仅作逻辑判断）。
    ============================================================ */
 const MOCK_STATE = {
-  version: "v2.8",
+  version: "v2.8.1",
   attention: { total: 6, need: 2 },
   quota: {
     supervisor: { label: "监工额度", pct: 4, reset: "周四 00:11 恢复" },
@@ -983,7 +983,7 @@ function renderSetData(main){
     </div>`;
 }
 function renderSetAbout(main){
-  const ver = (setCache.state && setCache.state.version) || "v2.8";
+  const ver = (setCache.state && setCache.state.version) || "v2.8.1";
   main.innerHTML = `<h3>关于</h3><div class="sub2">AgentLoopPlatform ${esc(ver)}</div>
     <div class="row2"><span class="grow">以验收契约为核心、由真实 CLI 员工组成的自动化任务交付平台<br>
       <span class="dim">你当老板定目标，监工拆活派活，执行干活，审查按验收标准把关。</span></span></div>

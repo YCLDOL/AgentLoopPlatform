@@ -1,4 +1,4 @@
-"""AgentLoopPlatform v2.8 入口：pywebview + 系统 WebView2 网页前端。
+"""AgentLoopPlatform v2.8.1 入口：pywebview + 系统 WebView2 网页前端。
 
 Qt 版 app.py 保留为回退，不删。引擎 engine.py 不变（仅 v2.8 补了
 run_task 从 running 恢复的最小修复），桥接见 bridge.py。

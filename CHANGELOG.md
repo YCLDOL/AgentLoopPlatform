@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.8.1
+### 安全修复（外部代码审查 P0）
+- **CLI 员工环境变量白名单**：子进程不再继承平台进程全部 `os.environ`，只传系统必需（PATH/SystemRoot/TEMP/USERPROFILE/APPDATA 等）+ 代理变量 + 员工配置显式声明的 `env`；平台进程里的 API Key 等无关变量不再暴露给 CLI 员工。API 型员工仍只读自己的 `apiKeyEnv`
+- **无 Reviewer 禁止自动完成**：审查工位无可用非 API 员工时，监工 PASS 不再直接标完成，任务转 `blocked`（`blockCause=no_reviewer`）等老板决策：换审查员工 / 配好后重跑 / 显式跳过审查（审计标记 `reviewSkippedByBoss`）/ 终止。Needs You 决策卡同步支持
+- **README 更新到 v2.8 现状**：pywebview + WebView2、四工位、Releases 快速开始、安全边界与已知限制（旧 README 仍描述 Qt 时代）
+- **修复 `config.default.json`**：agy 员工重复的 `stdinFile` 键（空串覆盖了 `supervisor-prompt.txt`，新用户监工可能收不到提示词）
+- 测试 152→160
+
 ## v2.8
 ### 网页渲染前端（pywebview + WebView2）
 - **C 版对话式前端**：任务像群聊卡片流（老板派活→监工汇报→执行产物→审查结论），四工位细轨道、决策卡插流末、需要你/正在工作/最近完成/历史分组、底部注意力条
