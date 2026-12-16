@@ -709,10 +709,14 @@ def build_child_env(extra=None):
         key = name.upper()
         if key in upper and key not in env:
             env[key] = upper[key]
-    # 代理变量大小写各一份，兼容只认小写的工具
-    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
-        if name in env:
-            env[name.lower()] = env[name]
+    # 代理变量大小写各一份，兼容只认小写的工具（仅 POSIX）；
+    # Windows 环境变量名不区分大小写，env block 里放仅大小写不同的
+    # 重复键是未定义行为（.NET/PowerShell 去重保留哪份不确定，
+    # 子进程可能只看到小写份），故 Windows 只给大写一份。
+    if not IS_WIN:
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+            if name in env:
+                env[name.lower()] = env[name]
     if extra:
         for k, v in dict(extra).items():
             if v is not None:

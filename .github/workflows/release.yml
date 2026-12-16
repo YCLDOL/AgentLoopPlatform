@@ -55,14 +55,22 @@ jobs:
           python -m pip install pywebview PyInstaller
 
       - name: Run unit tests (test_engine.py)
+        shell: cmd
+        run: |
+          python -u test_engine.py > test_output.log 2>&1
+          set EXITCODE=%ERRORLEVEL%
+          type test_output.log
+          exit /b %EXITCODE%
+
+      # 失败时把 FAIL 行发成 annotation（公开 API 可读，不用登录下载 artifact）
+      - name: Annotate test failure
+        if: failure()
         shell: pwsh
         run: |
-          python test_engine.py 2>&1 | Tee-Object -FilePath test_output.log
-          $exitCode = $LASTEXITCODE
-          if ($exitCode -ne 0) {
-            Write-Error "Unit tests failed with exit code $exitCode. Aborting build."
-            exit $exitCode
-          }
+          $fail = Select-String -Path test_output.log -Pattern '^FAIL ' | Select-Object -First 1
+          $tail = (Get-Content test_output.log -Tail 6) -join ' | '
+          if ($fail) { Write-Host "::error::TEST FAILED: $($fail.Line)" }
+          Write-Host "::error::LOG TAIL: $tail"
 
       - name: Upload test log on failure
         if: failure()

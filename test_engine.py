@@ -18,7 +18,7 @@ PASSED = []
 
 def check(name, cond):
     PASSED.append((name, bool(cond)))
-    print(("PASS " if cond else "FAIL ") + name)
+    print(("PASS " if cond else "FAIL ") + name, flush=True)
     assert cond, name
 
 
@@ -42,7 +42,7 @@ def make_cfg(tmp, employees, supervisor, fallback, executor="exec-fake"):
         employees.append(fake_employee(tmp, "rev-fake", "print('PASS')\n"))
     cfg = {
         "version": 1,
-        "settings": {"healthTimeoutMs": 3000, "maxRounds": 2,
+        "settings": {"healthTimeoutMs": 10000, "maxRounds": 2,
                      "taskTimeoutMs": 30000, "tasksDir": "tasks"},
         "employees": employees,
         "roles": {
@@ -139,7 +139,11 @@ def main():
         check("健康检查正常", ok_health["ok"] is True)
         slow = fake_employee(tmp, "slow", "import time; time.sleep(30)\n",
                              healthCheck=f'{CALL}"{PY}" "{Path(tmp) / "slow.py"}"')
+        # 慢员工睡 30s：超时阈值临时收紧到 3s 即可验证被杀，省套件时间；
+        # 正常健康检查用 10s 阈值（CI 上 powershell 冷启动尖峰可超 3s）
+        cfg["settings"]["healthTimeoutMs"] = 3000
         slow_health = engine.health_check_employee(cfg, slow)
+        cfg["settings"]["healthTimeoutMs"] = 10000
         check("健康检查超时被杀", slow_health["ok"] is False and "超时" in slow_health["detail"])
         os.environ.pop("AGENT_LOOP_API_KEY", None)
         api_emp = {"id": "api", "name": "api", "type": "api", "enabled": True,
@@ -224,7 +228,7 @@ def main():
                   "/tmp/task", {"id": "e", "name": "exec", "command": "x"}, 2))
 
         conn_ok = engine.run_connector_check(
-            {"name": "t", "checkCommand": f'{CALL}"{PY}" -c "print(42)"'}, timeout_ms=8000)
+            {"name": "t", "checkCommand": f'{CALL}"{PY}" -c "print(42)"'}, timeout_ms=15000)
         check("连接器检查命令正常", conn_ok["ok"] is True and "42" in conn_ok["detail"])
         conn_none = engine.run_connector_check({"name": "t", "checkCommand": ""})
         check("连接器无检查命令返回未知", conn_none["ok"] is None)
@@ -711,7 +715,7 @@ def main():
                          sup_fallback=None, review_max_rounds=2):
             c = {
                 "version": 1,
-                "settings": {"healthTimeoutMs": 3000, "maxRounds": 2,
+                "settings": {"healthTimeoutMs": 10000, "maxRounds": 2,
                              "reviewMaxRounds": review_max_rounds,
                              "taskTimeoutMs": 30000, "tasksDir": "tasks"},
                 "employees": employees,
@@ -2294,7 +2298,7 @@ def main():
                 engine.run_task(cfg24, t24["id"], path24)),
             daemon=True)
         th24.start()
-        deadline24 = time.time() + 15
+        deadline24 = time.time() + 30
         while time.time() < deadline24:
             st24 = json.loads((d24 / "status.json").read_text(encoding="utf-8"))
             if st24["status"] == "running" and engine._ACTIVE_PROCS.get(
@@ -2302,7 +2306,7 @@ def main():
                 break
             time.sleep(0.1)
         stop_res = engine.stop_task(cfg24, t24["id"], path24)
-        th24.join(timeout=15)
+        th24.join(timeout=30)
         st24 = json.loads((d24 / "status.json").read_text(encoding="utf-8"))
         ev24 = [e.get("type") for e in engine.read_events(d24)]
         check("停止运行中任务：进程终止、状态 interrupted、task_stopped 事件、线程退出",
@@ -2342,7 +2346,8 @@ def main():
                 encoding="utf-8")
             r_env = engine.spawn_with_timeout(
                 f'{CALL}"{PY}" "{env_probe}"', timeout_ms=15000)
-            probe_keys = json.loads(r_env["stdout"].strip().splitlines()[-1])
+            probe_keys = {k.upper() for k in
+                          json.loads(r_env["stdout"].strip().splitlines()[-1])}
             check("真实子进程环境无密钥、有 PATH 与代理",
                   "AGENT_LOOP_API_KEY" not in probe_keys
                   and "FAKE_SECRET_X" not in probe_keys
