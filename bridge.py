@@ -1,4 +1,4 @@
-"""v2.8.1 网页前端桥接层（pywebview js_api）。
+"""v2.9 网页前端桥接层（pywebview js_api）。
 
 纪律：
 - 只映射 engine 现有函数，不写第二套业务逻辑；状态判断/验真都在 engine。
@@ -6,11 +6,17 @@
 - 长任务（run_task / 额度 / 健康检查）后台线程跑，事件经 evaluate_js 推送，
   不阻塞 js_api 调用；同一任务防重入。
 - apply_decision 失败不改状态、原样把 detail 报给前端；成功且需要继续跑的
-  动作（approve / switch_employee / retry）才真正启动 run_task。
+  动作（approve / switch_employee / retry）才真正启动 run_task。决策后配置
+  落盘失败不静默：明确报错且不自动续跑，等人工确认。
+- create_task 的员工/权限选择是任务级快照（overrides 传 engine），
+  不改全局 cfg、不落盘；全局角色只在设置里改。
+- 团队记忆（memory 模块）/员工就绪（engine.employee_readiness）为 v2.9
+  后端契约，缺失时 getattr 降级返回空结果+error，不让桥接层崩。
 """
 import copy
 import json
 import os
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -18,7 +24,12 @@ from pathlib import Path
 
 import engine
 
-VERSION = "v2.8.1"
+try:
+    import memory  # v2.9 团队记忆模块（并行实现）；缺失时 team_memory 降级
+except Exception:  # noqa: BLE001 - 模块未落地/导入失败都不挡平台启动
+    memory = None
+
+VERSION = "v2.9"
 QUOTA_TTL = 60  # 秒；过期才后台刷新，状态栏先显旧值
 
 _GLYPH = {"spinner": "◐", "question": "?", "check": "✓", "dot": "●"}
@@ -62,6 +73,93 @@ def _elapsed_text(status):
     return ("用时 " if st in ("completed", "failed", "rejected") else "已运行 ") + dur
 
 
+_JOB_HANDLE = None  # Job 句柄必须常驻：关掉它会立刻触发 KILL_ON_JOB_CLOSE
+
+
+def set_kill_on_close_job():
+    """Windows：把当前进程加入设了 KILL_ON_JOB_CLOSE 的 Job Object。
+
+    之后平台进程退出（或 Job 句柄被关）时，系统会终止 Job 内全部进程。
+    员工子进程由 engine 以普通 subprocess.Popen 派生（无
+    CREATE_BREAKAWAY_FROM_JOB），默认继承本进程的 Job，因此平台退出时
+    员工进程树会被系统一并杀掉，不留孤儿。正常运行期间 Job 不做任何事。
+    非 Windows / 任何一步失败：静默返回 False 并 log，不挡启动。
+    注意：句柄存模块全局永不关闭——提前关句柄等于提前触发杀进程。
+    """
+    global _JOB_HANDLE
+    if _JOB_HANDLE is not None:
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_ulonglong) for n in (
+                "ReadOperationCount", "WriteOperationCount",
+                "OtherOperationCount", "ReadTransferCount",
+                "WriteTransferCount", "OtherTransferCount")]
+
+        class BASIC_LIMIT(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class EXTENDED_LIMIT(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", BASIC_LIMIT),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            raise OSError(ctypes.get_last_error(), "CreateJobObjectW 失败")
+        info = EXTENDED_LIMIT()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        # 9 = JobObjectExtendedLimitInformation
+        if not kernel32.SetInformationJobObject(
+                job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            err = ctypes.get_last_error()
+            kernel32.CloseHandle(job)  # 还没有进程入 Job，关句柄无副作用
+            raise OSError(err, "SetInformationJobObject 失败")
+        if not kernel32.AssignProcessToJobObject(
+                job, kernel32.GetCurrentProcess()):
+            err = ctypes.get_last_error()
+            kernel32.CloseHandle(job)  # 本进程没入 Job，关句柄无副作用
+            raise OSError(err, "AssignProcessToJobObject 失败"
+                          "（可能已在不允许嵌套的 Job 里）")
+        _JOB_HANDLE = job  # 常驻不关，进程退出时系统回收并杀掉 Job 内进程树
+        return True
+    except Exception as exc:  # noqa: BLE001 - 兜底机制失败不挡平台运行
+        print(f"[bridge] Job Object kill-on-close 未生效：{exc}",
+              file=sys.stderr)
+        return False
+
+
 class Bridge:
     """pywebview js_api 对象。window 由 web_app 注入，用于事件推送。"""
 
@@ -78,6 +176,10 @@ class Bridge:
         self._quota_refreshing = False
         self._health_cache = None
         self._health_refreshing = False
+        self._readiness_cache = None
+        self._readiness_refreshing = False
+        self._allow_close = False      # 关窗确认通过后放行 closing 事件
+        self._close_prompt_open = False  # 确认框已弹出，防重复点 X 叠框
         self._last_push = 0.0
 
     # ---------- 基础设施 ----------
@@ -480,31 +582,48 @@ class Bridge:
 
     # ---------- 派活 / 运行 ----------
     def create_task(self, text, adv=None):
+        """派活：高级配置只做任务级快照（overrides），不改全局 cfg。
+
+        员工选择/权限闸门随任务走，engine.create_task 负责验真并快照；
+        全局角色与 approvalGate 前后不变、不落盘。
+        """
         text = (text or "").strip()
         if not text:
             return {"ok": False, "error": "先一句话说清目标"}
         adv = adv or {}
-        with self._lock:
-            # 高级配置：员工选择走 swap_role（引擎验真），权限映射 approvalGate
-            for role in ("supervisor", "executor", "reviewer"):
-                want = adv.get(role)
-                if want and want != self._role_employee(self.cfg, role):
-                    try:
-                        engine.swap_role(self.cfg, role, want)
-                    except Exception as exc:
-                        return {"ok": False, "error": f"换{role}失败：{exc}"}
-            perm = adv.get("permission")
-            if perm:
-                self.cfg.setdefault("settings", {})["approvalGate"] = \
-                    perm in ("高风险先问我", "manual", True)
-            self._save_cfg_locked()
-            cfg = copy.deepcopy(self.cfg)
+        roles = {}
+        for role in ("planner", "supervisor", "executor", "reviewer"):
+            want = adv.get(role)
+            if want:
+                roles[role] = want
+        overrides = {}
+        if roles:
+            overrides["roles"] = roles
+        perm = adv.get("permission")
+        if perm is not None and perm != "":
+            overrides["approvalGate"] = perm in ("高风险先问我", "manual", True)
+        cfg = self._cfg_snapshot()
         acceptance = ("1. 目标已完成，产物真实存在且可打开\n"
                       "2. 不改动目标范围之外的文件\n"
                       "3. 汇报产物路径与验证结果")
         try:
             status = engine.create_task(cfg, text[:24], text, acceptance,
-                                        self._config_path)
+                                        self._config_path,
+                                        overrides=overrides or None)
+        except TypeError as exc:
+            if "overrides" not in str(exc) or "unexpected" not in str(exc):
+                return {"ok": False, "error": str(exc)}
+            # 旧 engine 还没有 overrides（并行实现未落地）：降级按全局配置建，
+            # 并把「本次选择没生效」明说，不假装快照成功
+            try:
+                status = engine.create_task(cfg, text[:24], text, acceptance,
+                                            self._config_path)
+            except Exception as exc2:
+                return {"ok": False, "error": str(exc2)}
+            run = self.run_task(status["id"])
+            return {"ok": True, "task_id": status["id"], "run": run,
+                    "warning": "当前引擎不支持任务级员工/权限快照，"
+                               "本单按全局配置运行"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
         run = self.run_task(status["id"])
@@ -555,14 +674,24 @@ class Bridge:
             d = engine.task_dir(cfg, task_id, self._config_path)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+        save_error = None
         with self._lock:
             result = engine.apply_decision(d, action_id, self.cfg)
             if result.get("ok"):
-                # switch_employee 会改 cfg 的角色映射，落盘保存
+                # switch_employee 等动作可能改 cfg，落盘保存；
+                # 保存失败不静默：状态已切换但配置没落盘，必须人工确认
                 try:
                     self._save_cfg_locked()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    save_error = exc
+        if save_error is not None:
+            err = (f"配置保存失败：{save_error}。任务状态已切换，"
+                   "但配置没有落盘，请人工确认后再继续；"
+                   "为安全起见没有自动续跑。")
+            self._push({"type": "config_save_failed", "task_id": task_id,
+                        "action": str(action_id), "error": err})
+            return {"ok": False, "error": err, "detail": err,
+                    "config_save_failed": True}
         if not result.get("ok"):
             # 验真失败：不改状态，前端明确报错
             return {"ok": False, "error": result.get("detail") or "没成功",
@@ -729,6 +858,155 @@ class Bridge:
             return {"ok": False, "pending": True, "groups": [],
                     "error": "正在读取额度…"}
         return cache["result"]
+
+    # ---------- 团队记忆 / 就绪 / 运行中（v2.9） ----------
+    def team_memory(self):
+        """只读团队记忆总览：memory.memory_overview(memory_root_for(...))。
+
+        memory 模块未落地/接口缺失/读取失败时降级返回空结构+error，
+        前端据此显示空态，不崩。
+        """
+        empty = {"ok": False, "project": [], "task": [], "counts": {}}
+        mod = memory
+        root_for = getattr(mod, "memory_root_for", None) if mod else None
+        overview = getattr(mod, "memory_overview", None) if mod else None
+        if not callable(root_for) or not callable(overview):
+            return {**empty, "error": "团队记忆模块不可用（memory.py 未就绪）"}
+        try:
+            result = overview(root_for(self._config_path))
+        except Exception as exc:
+            return {**empty, "error": f"团队记忆读取失败：{exc}"}
+        if not isinstance(result, dict):
+            return {**empty, "error": "团队记忆数据格式不对"}
+        return {"ok": True,
+                "project": result.get("project") or [],
+                "task": result.get("task") or [],
+                "counts": result.get("counts") or {}}
+
+    def employee_readiness(self):
+        """员工就绪四态（已安装/已登录/headless/完整任务）：异步缓存。
+
+        仿 health_all：立即返回缓存，后台线程跑 engine.employee_readiness
+        （探活可能拉起 CLI，不能堵 js_api），完成后推送 readiness 事件。
+        engine 还没有该函数时同步返回 ok False+error，前端显示空态。
+        """
+        fn = getattr(engine, "employee_readiness", None)
+        if not callable(fn):
+            return {"ok": False, "pending": False, "results": [],
+                    "error": "当前引擎不支持员工就绪检查"}
+        with self._lock:
+            cached = self._readiness_cache
+            if self._readiness_refreshing:
+                return {"ok": True, "pending": True, "results": cached or []}
+            self._readiness_refreshing = True
+            cfg = copy.deepcopy(self.cfg)
+
+        def worker():
+            error = None
+            try:
+                results = fn(cfg, engine.tasks_root(cfg, self._config_path))
+                if not isinstance(results, list):
+                    results, error = [], "就绪检查结果格式不对"
+            except Exception as exc:
+                results, error = [], str(exc)
+            with self._lock:
+                self._readiness_cache = results
+                self._readiness_refreshing = False
+            self._push({"type": "readiness", "results": results,
+                        "error": error})
+
+        threading.Thread(target=worker, name="readiness",
+                         daemon=True).start()
+        return {"ok": True, "pending": True, "results": cached or []}
+
+    def running_tasks(self):
+        """正在运行的任务 id 列表：engine.active_task_ids 优先，
+        缺失/异常时降级用桥接层自己的运行集合。"""
+        fn = getattr(engine, "active_task_ids", None)
+        if callable(fn):
+            try:
+                return [str(t) for t in (fn() or [])]
+            except Exception:
+                pass
+        with self._lock:
+            return sorted(self._running)
+
+    # ---------- 关窗确认（有任务在跑时先问） ----------
+    def handle_window_closing(self, *args):
+        """主窗口 closing 事件：返回 False 取消关闭。
+
+        有任务在跑且未确认过时先取消关闭，另起线程让前端弹自定义
+        圆角确认框（window.__confirmCloseRunning）；用户确认后前端回调
+        confirm_close 真正销毁窗口，取消则回调 cancel_close_prompt。
+        不在 closing 处理器（UI 线程）里直接 evaluate_js 等结果，
+        避免 WebView2 回调需要 UI 线程泵消息时死锁。
+        """
+        with self._lock:
+            if self._allow_close:
+                return True
+            if self._close_prompt_open:
+                return False
+        running = self.running_tasks()
+        if not running:
+            return True
+        with self._lock:
+            if self._close_prompt_open:
+                return False
+            self._close_prompt_open = True
+        threading.Thread(target=self._prompt_close, args=(len(running),),
+                         name="close-prompt", daemon=True).start()
+        return False
+
+    def _prompt_close(self, count):
+        window = self._window
+        if window is None:
+            self.cancel_close_prompt()
+            return
+        try:
+            kind = window.evaluate_js("typeof window.__confirmCloseRunning")
+        except Exception:
+            kind = None
+        if kind == "function":
+            try:
+                window.evaluate_js(
+                    "window.__confirmCloseRunning(%d)" % int(count))
+                return  # 等前端回调 confirm_close / cancel_close_prompt
+            except Exception:
+                pass
+        # 前端确认框不可用（页面未加载完等）：原生确认框兜底
+        confirmed = False
+        try:
+            confirmed = bool(window.create_confirmation_dialog(
+                "还有任务在运行",
+                f"有 {count} 个任务正在运行。关闭平台会终止员工进程，"
+                "已保存的进度保留。确定关闭吗？"))
+        except Exception:
+            confirmed = False
+        self.cancel_close_prompt()
+        if confirmed:
+            self.confirm_close()
+
+    def confirm_close(self):
+        """前端确认关窗：放行 closing 并销毁主窗口。"""
+        with self._lock:
+            self._allow_close = True
+            self._close_prompt_open = False
+            window = self._window
+        if window is not None:
+            def destroy():
+                try:
+                    window.destroy()
+                except Exception:
+                    pass
+            # 延一拍销毁，让本次 js_api 调用先正常返回给前端
+            threading.Timer(0.05, destroy).start()
+        return {"ok": True}
+
+    def cancel_close_prompt(self):
+        """前端取消关窗：清掉待确认标记，下次点 X 可重新弹框。"""
+        with self._lock:
+            self._close_prompt_open = False
+        return {"ok": True}
 
     # ---------- 设置 / 数据 ----------
     def load_config(self):

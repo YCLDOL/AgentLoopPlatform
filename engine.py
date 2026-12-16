@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -630,6 +631,214 @@ def is_auth_quota_error(text):
     return bool(AUTH_QUOTA_RE.search(str(text or "")))
 
 
+# ---------- v2.9: 团队共享记忆接入（memory.py 契约，导入失败降级） ----------
+# memory.py 由独立模块提供：memory_root_for / ensure_project_memory /
+# freeze_snapshot / format_memory_section / record_task_memory /
+# memory_overview。引擎只按契约调用；模块缺失或调用失败时降级为
+# 无记忆运行，绝不拖垮任务本身。
+_MEMORY_MODULE = None
+TERMINAL_TASK_STATUSES = ("completed", "failed", "blocked", "rejected",
+                          "interrupted")
+
+
+def _load_memory_module():
+    """懒加载同目录 memory.py；失败返回 None（不缓存失败，后续可重试）。"""
+    global _MEMORY_MODULE
+    if _MEMORY_MODULE is not None:
+        return _MEMORY_MODULE
+    try:
+        sibling = Path(__file__).resolve().parent / "memory.py"
+        if sibling.is_file():
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "agent_loop_memory", sibling)
+            if spec is None or spec.loader is None:
+                return None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        else:
+            import memory as mod  # noqa: F401
+        for fn in ("memory_root_for", "ensure_project_memory",
+                   "freeze_snapshot", "format_memory_section",
+                   "record_task_memory", "memory_overview"):
+            if not callable(getattr(mod, fn, None)):
+                return None
+        _MEMORY_MODULE = mod
+        return mod
+    except Exception:
+        return None
+
+
+def _memory_root(mod, config_path=None, task_dir_path=None):
+    if config_path:
+        return mod.memory_root_for(config_path)
+    if task_dir_path:
+        derived = Path(task_dir_path).resolve().parent.parent / "config.json"
+        return mod.memory_root_for(derived)
+    return mod.memory_root_for(None)
+
+
+def _freeze_memory_snapshot(task_dir_path, config_path=None, brief="",
+                            acceptance="", log=None):
+    """冻结记忆快照到任务目录；模块缺失静默降级，调用失败只记 log。"""
+    mod = _load_memory_module()
+    if mod is None:
+        return None
+    try:
+        root = _memory_root(mod, config_path, task_dir_path)
+        mod.ensure_project_memory(root)
+        return mod.freeze_snapshot(task_dir_path, root, brief, acceptance)
+    except Exception as exc:
+        if log:
+            log(f"[memory] 冻结记忆快照失败，降级无记忆运行: {exc}")
+        return None
+
+
+def _memory_prompt_section(task_dir_path):
+    """读任务目录 memory_snapshot.json 渲染记忆段；不存在则尝试冻结。
+
+    只对真实任务目录（有 status.json）尝试冻结，避免对任意路径
+    （如提示词单测的临时目录）乱写记忆文件。任何失败返回空串。
+    """
+    mod = _load_memory_module()
+    if mod is None:
+        return ""
+    d = Path(task_dir_path)
+    snapshot = None
+    snap_path = d / "memory_snapshot.json"
+    if snap_path.is_file():
+        try:
+            data = json.loads(snap_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                snapshot = data
+        except (OSError, ValueError):
+            snapshot = None
+    if snapshot is None:
+        if not (d / "status.json").is_file():
+            return ""
+        derived_cfg = d.resolve().parent.parent / "config.json"
+        if not derived_cfg.is_file() and not os.environ.get(
+                "AGENT_LOOP_MEMORY_DIR"):
+            return ""
+        brief_text = _read_optional_text(d / "brief.md")
+        acceptance_text = _read_optional_text(d / "acceptance.md")
+        snapshot = _freeze_memory_snapshot(
+            d, derived_cfg if derived_cfg.is_file() else None,
+            brief_text, acceptance_text)
+        if not isinstance(snapshot, dict):
+            return ""
+    try:
+        section = mod.format_memory_section(snapshot)
+    except Exception:
+        return ""
+    return section.strip() if isinstance(section, str) else ""
+
+
+def _record_task_memory_safe(task_dir_path, status, config_path=None,
+                             log=None):
+    """任务终态沉淀任务记忆；失败只记 log，绝不改任务结论。"""
+    if not isinstance(status, dict):
+        return False
+    if normalize_status(status.get("status")) not in TERMINAL_TASK_STATUSES:
+        return False
+    mod = _load_memory_module()
+    if mod is None:
+        return False
+    try:
+        root = _memory_root(mod, config_path, task_dir_path)
+        mod.record_task_memory(root, task_dir_path, status)
+        return True
+    except Exception as exc:
+        if log:
+            log(f"[memory] 记录任务记忆失败（不影响任务结论）: {exc}")
+        return False
+
+
+def _apply_config_overrides(cfg, overrides):
+    """deepcopy cfg 后应用单任务覆盖（角色 swap_role 验真/approvalGate）。
+
+    全局 cfg 不被修改；覆盖非法（未知员工/工位、API 型任执行审查）
+    由 swap_role 抛 ValueError，调用方应在建任务目录前先验真。
+    """
+    snapshot_cfg = copy.deepcopy(cfg or {})
+    if not overrides:
+        return snapshot_cfg
+    if not isinstance(overrides, dict):
+        raise ValueError("overrides 必须是对象")
+    roles = overrides.get("roles") or {}
+    if not isinstance(roles, dict):
+        raise ValueError("overrides.roles 必须是对象")
+    for role, employee_id in roles.items():
+        if employee_id:
+            swap_role(snapshot_cfg, role, employee_id)
+    gate = overrides.get("approvalGate")
+    if gate is None and isinstance(overrides.get("settings"), dict):
+        gate = overrides["settings"].get("approvalGate")
+    if gate is not None:
+        snapshot_cfg.setdefault("settings", {})["approvalGate"] = bool(gate)
+    return snapshot_cfg
+
+
+def _write_task_config_snapshot(task_dir_path, snapshot_cfg):
+    atomic_write_text(
+        Path(task_dir_path) / "task_config_snapshot.json",
+        json.dumps({"schema": 1, "createdAt": _now_iso(),
+                    "config": snapshot_cfg},
+                   ensure_ascii=False, indent=2) + "\n",
+    )
+
+
+def _load_task_config_snapshot(task_dir_path, fallback_cfg, log=None):
+    """读 task_config_snapshot.json 的 config；缺失返回 None，
+    损坏回退 fallback_cfg 并记 log。快照缺 tasksDir 时保留传入值。"""
+    snap_path = Path(task_dir_path) / "task_config_snapshot.json"
+    if not snap_path.is_file():
+        return None
+    try:
+        data = json.loads(snap_path.read_text(encoding="utf-8"))
+        snap_cfg = data.get("config") if isinstance(data, dict) else None
+        if not isinstance(snap_cfg, dict) or not snap_cfg:
+            raise ValueError("快照缺少 config 对象")
+        snap_cfg = merge_config_defaults(snap_cfg)
+        # merge 会给缺失的 tasksDir 填默认值；以原始快照是否写了为准，
+        # 没写就保留传入 cfg 的 tasksDir（任务目录就是按它定位的）。
+        raw_tasks_dir = ((data.get("config") or {}).get("settings") or {}
+                         ).get("tasksDir")
+        if not raw_tasks_dir:
+            passed = ((fallback_cfg or {}).get("settings") or {}
+                      ).get("tasksDir")
+            if passed:
+                snap_cfg.setdefault("settings", {})["tasksDir"] = passed
+        if log:
+            log("[config] 使用任务配置快照 task_config_snapshot.json"
+                f"（tasksDir={snap_cfg['settings'].get('tasksDir')}）")
+        return snap_cfg
+    except Exception as exc:
+        if log:
+            log(f"[config] task_config_snapshot.json 损坏（{exc}），"
+                "回退使用传入配置")
+        return fallback_cfg
+
+
+def _update_task_config_snapshot(task_dir_path, mutator):
+    """老板决策（换人/重试）后同步更新任务配置快照，尽力而为。"""
+    snap_path = Path(task_dir_path) / "task_config_snapshot.json"
+    if not snap_path.is_file():
+        return False
+    try:
+        data = json.loads(snap_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(
+                data.get("config"), dict):
+            return False
+        mutator(data["config"])
+        atomic_write_text(
+            snap_path,
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        return True
+    except Exception:
+        return False
+
+
 # ---------- 活动员工子进程注册表（停止运行中任务用） ----------
 # run_task 线程通过 thread-local 标记当前任务目录，spawn_with_timeout
 # 把子进程登记到该任务名下；stop_task 据此终止进程树。健康检查等
@@ -1206,6 +1415,147 @@ def health_all(cfg):
         return list(pool.map(lambda e: health_check_employee(cfg, e), employees))
 
 
+def _command_executable(command):
+    """从命令模板提取可执行文件首词（处理 & 前缀与引号路径）。"""
+    text = str(command or "").strip()
+    if text.startswith("&"):
+        text = text[1:].strip()
+    if not text:
+        return ""
+    if text[0] in ("'", '"'):
+        end = text.find(text[0], 1)
+        return text[1:end] if end > 0 else text[1:]
+    return text.split()[0].strip("'\"")
+
+
+def _completed_participant_ids(tasks_dir):
+    """扫描 tasks_dir 历史：completed 任务里任一角色参与过的员工 id。"""
+    participants = set()
+    if not tasks_dir:
+        return participants
+    root = Path(tasks_dir)
+    if not root.is_dir():
+        return participants
+    try:
+        entries = [e for e in root.iterdir() if e.is_dir()]
+    except OSError:
+        return participants
+    for d in entries:
+        try:
+            status = json.loads(
+                (d / "status.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(status, dict):
+            continue
+        if normalize_status(status.get("status")) != "completed":
+            continue
+        for field in ("supervisorEmployeeId", "executorEmployeeId",
+                      "reviewerEmployeeId"):
+            if status.get(field):
+                participants.add(status[field])
+        for attempt in status.get("attempts") or []:
+            if isinstance(attempt, dict):
+                for field in ("supervisor", "executor", "reviewer"):
+                    if attempt.get(field):
+                        participants.add(attempt[field])
+    return participants
+
+
+def employee_readiness(cfg, tasks_dir=None, run_health=True):
+    """员工就绪检测：installed/loggedIn/headlessOk/fullTaskOk 分级。
+
+    installed: CLI 命令可执行文件存在（shutil.which/路径），API 型看
+    apiKeyEnv 是否设置，manual 型恒 True。loggedIn: health_check ok
+    （run_health=False 时为 None 表示未知，供测试/快速展示）。
+    headlessOk: health ok 且 cli/api 型。fullTaskOk: 历史上有该员工
+    任一角色参与且 completed 的任务。stage 取最高达成阶段。
+    """
+    cfg = cfg or {}
+    if tasks_dir is None:
+        try:
+            tasks_dir = tasks_root(cfg)
+        except Exception:
+            tasks_dir = None
+    completed_ids = _completed_participant_ids(tasks_dir)
+    health_timeout = ((cfg.get("settings") or {}).get("healthTimeoutMs")
+                      or 15000)
+    out = []
+    for emp in cfg.get("employees") or []:
+        if not isinstance(emp, dict):
+            continue
+        emp_id = emp.get("id")
+        emp_type = emp.get("type")
+        details = []
+        if emp_type == "manual":
+            installed = True
+            details.append("人工/外部员工，无需安装")
+        elif emp_type == "api":
+            key_env = emp.get("apiKeyEnv") or "AGENT_LOOP_API_KEY"
+            installed = bool(os.environ.get(key_env))
+            details.append(
+                f"环境变量 {key_env} 已设置" if installed
+                else f"环境变量 {key_env} 未设置")
+        elif emp_type == "cli":
+            exe = _command_executable(emp.get("command"))
+            if not exe or "{" in exe:
+                installed = False
+                details.append("未配置可执行命令")
+            elif "/" in exe or "\\" in exe:
+                expanded = os.path.expandvars(os.path.expanduser(exe))
+                installed = Path(expanded).exists() or bool(
+                    shutil.which(expanded))
+                details.append(f"命令 {exe} {'存在' if installed else '不存在'}")
+            else:
+                installed = bool(shutil.which(exe))
+                details.append(
+                    f"命令 {exe} {'在 PATH 中' if installed else '不在 PATH 中'}")
+        else:
+            installed = False
+            details.append(f"未知员工类型: {emp_type!r}")
+
+        if not run_health:
+            logged_in = None
+            details.append("未做健康检查（登录状态未知）")
+        elif not installed:
+            logged_in = False
+        else:
+            try:
+                res = make_adapter(emp).health_check(
+                    timeout_ms=health_timeout)
+                logged_in = res.get("ok")
+                if res.get("detail"):
+                    details.append(str(res["detail"]))
+            except Exception as exc:
+                logged_in = False
+                details.append(f"健康检查异常: {exc}")
+
+        headless_ok = bool(logged_in) and emp_type in ("cli", "api")
+        full_task_ok = emp_id in completed_ids
+        if full_task_ok:
+            stage = "full_task_ok"
+        elif headless_ok:
+            stage = "headless_ok"
+        elif logged_in:
+            stage = "logged_in"
+        elif installed:
+            stage = "installed"
+        else:
+            stage = "not_installed"
+        out.append({
+            "id": emp_id,
+            "name": emp.get("name") or emp_id,
+            "type": emp_type,
+            "installed": installed,
+            "loggedIn": logged_in,
+            "headlessOk": headless_ok,
+            "fullTaskOk": full_task_ok,
+            "stage": stage,
+            "detail": "；".join(details),
+        })
+    return out
+
+
 
 # ---------- 员工额度监看 ----------
 
@@ -1548,7 +1898,11 @@ def slugify(s):
     return slug or "task"
 
 
-def create_task(cfg, title, brief, acceptance, config_path=None):
+def create_task(cfg, title, brief, acceptance, config_path=None,
+                overrides=None):
+    # 先在副本上验真覆盖（未知员工/API 型任执行审查等直接抛错，
+    # 不留孤儿任务目录），全局 cfg 不被修改。
+    snapshot_cfg = _apply_config_overrides(cfg, overrides)
     root = tasks_root(cfg, config_path)
     root.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d%H%M%S")
@@ -1576,7 +1930,11 @@ def create_task(cfg, title, brief, acceptance, config_path=None):
     write_status(d, status)
     (d / "log.txt").write_text(f"[{status['createdAt']}] 任务创建: {status['title']}\n",
                                encoding="utf-8")
+    # v2.9: 冻结本任务的配置快照（后续 run_task 以快照为准，
+    # 全局配置改动不影响已建任务）+ 团队记忆快照（失败降级）。
+    _write_task_config_snapshot(d, snapshot_cfg)
     emit_event(d, "planner", "task_created", {"title": status["title"]}, task_id=task_id)
+    _freeze_memory_snapshot(d, config_path, brief or "", acceptance or "")
     return status
 
 
@@ -1853,14 +2211,49 @@ def update_task_meta(cfg, task_id, config_path=None, **fields):
     return update_status(d, _mutate)
 
 
+_DELETING = set()
+_DELETING_LOCK = threading.Lock()
+
+
+def active_task_ids():
+    """当前有活动员工子进程登记的任务目录名列表（供关窗确认）。"""
+    with _ACTIVE_LOCK:
+        keys = list(_ACTIVE_PROCS.keys())
+    return sorted(Path(k).name for k in keys)
+
+
 def delete_task(cfg, task_id, config_path=None):
-    """删除任务文件夹（只允许删 tasks 根目录下的单层任务目录）。"""
-    import shutil
+    """删除任务文件夹（只允许删 tasks 根目录下的单层任务目录）。
+
+    v2.9 并发保护：同一任务重复/并发删除抛 ValueError；运行中
+    （有活动子进程登记或 status 为 running/reviewing）拒绝删除。
+    """
     root = tasks_root(cfg, config_path).resolve()
     d = task_dir(cfg, task_id, config_path).resolve()
     if d.parent != root:
         raise ValueError(f"拒绝删除任务目录之外的路径: {d}")
-    shutil.rmtree(d)
+    key = _task_key(d)
+    with _DELETING_LOCK:
+        if key in _DELETING:
+            raise ValueError(f"任务 {task_id} 正在删除中，不能重复删除")
+        _DELETING.add(key)
+    try:
+        with _ACTIVE_LOCK:
+            has_active_proc = key in _ACTIVE_PROCS
+        if has_active_proc:
+            raise ValueError(f"任务 {task_id} 正在运行，先停止再删除")
+        try:
+            cur = normalize_status(json.loads(
+                (d / "status.json").read_text(encoding="utf-8")
+            ).get("status"))
+        except (OSError, ValueError, AttributeError):
+            cur = None
+        if cur in ("running", "reviewing"):
+            raise ValueError(f"任务 {task_id} 正在运行（{cur}），先停止再删除")
+        shutil.rmtree(d)
+    finally:
+        with _DELETING_LOCK:
+            _DELETING.discard(key)
 
 
 ARTIFACT_HASH_MAX_BYTES = 50 * 1024 * 1024  # 50 MB
@@ -2818,6 +3211,16 @@ def build_supervisor_prompt(
     blocks = [
         {"key": "header", "text": "\n".join(header_lines), "priority": 80, "see_path": str(d)},
     ]
+    # v2.9: 团队记忆段最低优先级（5），预算紧张时最先被截断，
+    # brief(100)/acceptance(95) 独立预算不被记忆挤占。
+    memory_section = _memory_prompt_section(d)
+    if memory_section:
+        blocks.append({
+            "key": "team_memory",
+            "text": memory_section,
+            "priority": 5,
+            "see_path": "memory_snapshot.json",
+        })
     if env_notes:
         blocks.append({
             "key": "env_notes",
@@ -2877,8 +3280,12 @@ def build_supervisor_prompt(
     return _apply_prompt_budget(blocks, _resolve_max_prompt_chars(cfg))
 
 
-def _collect_verified_artifacts(task_dir_path):
-    """收集任务目录下所有 executor/report-*.json 对应的 verifiedArtifacts 清单。"""
+def _collect_verified_artifacts(task_dir_path, attempt_id=None):
+    """收集 executor/report-*.json 对应的 verifiedArtifacts 清单。
+
+    attempt_id 给定时只保留 attemptId 与之严格相等的报告
+    （Reviewer 证据收紧：不混入旧 attempt 的产物）。
+    """
     d = Path(task_dir_path)
     seen_files = set()
     reports = []
@@ -2927,6 +3334,11 @@ def _collect_verified_artifacts(task_dir_path):
                 "status": payload.get("status"),
                 "verifiedArtifacts": verified,
             })
+    if attempt_id:
+        norm = _normalize_attempt_id(attempt_id)
+        reports = [r for r in reports
+                   if r.get("attemptId")
+                   and _normalize_attempt_id(r["attemptId"]) == norm]
     return reports
 
 
@@ -2943,7 +3355,15 @@ def build_reviewer_prompt(task_dir_path, attempt_id=None, cfg=None):
     except OSError:
         acceptance_text = ""
 
-    reports = _collect_verified_artifacts(d)
+    reports = _collect_verified_artifacts(d, attempt_id=att_id)
+    acceptance_hash = _sha256_text(acceptance_text)
+    artifact_hashes = {}
+    for rep in reports:
+        for item in rep.get("verifiedArtifacts") or []:
+            if (isinstance(item, dict) and item.get("exists") is True
+                    and item.get("path") and item.get("sha256")):
+                artifact_hashes[str(item["path"])] = item["sha256"]
+    artifact_hashes = dict(sorted(artifact_hashes.items()))
     artifact_lines = []
     for rep in reports:
         header = f"- Report: {rep.get('file') or '(unknown)'} (attempt={rep.get('attemptId')}, seq={rep.get('seq')}, status={rep.get('status')})"
@@ -2969,6 +3389,8 @@ def build_reviewer_prompt(task_dir_path, attempt_id=None, cfg=None):
         "attemptId": att_id,
         "verdict": "PASS",
         "findings": [],
+        "acceptanceHash": acceptance_hash,
+        "artifactHashes": artifact_hashes,
         "reviewedAt": "2026-01-01T00:00:00Z",
     }, ensure_ascii=False)
 
@@ -2983,6 +3405,12 @@ def build_reviewer_prompt(task_dir_path, attempt_id=None, cfg=None):
         f"   {review_example}",
         '   Allowed verdict values: "PASS", "NEEDS_REVISION", or "FAIL".',
         "   Put every specific issue or missing requirement as a clear string in findings (empty list [] if PASS).",
+        f"   Evidence binding (mandatory): attemptId MUST be exactly \"{att_id}\", "
+        f"acceptanceHash MUST be exactly \"{acceptance_hash}\", and artifactHashes MUST "
+        f"cover every verified artifact of this attempt with its sha256: "
+        f"{json.dumps(artifact_hashes, ensure_ascii=False)}. "
+        "A review.json whose attemptId/acceptanceHash/artifactHashes do not match "
+        "these current values is rejected and stdout is NOT used as a fallback.",
         '5. Your stdout first non-empty line MUST be the exact same verdict word: "PASS", "NEEDS_REVISION", or "FAIL".',
         "",
         f"Current attemptId: {att_id}",
@@ -3030,61 +3458,88 @@ def parse_review_verdict(output):
 
 
 def read_review_result(task_dir_path, stdout, attempt_id=None):
-    """读取并校验任务目录 review.json；缺失/坏 JSON 时回退解析 stdout 首行；都无效按 NEEDS_REVISION 处理。"""
-    review_path = Path(task_dir_path) / "review.json"
-    json_error = None
+    """读取并强制校验 review.json 的证据绑定（v2.9 收紧）。
 
-    if review_path.is_file():
-        try:
-            payload = json.loads(review_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as err:
-            json_error = f"review.json 解析失败: {err}"
-            payload = None
-        if payload is not None:
-            if not isinstance(payload, dict):
-                json_error = "review.json 根节点必须是对象"
-            elif payload.get("schema") != 1:
-                json_error = f"review.json schema 必须为 1，实际为 {payload.get('schema')!r}"
-            elif payload.get("verdict") not in VALID_REVIEW_VERDICTS:
-                json_error = f"review.json verdict 无效: {payload.get('verdict')!r}"
-            elif "findings" in payload and not isinstance(payload["findings"], list):
-                json_error = "review.json findings 必须是数组"
-            else:
-                findings = [str(x) for x in (payload.get("findings") or [])]
-                return {
-                    "valid": True,
-                    "source": "review.json",
-                    "verdict": payload["verdict"],
-                    "findings": findings,
-                    "attemptId": payload.get("attemptId") or attempt_id,
-                    "reviewedAt": payload.get("reviewedAt") or _now_iso(),
-                    "error": None,
-                }
-    else:
-        json_error = "review.json 不存在"
+    review.json 必须含与当前一致的 attemptId、acceptanceHash
+    （当前 acceptance.md 哈希）与 artifactHashes（覆盖当前 attempt
+    全部 verified 产物且 sha256 一致）。缺失/坏 JSON/任一不匹配
+    一律不采信：valid=False、verdict=NEEDS_REVISION，且不回退
+    解析 stdout（防绕过独立审查证据）。
+    """
+    d = Path(task_dir_path)
+    review_path = d / "review.json"
 
-    stdout_verdict = parse_review_verdict(stdout)
-    if stdout_verdict is not None:
+    def _invalid(error):
         return {
-            "valid": True,
-            "source": "stdout",
-            "verdict": stdout_verdict,
-            "findings": [],
+            "valid": False,
+            "source": "invalid",
+            "verdict": "NEEDS_REVISION",
+            "findings": [
+                f"Reviewer 证据校验失败（{error}），不采信 review.json "
+                "且不回退 stdout，请按当前 attemptId/acceptanceHash/"
+                "artifactHashes 重新核验并重写 review.json。"],
             "attemptId": attempt_id,
             "reviewedAt": _now_iso(),
-            "error": json_error,
+            "error": error,
         }
 
-    return {
-        "valid": False,
-        "source": "invalid",
-        "verdict": "NEEDS_REVISION",
-        "findings": [f"Reviewer 输出无效（{json_error}，且 stdout 首行无有效 verdict），请重新核验。"],
-        "attemptId": attempt_id,
-        "reviewedAt": _now_iso(),
-        "error": json_error,
-    }
+    if not review_path.is_file():
+        return _invalid("review.json 不存在")
+    try:
+        payload = json.loads(review_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as err:
+        return _invalid(f"review.json 解析失败: {err}")
+    if not isinstance(payload, dict):
+        return _invalid("review.json 根节点必须是对象")
+    if payload.get("schema") != 1:
+        return _invalid(
+            f"review.json schema 必须为 1，实际为 {payload.get('schema')!r}")
+    if payload.get("verdict") not in VALID_REVIEW_VERDICTS:
+        return _invalid(f"review.json verdict 无效: {payload.get('verdict')!r}")
+    if "findings" in payload and not isinstance(payload["findings"], list):
+        return _invalid("review.json findings 必须是数组")
 
+    payload_attempt = payload.get("attemptId")
+    expected_attempt = attempt_id or payload_attempt
+    if not payload_attempt:
+        return _invalid("review.json 缺少 attemptId")
+    if attempt_id and _normalize_attempt_id(payload_attempt) != \
+            _normalize_attempt_id(attempt_id):
+        return _invalid(
+            f"review.json attemptId={payload_attempt!r} 与当前 "
+            f"attemptId={attempt_id!r} 不一致")
+
+    _, acceptance_text = _read_task_brief_acceptance(d)
+    expected_acceptance_hash = _sha256_text(acceptance_text)
+    if payload.get("acceptanceHash") != expected_acceptance_hash:
+        return _invalid(
+            "review.json acceptanceHash 与当前 acceptance.md 哈希不一致"
+            f"（期望 {expected_acceptance_hash}，实际 "
+            f"{payload.get('acceptanceHash')!r}）")
+
+    expected_hashes = _collect_verified_artifact_hashes(
+        d, attempt_id=expected_attempt)
+    claimed_hashes = payload.get("artifactHashes")
+    if not isinstance(claimed_hashes, dict):
+        return _invalid("review.json artifactHashes 必须是对象")
+    mismatched = [path for path, sha in expected_hashes.items()
+                  if claimed_hashes.get(path) != sha]
+    if mismatched:
+        return _invalid(
+            "review.json artifactHashes 未覆盖或哈希不一致: "
+            + ", ".join(sorted(mismatched)))
+
+    return {
+        "valid": True,
+        "source": "review.json",
+        "verdict": payload["verdict"],
+        "findings": [str(x) for x in (payload.get("findings") or [])],
+        "attemptId": payload_attempt,
+        "acceptanceHash": expected_acceptance_hash,
+        "artifactHashes": dict(claimed_hashes),
+        "reviewedAt": payload.get("reviewedAt") or _now_iso(),
+        "error": None,
+    }
 
 def parse_verdict(output):
     """严格判定：只认 stdout 第一非空行恰好为 PASS 或 FAIL。"""
@@ -3275,6 +3730,8 @@ def reject_task(task_dir_path, approver="boss", reason=""):
         "approval_rejected",
         {"approver": approver, "reason": reason},
     )
+    _record_decision_terminal(
+        d, {"id": d.name, "status": "rejected"}, None)
     return approval
 
 
@@ -3465,6 +3922,12 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             if on_log:
                 on_log(line)
 
+    # v2.9: 任务配置快照优先于传入 cfg（建任务时冻结的员工/闸门
+    # 不受全局配置后续改动影响）；快照损坏回退传入 cfg 并记 log。
+    _snapshot_cfg = _load_task_config_snapshot(d, cfg, log=log)
+    if _snapshot_cfg is not None:
+        cfg = _snapshot_cfg
+
     def _save_status_locked():
         def _merge(disk):
             merged = dict(disk)
@@ -3570,6 +4033,9 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
         acceptance_hash = _sha256_text(acceptance_text)
         risk = scan_brief_risk(brief_text, acceptance_text)
         risk_level = risk["level"]
+        if not (d / "memory_snapshot.json").is_file():
+            _freeze_memory_snapshot(d, config_path, brief_text,
+                                    acceptance_text, log=log)
         approval_gate = bool((cfg.get("settings") or {}).get("approvalGate", True))
 
         if approval_gate and risk_level == "high":
@@ -3935,15 +4401,12 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                     review_result = read_review_result(d, rr["stdout"], attempt_id=passed_attempt_id)
                     used_reviewer = rev
                     rev_run_res = rr
-                    if review_result["source"] == "stdout":
-                        log(f"[reviewer] review.json 无效（{review_result['error']}），"
-                            f"回退使用 stdout 首行判定: {review_result['verdict']}")
-                    elif not review_result["valid"]:
+                    if not review_result["valid"]:
                         emit_event(d, "reviewer", "review_invalid",
                                    {"attemptId": passed_attempt_id, "reason": review_result["error"]},
                                    attempt_id=passed_attempt_id, task_id=task_id)
-                        log(f"[reviewer] review.json 与 stdout 首行均无效（{review_result['error']}），"
-                            "记 review_invalid 并按 NEEDS_REVISION 处理")
+                        log(f"[reviewer] review.json 证据校验失败（{review_result['error']}），"
+                            "不回退 stdout，记 review_invalid 并按 NEEDS_REVISION 处理")
                     break
 
                 last_error = (rr["stderr"] or rr["stdout"] or "").strip()[-500:]
@@ -4184,6 +4647,14 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
         return status
     finally:
         stop_heartbeat()
+        # v2.9 统一收口：所有终态 return（completed/failed/blocked/
+        # rejected/interrupted，含 stop/no_reviewer/review 终局）都在
+        # 这里沉淀任务记忆；失败只记 log，不改任务结论。waiting_
+        # approval/running 等非终态由 helper 内部跳过。
+        try:
+            _record_task_memory_safe(d, status, config_path, log=log)
+        except Exception:
+            pass
         log_fh.close()
         if getattr(_ACTIVE_TLS, "task_key", None) == _stop_key:
             _ACTIVE_TLS.task_key = None
@@ -4250,6 +4721,7 @@ def reconcile_tasks(cfg, config_path=None, stale_seconds=180):
             continue
         emit_event(d, "system", "task_interrupted",
                    {"staleSeconds": int(age)}, task_id=status["id"])
+        _record_task_memory_safe(d, updated, config_path)
         check_unconfirmed_inbox_messages(d, task_id=status["id"])
         changed.append(status["id"])
     return changed
@@ -4360,11 +4832,7 @@ def _collect_verified_artifact_hashes(task_dir_path, attempt_id=None):
     """收集任务（或指定 attempt）所有已核验存在产物的 {path: sha256} 映射。"""
     d = Path(task_dir_path)
     hashes = {}
-    norm_filter = _normalize_attempt_id(attempt_id) if attempt_id else None
-    for rep in _collect_verified_artifacts(d):
-        rep_att = rep.get("attemptId")
-        if norm_filter and rep_att and _normalize_attempt_id(rep_att) != norm_filter:
-            continue
+    for rep in _collect_verified_artifacts(d, attempt_id=attempt_id):
         for item in rep.get("verifiedArtifacts") or []:
             if isinstance(item, dict) and item.get("exists") is True and item.get("path") and item.get("sha256"):
                 hashes[str(item["path"])] = item["sha256"]
@@ -4566,7 +5034,8 @@ def bind_review_hashes(task_dir_path, review_result=None, attempt_id=None):
 
     _, acceptance_text = _read_task_brief_acceptance(d)
     payload["acceptanceHash"] = _sha256_text(acceptance_text)
-    payload["artifactHashes"] = _collect_verified_artifact_hashes(d)
+    payload["artifactHashes"] = _collect_verified_artifact_hashes(
+        d, attempt_id=attempt_id or payload.get("attemptId"))
 
     atomic_write_text(
         review_path,
@@ -4712,6 +5181,7 @@ def recover_tasks(tasks_dir, stale_seconds=180):
                             )
                         except OSError:
                             pass
+                    _record_decision_terminal(d, updated, None)
                     inbox_rec = recover_inbox_messages(d, task_id=tid)
                     report.append({
                         "task_id": tid,
@@ -5312,6 +5782,7 @@ def _decision_switch_employee(d, task_id, status, config, action_id):
     if chosen is None:
         return {"ok": False, "detail": "换人失败：" + (last_err or "没有健康的替补员工")}
 
+    role_before = copy.deepcopy(cfg["roles"].get(role_name))
     try:
         swap_info = swap_role(cfg, role_name, chosen)
     except Exception as exc:
@@ -5346,12 +5817,101 @@ def _decision_switch_employee(d, task_id, status, config, action_id):
         st["swaps"] = swaps
 
     update_status(d, _record_swap)
+
+    # v2.9: 配置保存失败不静默。config 是路径时由 engine 落盘；
+    # 失败则回滚角色映射 + 状态转回 blocked（running->blocked 合法）
+    # + 写审计事件 config_save_failed，返回 ok=False。config 是
+    # dict 时落盘归 bridge，返回 configDirty=True 提示其保存。
+    config_is_path = isinstance(config, (str, Path))
+    if config_is_path:
+        try:
+            save_config(cfg, config)
+        except Exception as exc:
+            cfg["roles"][role_name] = role_before
+
+            def _unrecord_swap(st):
+                st["swaps"] = [x for x in (st.get("swaps") or [])
+                               if x != swap_rec]
+
+            try:
+                update_status(d, _unrecord_swap)
+            except Exception:
+                pass
+            try:
+                transition_status(
+                    d, "blocked", "task_blocked", "system",
+                    detail=f"config save failed after switch_employee: {exc}",
+                    extra_fields={
+                        "blockCause": status.get("blockCause"),
+                        "failureKind": status.get("failureKind"),
+                        f"{role_name}EmployeeId":
+                            status.get(f"{role_name}EmployeeId"),
+                    },
+                    task_id=task_id,
+                )
+            except Exception:
+                pass
+            emit_event(
+                d, "system", "config_save_failed",
+                {"role": role_name, "from": swap_info.get("from"),
+                 "to": chosen, "error": str(exc)},
+                task_id=task_id,
+            )
+            return {"ok": False,
+                    "detail": f"换人后配置保存失败，已回滚：{exc}"}
+
+    # 同步任务配置快照，否则下一次 run_task 会按旧快照把人换回去。
+    def _sync_snapshot(snap_cfg):
+        try:
+            swap_role(snap_cfg, role_name, chosen)
+        except Exception:
+            snap_cfg.setdefault("roles", {})[role_name] = copy.deepcopy(
+                cfg["roles"].get(role_name))
+
+    _update_task_config_snapshot(d, _sync_snapshot)
     emit_event(
         d, "boss", "employee_switched",
         {"role": role_name, "from": swap_info.get("from"), "to": chosen},
         task_id=task_id,
     )
-    return {"ok": True, "detail": f"已切换{role_name}为 {chosen}，任务继续运行"}
+    result = {"ok": True,
+              "detail": f"已切换{role_name}为 {chosen}，任务继续运行"}
+    if isinstance(config, dict):
+        result["configDirty"] = True
+    elif config_is_path:
+        result["configDirty"] = False
+    return result
+
+
+def _refresh_snapshot_from_config(d, config):
+    """重试决策时把当前配置刷新进任务快照（老板配好员工后重跑生效）。
+
+    保留快照原 tasksDir（任务目录定位不变）。无配置/解析失败则不动。
+    """
+    cfg = _resolve_config_arg(config)
+    if not isinstance(cfg, dict):
+        return False
+
+    def _mutate(snap_cfg):
+        old_tasks_dir = (snap_cfg.get("settings") or {}).get("tasksDir")
+        snap_cfg.clear()
+        snap_cfg.update(copy.deepcopy(cfg))
+        if old_tasks_dir:
+            snap_cfg.setdefault("settings", {})["tasksDir"] = old_tasks_dir
+
+    return _update_task_config_snapshot(d, _mutate)
+
+
+def _record_decision_terminal(d, status, config):
+    """决策直接到达终态（reject/skip_review/terminate）时沉淀记忆。"""
+    config_path = config if isinstance(config, (str, Path)) else None
+    if config_path is None:
+        derived = Path(d).resolve().parent.parent / "config.json"
+        if not derived.is_file() and not os.environ.get(
+                "AGENT_LOOP_MEMORY_DIR"):
+            return
+        config_path = derived if derived.is_file() else None
+    _record_task_memory_safe(d, status, config_path)
 
 
 def apply_decision(task_dir, action_id, config=None):
@@ -5396,6 +5956,7 @@ def apply_decision(task_dir, action_id, config=None):
                 and approval.get("status") == "rejected"
                 and normalize_status(after.get("status")) == "rejected"):
             return {"ok": False, "detail": "拒绝结果校验失败"}
+        _record_decision_terminal(d, after, config)
         return {"ok": True, "detail": "已拒绝该任务"}
 
     if action == "switch_employee":
@@ -5434,6 +5995,7 @@ def apply_decision(task_dir, action_id, config=None):
                 return {"ok": False, "detail": f"状态转换失败：{exc}"}
             if not isinstance(updated, dict) or normalize_status(updated.get("status")) != "running":
                 return {"ok": False, "detail": "重试状态切换失败"}
+            _refresh_snapshot_from_config(d, config)
             return {"ok": True, "detail": "已重新启动任务（将再次走独立审查）"}
         if cur not in ("failed", "interrupted"):
             return {"ok": False, "detail": "当前任务状态不支持重试"}
@@ -5476,6 +6038,7 @@ def apply_decision(task_dir, action_id, config=None):
             return {"ok": False, "detail": f"状态转换失败：{exc}"}
         if not isinstance(updated, dict) or normalize_status(updated.get("status")) != "running":
             return {"ok": False, "detail": "重试状态切换失败"}
+        _refresh_snapshot_from_config(d, config)
         return {"ok": True, "detail": "已重新启动任务"}
 
     if action == "skip_review":
@@ -5500,6 +6063,7 @@ def apply_decision(task_dir, action_id, config=None):
         emit_event(d, "boss", "review_skipped_by_boss",
                    {"reason": "no_reviewer"}, task_id=task_id)
         write_task_audit(d, updated, task_id=task_id)
+        _record_decision_terminal(d, updated, config)
         return {"ok": True, "detail": "已按你的决定跳过独立审查并完成（审计已留痕）"}
 
     if action == "terminate":
@@ -5521,6 +6085,7 @@ def apply_decision(task_dir, action_id, config=None):
                 or normalize_status(updated.get("status")) != "failed"
                 or updated.get("failureKind") != "needs_human"):
             return {"ok": False, "detail": "终止状态校验失败"}
+        _record_decision_terminal(d, updated, config)
         return {"ok": True, "detail": "已终止该任务"}
 
     return {"ok": False, "detail": f"未知决策动作: {action_raw}"}

@@ -58,6 +58,8 @@ jobs:
         shell: cmd
         run: |
           python -u test_engine.py > test_output.log 2>&1
+          if errorlevel 1 exit /b 1
+          python -u test_memory_v29.py >> test_output.log 2>&1
           set EXITCODE=%ERRORLEVEL%
           type test_output.log
           exit /b %EXITCODE%

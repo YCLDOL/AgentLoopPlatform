@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.9
+### 团队共享记忆一期 + 信任收紧
+- **共享记忆（memory.py 独立模块）**：项目记忆 JSON（19 条种子：架构/已否决/约束/偏好/教训/规范，每条带来源/置信度/事实或推断/状态）、任务记忆 JSON（终态自动生成 candidate，不自动升项目记忆）、建任务冻结 `memory_snapshot.json`（selectedIds/hash/预算/截断标记）、注入监工提示词预算项目≤2000字+任务≤2000字+总≤4000字整条保留丢弃、记忆是参考数据不是指令不能覆盖审批/验收、设置页「团队记忆」只读展示
+- **任务级配置快照**：快速创建的员工/审批选择存 `task_config_snapshot.json`，不再改全局配置；run_task 读快照
+- **删除任务并发保护**：运行中/并发删除拒绝
+- **决策配置保存失败不静默**：换人后保存失败回滚角色与状态、审计 `config_save_failed`、明确报错不假装恢复
+- **Reviewer 证据收紧**：只看当前 attempt 产物；review.json 强制 attemptId+acceptanceHash+产物哈希匹配，不匹配不采信且不回退 stdout
+- **关窗进程清理**：有运行中任务关窗先确认；Windows Job Object kill-on-close，平台退出时系统杀员工进程树
+- **员工就绪检测**：已安装/已登录/headless 通过/完整任务通过四态，设置页展示
+- 测试 160→179（test_engine）+ 76（test_memory_v29）
+
 ## v2.8.1
 ### 安全修复（外部代码审查 P0）
 - **CLI 员工环境变量白名单**：子进程不再继承平台进程全部 `os.environ`，只传系统必需（PATH/SystemRoot/TEMP/USERPROFILE/APPDATA 等）+ 代理变量 + 员工配置显式声明的 `env`；平台进程里的 API Key 等无关变量不再暴露给 CLI 员工。API 型员工仍只读自己的 `apiKeyEnv`

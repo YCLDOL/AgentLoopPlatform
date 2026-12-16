@@ -35,11 +35,53 @@ def fake_employee(tmp, emp_id, body, **extra):
     return emp
 
 
+# v2.9: 假 Reviewer 必须写全证据字段（attemptId/acceptanceHash/
+# artifactHashes），否则 read_review_result 不采信且不回退 stdout。
+# 前缀代码在任务目录内计算：attemptId 读 status.json，acceptanceHash
+# 对 acceptance.md 算 sha256，artifactHashes 对当前 attempt 的
+# executor report claimed 产物算 sha256。
+FAKE_REVIEW_FIELDS = (
+    "import hashlib as _hl, json as _json\n"
+    "from pathlib import Path as _P\n"
+    "_att = 'attempt_001'\n"
+    "try:\n"
+    "    _att = _json.loads(_P('status.json').read_text(encoding='utf-8')).get('attemptId') or _att\n"
+    "except Exception:\n"
+    "    pass\n"
+    "_acc = _hl.sha256(_P('acceptance.md').read_bytes()).hexdigest() if _P('acceptance.md').exists() else _hl.sha256(b'').hexdigest()\n"
+    "_arts = {}\n"
+    "for _rp in (sorted(_P('executor').glob('report-*.json')) if _P('executor').is_dir() else []):\n"
+    "    try:\n"
+    "        _rep = _json.loads(_rp.read_text(encoding='utf-8'))\n"
+    "    except Exception:\n"
+    "        continue\n"
+    "    if _rep.get('attemptId') != _att:\n"
+    "        continue\n"
+    "    for _it in _rep.get('claimedArtifacts') or []:\n"
+    "        _path = _it.get('path') if isinstance(_it, dict) else _it\n"
+    "        if _path and _P(_path).is_file():\n"
+    "            _arts[str(_path)] = _hl.sha256(_P(_path).read_bytes()).hexdigest()\n"
+)
+
+
+def fake_review_body(verdict="PASS", findings="[]", extra=""):
+    return (
+        FAKE_REVIEW_FIELDS
+        + extra
+        + "import json\nfrom pathlib import Path\n"
+        + "Path('review.json').write_text(json.dumps({"
+        + "'schema': 1, 'attemptId': _att, 'verdict': '" + verdict + "', "
+        + "'findings': " + findings + ", 'acceptanceHash': _acc, "
+        + "'artifactHashes': _arts}), encoding='utf-8')\n"
+        + "print('" + verdict + "')\n"
+    )
+
+
 def make_cfg(tmp, employees, supervisor, fallback, executor="exec-fake"):
     # v2.8.1: 无 Reviewer 不再自动完成，测试配置默认带一位假审查员工
     employees = list(employees)
     if not any(e.get("id") == "rev-fake" for e in employees):
-        employees.append(fake_employee(tmp, "rev-fake", "print('PASS')\n"))
+        employees.append(fake_employee(tmp, "rev-fake", fake_review_body()))
     cfg = {
         "version": 1,
         "settings": {"healthTimeoutMs": 10000, "maxRounds": 2,
@@ -778,15 +820,9 @@ def main():
         )
         rev_pass = fake_employee(
             tmp, "rev-pass",
-            "import json, os\n"
-            "from pathlib import Path\n"
-            "Path('captured_rev_prompt.txt').write_text(os.environ.get('AGENT_LOOP_PROMPT', ''), encoding='utf-8')\n"
-            "review = {\n"
-            "    'schema': 1, 'attemptId': 'attempt_001', 'verdict': 'PASS',\n"
-            "    'findings': [], 'reviewedAt': '2026-12-15T00:02:00Z',\n"
-            "}\n"
-            "Path('review.json').write_text(json.dumps(review), encoding='utf-8')\n"
-            "print('PASS')\n",
+            fake_review_body(extra=(
+                "import os\nfrom pathlib import Path\n"
+                "Path('captured_rev_prompt.txt').write_text(os.environ.get('AGENT_LOOP_PROMPT', ''), encoding='utf-8')\n")),
         )
         rcfg, rpath = make_rev_cfg([manual, exec_fake, sup_with_secret, rev_pass],
                                    "sup-secret", "rev-pass")
@@ -835,19 +871,20 @@ def main():
         # 14.4 NEEDS_REVISION 拼 findings 进下一轮监工 prompt 返工，第二轮 PASS
         rev_rework_then_pass = fake_employee(
             tmp, "rev-rework",
+            FAKE_REVIEW_FIELDS +
             "import json\n"
             "from pathlib import Path\n"
             "cnt_file = Path('rev_count.txt')\n"
             "n = int(cnt_file.read_text(encoding='utf-8')) + 1 if cnt_file.exists() else 1\n"
             "cnt_file.write_text(str(n), encoding='utf-8')\n"
             "if n == 1:\n"
-            "    review = {'schema': 1, 'attemptId': 'attempt_001', 'verdict': 'NEEDS_REVISION',\n"
-            "              'findings': ['缺少汇总表', '页脚日期错误'], 'reviewedAt': '2026-12-15T00:02:00Z'}\n"
+            "    review = {'schema': 1, 'attemptId': _att, 'verdict': 'NEEDS_REVISION',\n"
+            "              'findings': ['缺少汇总表', '页脚日期错误'], 'acceptanceHash': _acc, 'artifactHashes': _arts}\n"
             "    Path('review.json').write_text(json.dumps(review, ensure_ascii=False), encoding='utf-8')\n"
             "    print('NEEDS_REVISION')\n"
             "else:\n"
-            "    review = {'schema': 1, 'attemptId': 'attempt_002', 'verdict': 'PASS',\n"
-            "              'findings': [], 'reviewedAt': '2026-12-15T00:03:00Z'}\n"
+            "    review = {'schema': 1, 'attemptId': _att, 'verdict': 'PASS',\n"
+            "              'findings': [], 'acceptanceHash': _acc, 'artifactHashes': _arts}\n"
             "    Path('review.json').write_text(json.dumps(review, ensure_ascii=False), encoding='utf-8')\n"
             "    print('PASS')\n",
         )
@@ -876,12 +913,7 @@ def main():
         # 14.5 review.json FAIL 直接任务 fail
         rev_fail = fake_employee(
             tmp, "rev-fail",
-            "import json\n"
-            "from pathlib import Path\n"
-            "review = {'schema': 1, 'attemptId': 'attempt_001', 'verdict': 'FAIL',\n"
-            "          'findings': ['严重偏离 brief'], 'reviewedAt': '2026-12-15T00:02:00Z'}\n"
-            "Path('review.json').write_text(json.dumps(review, ensure_ascii=False), encoding='utf-8')\n"
-            "print('FAIL')\n",
+            fake_review_body("FAIL", "['严重偏离 brief']"),
         )
         rcfg, rpath = make_rev_cfg([manual, exec_fake, sup_pass, rev_fail],
                                    "sup-pass", "rev-fail")
@@ -896,12 +928,7 @@ def main():
         # 14.6 返工超限 blocked + review_blocked 事件
         rev_always_rework = fake_employee(
             tmp, "rev-loop",
-            "import json\n"
-            "from pathlib import Path\n"
-            "review = {'schema': 1, 'attemptId': 'attempt_x', 'verdict': 'NEEDS_REVISION',\n"
-            "          'findings': ['问题仍存在'], 'reviewedAt': '2026-12-15T00:02:00Z'}\n"
-            "Path('review.json').write_text(json.dumps(review, ensure_ascii=False), encoding='utf-8')\n"
-            "print('NEEDS_REVISION')\n",
+            fake_review_body("NEEDS_REVISION", "['问题仍存在']"),
         )
         rcfg, rpath = make_rev_cfg([manual, exec_fake, sup_pass, rev_always_rework],
                                    "sup-pass", "rev-loop", review_max_rounds=2)
@@ -919,7 +946,8 @@ def main():
               and blk_evs[0]["data"]["reviewRounds"] == 2
               and blk_evs[0]["data"]["reviewMaxRounds"] == 2)
 
-        # 14.7 review.json 坏数据回退：a) 回退 stdout 首行；b) 均无效记 review_invalid 按 NEEDS_REVISION
+        # 14.7 review.json 坏数据：a) v2.9 起坏 JSON 不回退 stdout（防绕过），
+        # 按 NEEDS_REVISION 返工至超限 blocked；b) 均无效记 review_invalid
         rev_bad_json_stdout_ok = fake_employee(
             tmp, "rev-badjson-ok",
             "from pathlib import Path\n"
@@ -928,17 +956,19 @@ def main():
         )
         rcfg, rpath = make_rev_cfg([manual, exec_fake, sup_pass, rev_bad_json_stdout_ok],
                                    "sup-pass", "rev-badjson-ok")
-        rtask_fb = engine.create_task(rcfg, "审查坏JSON回退stdout", "b", "a", rpath)
+        rtask_fb = engine.create_task(rcfg, "审查坏JSON不回退stdout", "b", "a", rpath)
         rdone_fb = engine.run_task(rcfg, rtask_fb["id"], rpath, heartbeat_interval=0)
         rdir_fb = engine.task_dir(rcfg, rtask_fb["id"], rpath)
-        check("review.json 坏 JSON 回退解析 stdout 首行",
-              rdone_fb["status"] == "completed"
-              and rdone_fb["lastReviewVerdict"] == "PASS"
-              and not any(e["type"] == "review_invalid"
-                          for e in engine.read_events(rdir_fb, limit=None)))
+        check("review.json 坏 JSON 不回退 stdout，按 NEEDS_REVISION 返工超限 blocked",
+              rdone_fb["status"] == "blocked"
+              and rdone_fb["lastReviewVerdict"] == "NEEDS_REVISION"
+              and rdone_fb["reviewRounds"] == 2
+              and any(e["type"] == "review_invalid"
+                      for e in engine.read_events(rdir_fb, limit=None)))
 
         rev_both_invalid_then_pass = fake_employee(
             tmp, "rev-both-invalid",
+            FAKE_REVIEW_FIELDS +
             "import json\n"
             "from pathlib import Path\n"
             "c = Path('inv_cnt.txt')\n"
@@ -948,8 +978,8 @@ def main():
             "    Path('review.json').write_text('{broken', encoding='utf-8')\n"
             "    print('garbage first line')\n"
             "else:\n"
-            "    review = {'schema': 1, 'attemptId': 'attempt_002', 'verdict': 'PASS',\n"
-            "              'findings': [], 'reviewedAt': '2026-12-15T00:04:00Z'}\n"
+            "    review = {'schema': 1, 'attemptId': _att, 'verdict': 'PASS',\n"
+            "              'findings': [], 'acceptanceHash': _acc, 'artifactHashes': _arts}\n"
             "    Path('review.json').write_text(json.dumps(review), encoding='utf-8')\n"
             "    print('PASS')\n",
         )
@@ -977,13 +1007,7 @@ def main():
             "apiKeyEnv": "AGENT_LOOP_API_KEY",
         }
         rev_backup = fake_employee(
-            tmp, "rev-backup",
-            "import json\n"
-            "from pathlib import Path\n"
-            "review = {'schema': 1, 'attemptId': 'attempt_001', 'verdict': 'PASS',\n"
-            "          'findings': [], 'reviewedAt': '2026-12-15T00:05:00Z'}\n"
-            "Path('review.json').write_text(json.dumps(review), encoding='utf-8')\n"
-            "print('PASS')\n",
+            tmp, "rev-backup", fake_review_body(),
         )
         rcfg, rpath = make_rev_cfg(
             [manual, exec_fake, sup_pass, rev_auth, api_rev, rev_backup],
@@ -1442,14 +1466,7 @@ def main():
             "print('PASS')\n"
             "print('session_id: sess-v23-abc')\n",
         )
-        rev_cp = fake_employee(
-            tmp, "rev-cp-ok",
-            "import json, pathlib\n"
-            "(pathlib.Path.cwd() / 'review.json').write_text(json.dumps({\n"
-            "  'schema': 1, 'verdict': 'PASS', 'findings': [], 'attemptId': 'attempt_001'\n"
-            "}), encoding='utf-8')\n"
-            "print('PASS')\n",
-        )
+        rev_cp = fake_employee(tmp, "rev-cp-ok", fake_review_body())
         cp_cfg, cp_path = make_cfg(tmp, [manual, exec_fake, sup_cp, rev_cp], "sup-cp-ok", [])
         cp_cfg["roles"]["reviewer"] = {"employeeId": "rev-cp-ok", "fallback": []}
         cp_task = engine.create_task(cp_cfg, "检查点完整任务", "生成交付物", "交付物存在且通过", cp_path)
@@ -1586,15 +1603,13 @@ def main():
               and run_ev_after_2 == run_ev_after_1)
 
         # 18.5 产物篡改检测：审查期间产物被改 -> artifact_tampered 且不静默 PASS
+        # 证据字段按篡改前产物哈希计算（extra 在字段计算后、写
+        # review.json 前篡改产物），靠检查点哈希检出 artifact_tampered
         rev_tamper = fake_employee(
             tmp, "rev-tamper",
-            "import json, pathlib\n"
-            "cwd = pathlib.Path.cwd()\n"
-            "(cwd / 'deliverable.txt').write_text('TAMPERED-CONTENT', encoding='utf-8')\n"
-            "(cwd / 'review.json').write_text(json.dumps({\n"
-            "  'schema': 1, 'verdict': 'PASS', 'findings': [], 'attemptId': 'attempt_001'\n"
-            "}), encoding='utf-8')\n"
-            "print('PASS')\n",
+            fake_review_body(extra=(
+                "from pathlib import Path\n"
+                "Path('deliverable.txt').write_text('TAMPERED-CONTENT', encoding='utf-8')\n")),
         )
         tp_cfg, tp_path = make_cfg(tmp, [manual, exec_fake, sup_cp, rev_tamper], "sup-cp-ok", [])
         tp_cfg["roles"]["reviewer"] = {"employeeId": "rev-tamper", "fallback": []}
@@ -1656,6 +1671,7 @@ def main():
         )
         rev_v24 = fake_employee(
             tmp, "rev-v24",
+            FAKE_REVIEW_FIELDS +
             "import json, pathlib\n"
             "cwd = pathlib.Path.cwd()\n"
             "rf = cwd / '.rev_round'\n"
@@ -1663,13 +1679,15 @@ def main():
             "rf.write_text(str(n), encoding='utf-8')\n"
             "if n == 1:\n"
             "  (cwd / 'review.json').write_text(json.dumps({\n"
-            "    'schema': 1, 'attemptId': 'attempt_001', 'verdict': 'NEEDS_REVISION',\n"
-            "    'findings': ['请补全 artifact_v24.txt 的第二轮修订']\n"
+            "    'schema': 1, 'attemptId': _att, 'verdict': 'NEEDS_REVISION',\n"
+            "    'findings': ['请补全 artifact_v24.txt 的第二轮修订'],\n"
+            "    'acceptanceHash': _acc, 'artifactHashes': _arts\n"
             "  }, ensure_ascii=False), encoding='utf-8')\n"
             "  print('NEEDS_REVISION')\n"
             "else:\n"
             "  (cwd / 'review.json').write_text(json.dumps({\n"
-            "    'schema': 1, 'attemptId': 'attempt_002', 'verdict': 'PASS', 'findings': []\n"
+            "    'schema': 1, 'attemptId': _att, 'verdict': 'PASS', 'findings': [],\n"
+            "    'acceptanceHash': _acc, 'artifactHashes': _arts\n"
             "  }, ensure_ascii=False), encoding='utf-8')\n"
             "  print('PASS')\n",
         )
@@ -1995,9 +2013,7 @@ def main():
         v26_rev = fake_employee(
             tmp26,
             "v26-rev",
-            "import json, pathlib\n"
-            "pathlib.Path('review.json').write_text(json.dumps({'verdict':'PASS','findings':[],'summary':'ok'}), encoding='utf-8')\n"
-            "print('PASS\\nsession_id: sess_v26_rev_001')\n",
+            fake_review_body() + "print('session_id: sess_v26_rev_001')\n",
             stdinFile="reviewer-prompt.txt",
         )
         sup_adapter = engine.make_adapter(v26_sup)
@@ -2415,6 +2431,412 @@ def main():
               and retry26["ok"] is True
               and done26b["status"] == "completed"
               and not done26b.get("reviewSkippedByBoss"))
+
+        # 27. v2.9 引擎切片：配置/记忆快照、删除保护、决策落盘、
+        # Reviewer 证据收紧、员工就绪、active_task_ids
+        import types as _types
+        v29 = Path(tmp27_root) / "v29"
+        v29.mkdir(exist_ok=True)
+        manual29 = {"id": "manual", "name": "manual", "type": "manual",
+                    "enabled": True}
+        exec29 = fake_employee(v29, "exec29", "print('executor ran')\n")
+        sup29_fail = fake_employee(v29, "sup29-fail", "print('FAIL')\n")
+        sup29_alt = fake_employee(v29, "sup29-alt", "print('PASS')\n")
+        cfg29, path29 = make_cfg(v29, [manual29, exec29, sup29_fail,
+                                       sup29_alt],
+                                 "sup29-fail", [], executor="exec29")
+
+        _mem_records = []
+        _mem_freezes = []
+
+        class _FakeMemory:
+            fail_record = False
+
+            @staticmethod
+            def memory_root_for(config_path=None):
+                base = Path(config_path).parent if config_path else v29
+                return base / "memory"
+
+            @staticmethod
+            def ensure_project_memory(root):
+                Path(root).mkdir(parents=True, exist_ok=True)
+                return []
+
+            @staticmethod
+            def freeze_snapshot(task_dir, root, brief="", acceptance=""):
+                _mem_freezes.append((Path(task_dir).name, brief, acceptance))
+                snap = {"schema": 1,
+                        "text": "MEMORY_SENTINEL_29 " + "M" * 8000
+                                + " MEMORY_TAIL_29"}
+                (Path(task_dir) / "memory_snapshot.json").write_text(
+                    json.dumps(snap), encoding="utf-8")
+                return snap
+
+            @staticmethod
+            def format_memory_section(snapshot):
+                return ("===== BEGIN TEAM MEMORY =====\n"
+                        + snapshot.get("text", "")
+                        + "\n===== END TEAM MEMORY =====")
+
+            @staticmethod
+            def record_task_memory(root, task_dir, status):
+                if _FakeMemory.fail_record:
+                    raise RuntimeError("fake record boom")
+                _mem_records.append((Path(task_dir).name,
+                                     status.get("status")))
+                return {}
+
+            @staticmethod
+            def memory_overview(root):
+                return {"counts": {"total": 0}}
+
+        _orig_load_memory = engine._load_memory_module
+        engine._load_memory_module = lambda: _FakeMemory
+
+        # 27.1 overrides 写配置快照 + 冻结记忆，全局 cfg 不被改
+        t_ov = engine.create_task(
+            cfg29, "v29-override", "删除所有历史文件 BRIEF29", "ACC29",
+            path29,
+            overrides={"roles": {"supervisor": "sup29-alt"},
+                       "approvalGate": False})
+        d_ov = engine.task_dir(cfg29, t_ov["id"], path29)
+        snap29 = json.loads((d_ov / "task_config_snapshot.json").read_text(
+            encoding="utf-8"))
+        check("create_task overrides 写 task_config_snapshot 且全局 cfg 不变",
+              snap29["schema"] == 1 and bool(snap29.get("createdAt"))
+              and snap29["config"]["roles"]["supervisor"]["employeeId"]
+              == "sup29-alt"
+              and "sup29-fail" in snap29["config"]["roles"]["supervisor"]["fallback"]
+              and snap29["config"]["settings"]["approvalGate"] is False
+              and cfg29["roles"]["supervisor"]["employeeId"] == "sup29-fail"
+              and cfg29["settings"].get("approvalGate") is not False
+              and (d_ov / "memory_snapshot.json").is_file()
+              and _mem_freezes[-1][0] == t_ov["id"])
+        done_ov = engine.run_task(cfg29, t_ov["id"], path29,
+                                  heartbeat_interval=0)
+        check("run_task 用快照配置（换人+关闸门）跑通且终态记录任务记忆",
+              done_ov["status"] == "completed"
+              and (t_ov["id"], "completed") in _mem_records)
+        _dirs_before = len(list(engine.tasks_root(cfg29, path29).iterdir()))
+        try:
+            engine.create_task(cfg29, "v29-bad-override", "b", "a", path29,
+                               overrides={"roles": {"supervisor": "ghost29"}})
+            _bad_override_raised = False
+        except ValueError:
+            _bad_override_raised = True
+        check("非法 overrides 验真抛错且不留孤儿任务目录",
+              _bad_override_raised
+              and len(list(engine.tasks_root(cfg29, path29).iterdir()))
+              == _dirs_before
+              and cfg29["roles"]["supervisor"]["employeeId"] == "sup29-fail")
+
+        # 27.2 快照损坏回退传入 cfg；快照缺 tasksDir 保留传入值
+        t_corrupt = engine.create_task(
+            cfg29, "v29-corrupt-snap", "b", "a", path29,
+            overrides={"roles": {"supervisor": "sup29-alt"}})
+        d_corrupt = engine.task_dir(cfg29, t_corrupt["id"], path29)
+        (d_corrupt / "task_config_snapshot.json").write_text(
+            "{corrupt", encoding="utf-8")
+        cfg29["roles"]["supervisor"]["employeeId"] = "sup29-alt"
+        done_corrupt = engine.run_task(cfg29, t_corrupt["id"], path29,
+                                       heartbeat_interval=0)
+        cfg29["roles"]["supervisor"]["employeeId"] = "sup29-fail"
+        check("配置快照损坏回退传入 cfg 并记 log",
+              done_corrupt["status"] == "completed"
+              and "回退使用传入配置" in (d_corrupt / "log.txt").read_text(
+                  encoding="utf-8"))
+        cfg29["settings"]["tasksDir"] = "custom29"
+        t_td = engine.create_task(
+            cfg29, "v29-tasksdir", "b", "a", path29,
+            overrides={"roles": {"supervisor": "sup29-alt"}})
+        d_td = engine.task_dir(cfg29, t_td["id"], path29)
+        _snap_td = json.loads((d_td / "task_config_snapshot.json").read_text(
+            encoding="utf-8"))
+        del _snap_td["config"]["settings"]["tasksDir"]
+        (d_td / "task_config_snapshot.json").write_text(
+            json.dumps(_snap_td), encoding="utf-8")
+        done_td = engine.run_task(cfg29, t_td["id"], path29,
+                                  heartbeat_interval=0)
+        cfg29["settings"]["tasksDir"] = "tasks"
+        check("快照缺 tasksDir 时保留传入 cfg 的 tasksDir",
+              done_td["status"] == "completed"
+              and "tasksDir=custom29" in (d_td / "log.txt").read_text(
+                  encoding="utf-8"))
+
+        # 27.3 记忆段最低优先级：小预算时 brief/acceptance 完整、记忆先截
+        t_mem = engine.create_task(
+            cfg29, "v29-memory-budget", "BRIEF_MUST_STAY_29",
+            "ACC_MUST_STAY_29", path29,
+            overrides={"roles": {"supervisor": "sup29-alt"}})
+        d_mem = engine.task_dir(cfg29, t_mem["id"], path29)
+        _mem_cfg = json.loads(json.dumps(cfg29))
+        _mem_cfg["settings"]["maxPromptChars"] = 4500
+        _mem_prompt = engine.build_supervisor_prompt(
+            str(d_mem), exec29, 2, _mem_cfg, attempt_id="attempt_001")
+        check("监工 prompt 小预算时记忆先截断且 brief/acceptance 完整",
+              len(_mem_prompt) <= 4500
+              and "BRIEF_MUST_STAY_29" in _mem_prompt
+              and "ACC_MUST_STAY_29" in _mem_prompt
+              and "[truncated, see memory_snapshot.json]" in _mem_prompt
+              and "MEMORY_TAIL_29" not in _mem_prompt)
+
+        # 27.4 记忆记录失败 / 模块缺失都降级不崩
+        _FakeMemory.fail_record = True
+        t_rec = engine.create_task(
+            cfg29, "v29-record-fail", "b", "a", path29,
+            overrides={"roles": {"supervisor": "sup29-alt"}})
+        done_rec = engine.run_task(cfg29, t_rec["id"], path29,
+                                   heartbeat_interval=0)
+        _FakeMemory.fail_record = False
+        d_rec = engine.task_dir(cfg29, t_rec["id"], path29)
+        check("record_task_memory 失败只记 log 不改任务结论",
+              done_rec["status"] == "completed"
+              and "记录任务记忆失败" in (d_rec / "log.txt").read_text(
+                  encoding="utf-8"))
+        engine._load_memory_module = lambda: None
+        t_nomem = engine.create_task(
+            cfg29, "v29-no-memory", "b", "a", path29,
+            overrides={"roles": {"supervisor": "sup29-alt"}})
+        d_nomem = engine.task_dir(cfg29, t_nomem["id"], path29)
+        done_nomem = engine.run_task(cfg29, t_nomem["id"], path29,
+                                     heartbeat_interval=0)
+        engine._load_memory_module = lambda: _FakeMemory
+        check("memory 模块缺失时建任务与运行降级不崩",
+              done_nomem["status"] == "completed"
+              and not (d_nomem / "memory_snapshot.json").exists())
+
+        # 27.5 Reviewer 证据收紧：prompt 只列当前 attempt，校验强制绑定
+        t_rev29 = engine.create_task(cfg29, "v29-reviewer-evidence", "b",
+                                     "ACC_REV29", path29)
+        d_rev29 = engine.task_dir(cfg29, t_rev29["id"], path29)
+        (d_rev29 / "old29.txt").write_text("old-content", encoding="utf-8")
+        (d_rev29 / "new29.txt").write_text("new-content", encoding="utf-8")
+        for _att29, _file29 in (("attempt_001", "old29.txt"),
+                                ("attempt_002", "new29.txt")):
+            (d_rev29 / "executor" / f"report-{_att29}-1.json").write_text(
+                json.dumps({"schema": 1, "type": "executor_reported",
+                            "attemptId": _att29, "seq": 1, "status": "done",
+                            "summary": "ok",
+                            "claimedArtifacts": [{"path": _file29}],
+                            "reportedAt": "2026-12-16T00:00:00Z"}),
+                encoding="utf-8")
+        _new_sha = engine._sha256_file(d_rev29 / "new29.txt")
+        _old_sha = engine._sha256_file(d_rev29 / "old29.txt")
+        _acc_sha = engine._sha256_text("ACC_REV29")
+        _rev_prompt = engine.build_reviewer_prompt(
+            str(d_rev29), attempt_id="attempt_002", cfg=cfg29)
+        check("Reviewer prompt 只列当前 attempt 产物并给出证据当前值",
+              "new29.txt" in _rev_prompt and _new_sha in _rev_prompt
+              and "old29.txt" not in _rev_prompt
+              and _old_sha not in _rev_prompt
+              and _acc_sha in _rev_prompt
+              and "attempt_002" in _rev_prompt)
+        _good_review = {"schema": 1, "attemptId": "attempt_002",
+                        "verdict": "PASS", "findings": [],
+                        "acceptanceHash": _acc_sha,
+                        "artifactHashes": {"new29.txt": _new_sha}}
+        (d_rev29 / "review.json").write_text(json.dumps(_good_review),
+                                             encoding="utf-8")
+        _rr_good = engine.read_review_result(d_rev29, "PASS",
+                                             attempt_id="attempt_002")
+        check("review.json 证据齐全且一致时采信",
+              _rr_good["valid"] is True and _rr_good["verdict"] == "PASS")
+        _rr_bad = []
+        for _mut in ({"attemptId": "attempt_001"},
+                     {"acceptanceHash": "0" * 64},
+                     {"artifactHashes": {}},
+                     {"artifactHashes": {"new29.txt": "f" * 64}}):
+            _bad_review = dict(_good_review)
+            _bad_review.update(_mut)
+            (d_rev29 / "review.json").write_text(json.dumps(_bad_review),
+                                                 encoding="utf-8")
+            _rr_bad.append(engine.read_review_result(
+                d_rev29, "PASS", attempt_id="attempt_002"))
+        (d_rev29 / "review.json").unlink()
+        _rr_bad.append(engine.read_review_result(
+            d_rev29, "PASS", attempt_id="attempt_002"))
+        check("review.json 证据任一不匹配/缺失均不采信且不回退 stdout",
+              all(r["valid"] is False
+                  and r["verdict"] == "NEEDS_REVISION"
+                  and r["error"] for r in _rr_bad))
+
+        # 27.6 delete_task 并发/运行保护 + active_task_ids
+        t_del = engine.create_task(cfg29, "v29-delete", "b", "a", path29)
+        d_del = engine.task_dir(cfg29, t_del["id"], path29)
+        engine.transition_status(d_del, "running", "start", "system")
+        try:
+            engine.delete_task(cfg29, t_del["id"], path29)
+            _del_running_raised = False
+        except ValueError:
+            _del_running_raised = True
+        engine.transition_status(d_del, "blocked", "task_blocked", "system")
+        with engine._ACTIVE_LOCK:
+            engine._ACTIVE_PROCS[engine._task_key(d_del)] = object()
+        try:
+            _active_ids = engine.active_task_ids()
+            try:
+                engine.delete_task(cfg29, t_del["id"], path29)
+                _del_active_raised = False
+            except ValueError:
+                _del_active_raised = True
+        finally:
+            with engine._ACTIVE_LOCK:
+                engine._ACTIVE_PROCS.pop(engine._task_key(d_del), None)
+        check("运行中/有活动进程任务拒绝删除且 active_task_ids 可见",
+              _del_running_raised and _del_active_raised
+              and t_del["id"] in _active_ids and d_del.is_dir())
+        engine.delete_task(cfg29, t_del["id"], path29)
+        check("任务停下后可正常删除", not d_del.exists())
+        t_conc = engine.create_task(cfg29, "v29-delete-conc", "b", "a",
+                                    path29)
+        d_conc = engine.task_dir(cfg29, t_conc["id"], path29)
+        _real_rmtree = engine.shutil.rmtree
+        _rm_entered = threading.Event()
+        _rm_release = threading.Event()
+
+        def _slow_rmtree(path, *a, **k):
+            _rm_entered.set()
+            _rm_release.wait(10)
+            return _real_rmtree(path, *a, **k)
+
+        engine.shutil.rmtree = _slow_rmtree
+        _del_thread = threading.Thread(
+            target=engine.delete_task, args=(cfg29, t_conc["id"], path29))
+        try:
+            _del_thread.start()
+            _rm_entered.wait(10)
+            try:
+                engine.delete_task(cfg29, t_conc["id"], path29)
+                _del_conc_raised = False
+            except ValueError:
+                _del_conc_raised = True
+        finally:
+            _rm_release.set()
+            _del_thread.join(timeout=10)
+            engine.shutil.rmtree = _real_rmtree
+        check("并发重复删除被拒绝且首删最终完成",
+              _del_conc_raised and not d_conc.exists()
+              and not _del_thread.is_alive())
+
+        # 27.7 apply_decision 换人配置落盘失败回滚 / dict configDirty
+        cfg29["roles"]["supervisor"]["fallback"] = ["sup29-alt"]
+        engine.save_config(cfg29, path29)
+
+        def _blocked29(title):
+            t = engine.create_task(cfg29, title, "b", "a", path29)
+            d = engine.task_dir(cfg29, t["id"], path29)
+            engine.transition_status(d, "running", "start", "system")
+            engine.transition_status(
+                d, "blocked", "task_blocked", "system",
+                extra_fields={"blockCause": "quota_exhausted",
+                              "supervisorEmployeeId": "sup29-fail"})
+            return t, d
+
+        t_sw29, d_sw29 = _blocked29("v29-switch-save-fail")
+        _orig_save_config = engine.save_config
+
+        def _boom_save(cfg, config_path=None):
+            raise OSError("disk full fake")
+
+        engine.save_config = _boom_save
+        try:
+            sw_fail29 = engine.apply_decision(d_sw29, "switch_employee",
+                                              path29)
+        finally:
+            engine.save_config = _orig_save_config
+        st_sw29 = json.loads((d_sw29 / "status.json").read_text(
+            encoding="utf-8"))
+        disk_cfg29 = json.loads(Path(path29).read_text(encoding="utf-8"))
+        snap_sw29 = json.loads((d_sw29 / "task_config_snapshot.json")
+                               .read_text(encoding="utf-8"))
+        check("换人后配置保存失败回滚角色+状态并写 config_save_failed",
+              sw_fail29["ok"] is False
+              and st_sw29["status"] == "blocked"
+              and st_sw29.get("blockCause") == "quota_exhausted"
+              and disk_cfg29["roles"]["supervisor"]["employeeId"]
+              == "sup29-fail"
+              and snap_sw29["config"]["roles"]["supervisor"]["employeeId"]
+              == "sup29-fail"
+              and any(e["type"] == "config_save_failed"
+                      for e in engine.read_events(d_sw29, limit=None)))
+        sw_ok29 = engine.apply_decision(d_sw29, "switch_employee", path29)
+        disk_cfg29 = json.loads(Path(path29).read_text(encoding="utf-8"))
+        snap_sw29 = json.loads((d_sw29 / "task_config_snapshot.json")
+                               .read_text(encoding="utf-8"))
+        check("换人配置路径落盘成功且同步任务快照",
+              sw_ok29["ok"] is True and sw_ok29.get("configDirty") is False
+              and disk_cfg29["roles"]["supervisor"]["employeeId"]
+              == "sup29-alt"
+              and snap_sw29["config"]["roles"]["supervisor"]["employeeId"]
+              == "sup29-alt")
+        t_sw29b, d_sw29b = _blocked29("v29-switch-dict")
+        cfg29_dict = json.loads(json.dumps(cfg29))
+        sw_dict29 = engine.apply_decision(d_sw29b, "switch_employee",
+                                          cfg29_dict)
+        check("换人 config 为 dict 时返回 configDirty=True 提示 bridge 落盘",
+              sw_dict29["ok"] is True
+              and sw_dict29.get("configDirty") is True
+              and cfg29_dict["roles"]["supervisor"]["employeeId"]
+              == "sup29-alt")
+
+        # 27.8 employee_readiness 分级
+        ready_tasks = v29 / "ready_tasks"
+        done_dir = ready_tasks / "done-task"
+        done_dir.mkdir(parents=True, exist_ok=True)
+        (done_dir / "status.json").write_text(json.dumps({
+            "id": "done-task", "status": "completed",
+            "supervisorEmployeeId": "cli-ready", "attempts": [],
+        }), encoding="utf-8")
+        cli_ready = fake_employee(v29, "cli-ready", "print('PASS')\n")
+        cli_headless = fake_employee(v29, "cli-headless", "print('PASS')\n")
+        cli_missing = {"id": "cli-missing", "name": "cli-missing",
+                       "type": "cli", "enabled": True,
+                       "command": "definitely-not-real-cmd-29 --version",
+                       "healthCheck": "definitely-not-real-cmd-29 --version"}
+        api_key = {"id": "api-key", "name": "api-key", "type": "api",
+                   "enabled": True, "model": "m",
+                   "baseUrl": "https://example.invalid/v1",
+                   "apiKeyEnv": "FAKE_API_KEY_29"}
+        api_nokey = dict(api_key, id="api-nokey", name="api-nokey",
+                         apiKeyEnv="FAKE_API_KEY_29_MISSING")
+        cfg_ready = {"settings": {"healthTimeoutMs": 10000,
+                                  "tasksDir": "tasks"},
+                     "employees": [manual29, cli_ready, cli_headless,
+                                   cli_missing, api_key, api_nokey],
+                     "roles": {}}
+        _saved_key = os.environ.get("FAKE_API_KEY_29")
+        os.environ["FAKE_API_KEY_29"] = "fake-key-for-readiness"
+        os.environ.pop("FAKE_API_KEY_29_MISSING", None)
+        try:
+            ready = {r["id"]: r for r in engine.employee_readiness(
+                cfg_ready, tasks_dir=ready_tasks, run_health=True)}
+            ready_nohealth = {r["id"]: r for r in engine.employee_readiness(
+                cfg_ready, tasks_dir=ready_tasks, run_health=False)}
+        finally:
+            if _saved_key is None:
+                os.environ.pop("FAKE_API_KEY_29", None)
+            else:
+                os.environ["FAKE_API_KEY_29"] = _saved_key
+        check("employee_readiness 分级 installed/loggedIn/headless/full",
+              ready["cli-ready"]["stage"] == "full_task_ok"
+              and ready["cli-ready"]["fullTaskOk"] is True
+              and ready["cli-headless"]["stage"] == "headless_ok"
+              and ready["cli-headless"]["headlessOk"] is True
+              and ready["manual"]["installed"] is True
+              and ready["manual"]["stage"] == "logged_in"
+              and ready["api-key"]["installed"] is True
+              and ready["api-key"]["stage"] == "headless_ok"
+              and ready["api-nokey"]["stage"] == "not_installed"
+              and ready["cli-missing"]["stage"] == "not_installed"
+              and all(r["detail"] for r in ready.values()))
+        check("employee_readiness run_health=False 时 loggedIn 未知",
+              ready_nohealth["cli-headless"]["loggedIn"] is None
+              and ready_nohealth["cli-headless"]["stage"] == "installed"
+              and ready_nohealth["cli-ready"]["loggedIn"] is None
+              and ready_nohealth["cli-ready"]["stage"] == "full_task_ok")
+
+        engine._load_memory_module = _orig_load_memory
+
 
     failed = [n for n, ok in PASSED if not ok]
     print(f"\n{len(PASSED) - len(failed)}/{len(PASSED)} 通过")

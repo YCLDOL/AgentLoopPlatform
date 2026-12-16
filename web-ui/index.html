@@ -233,6 +233,16 @@ body.panel-dragging *{user-select:none!important;-webkit-user-select:none!import
 .icon-btn:hover{background:var(--set-card);color:var(--text);box-shadow:var(--shadow)}
 .icon-btn.danger:hover{color:var(--red);background:rgba(255,59,48,.10)}
 .icon-btn svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.ready-row{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.ready-chip{font-size:11.5px;font-weight:600;border-radius:var(--r-pill);padding:3px 10px;background:var(--set-input);color:var(--set-sub);border:1px solid var(--line2)}
+.ready-chip.ok{background:rgba(52,199,89,.14);color:var(--green-text);border-color:transparent}
+.ready-chip.no{background:rgba(255,59,48,.10);color:var(--red);border-color:transparent}
+.ready-chip.na{opacity:.65}
+.mem-text{overflow-wrap:anywhere;line-height:1.6}
+.mem-meta{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:7px}
+.mem-meta .pill{margin-left:0}
+.mem-sec{font-size:13px;font-weight:700;margin:18px 0 8px}
+.mem-sec:first-of-type{margin-top:4px}
 .empty-box{background:var(--set-card);border:1px dashed var(--line);color:var(--set-sub);border-radius:var(--r-outer);padding:26px;text-align:center;font-size:13px}
 /* 设置独立窗口模式（?view=settings）：只显示设置，铺满原生窗口，可拖出主窗口外 */
 body.settings-mode .titlebar,body.settings-mode .body,body.settings-mode .statusbar{display:none}
@@ -244,7 +254,7 @@ body.settings-mode .set-head{cursor:default}
 </style></head><body>
 <div class="titlebar">
  <span class="dot" style="background:#FF5F57"></span><span class="dot" style="background:#FEBC2E"></span><span class="dot" style="background:#28C840"></span>
- <b>AgentLoopPlatform</b><span class="ver">v2.8.1</span>
+ <b>AgentLoopPlatform</b><span class="ver">v2.9</span>
  <span class="sp"></span>
  <button class="tbtn" onclick="openPanel('employees')">员工</button>
  <button class="tbtn" onclick="openPanel('quota')">额度</button>
@@ -303,7 +313,7 @@ body.settings-mode .set-head{cursor:default}
    前端不暴露内部状态名（status 仅作逻辑判断）。
    ============================================================ */
 const MOCK_STATE = {
-  version: "v2.8.1",
+  version: "v2.9",
   attention: { total: 6, need: 2 },
   quota: {
     supervisor: { label: "监工额度", pct: 4, reset: "周四 00:11 恢复" },
@@ -424,7 +434,27 @@ const mockApi = {
   async clear_archived(){ return { ok:true, count:0 }; },
   async export_tasks_zip(){ return { ok:true, count:0, path:"（Mock）" }; },
   async run_task(){ return { ok:true }; },
-  async stop_task(){ return { ok:true }; }
+  async stop_task(){ return { ok:true }; },
+  async team_memory(){ return { ok:true,
+    counts:{project:3, task:2, candidate:1},
+    project:[
+      {category:"偏好", text:"老板要简体中文回复，结论先行、少铺垫。", confidence:0.95, status:"active"},
+      {category:"约定", text:"删除文件前先列清单，等老板批准再删。", confidence:0.9, status:"active"},
+      {category:"环境", text:"员工额度为家庭组共享，派活前先看额度。", confidence:0.8, status:"candidate"}],
+    task:[
+      {title:"小组讲评打包", outcome:"16 份文件转 PDF 并按章节打包，审查通过。",
+       artifacts:["小组讲评_PDF.zip"], openIssues:[], status:"active"},
+      {title:"实验报告转 PDF", outcome:"已完成 5/7，监工额度耗尽暂停。",
+       artifacts:["实验一.pdf","实验二.pdf"], openIssues:["等额度恢复或切换备用员工"], status:"candidate"}]}; },
+  async employee_readiness(){ return { ok:true, pending:false, results:[
+    {id:"agy", name:"Antigravity", type:"cli", installed:true, loggedIn:true,
+     headlessOk:true, fullTaskOk:true, stage:"ready", detail:""},
+    {id:"codebuddy", name:"WorkBuddy", type:"cli", installed:true, loggedIn:true,
+     headlessOk:true, fullTaskOk:false, stage:"headless_ok",
+     detail:"完整任务探活未通过，派大活前先确认"}]}; },
+  async running_tasks(){ return ["t3"]; },
+  async confirm_close(){ return { ok:true }; },
+  async cancel_close_prompt(){ return { ok:true }; }
 };
 /* 设置独立窗口模式：同一文件 ?view=settings 只渲染设置；Mock/浏览器回退页内可拖面板 */
 const URL_PARAMS = new URLSearchParams(location.search);
@@ -533,6 +563,7 @@ async function refresh(){
   if(!state.archived_tasks) state.archived_tasks = state.tasks.filter(t=>t.archived);
   state.tasks = state.tasks.filter(t=>!t.archived);
   lastState = state;
+  if(state.version) document.querySelector(".titlebar .ver").textContent = state.version;
   if(IS_REAL() && !themeInit){
     themeInit = true;
     const dark = state.theme === "macos_dark";
@@ -817,11 +848,12 @@ function advConfig(){
 $("askInput").addEventListener("keydown", e=>{ if(e.key==="Enter") quickCreate(); });
 $("sayInput").addEventListener("keydown", e=>{ if(e.key==="Enter") sendSay(); });
 /* ===== 设置面板：左分类导航 + 右内容，平时不全部展开 =====
-   分类：通用 / 员工与额度 / MCP 工具 / 已归档 / 数据 / 关于。
+   分类：通用 / 员工与额度 / 团队记忆 / MCP 工具 / 已归档 / 数据 / 关于。
    现有设置项一个不删，只是归类；只映射桥接 API，不加业务逻辑。 */
 const SET_CATS = [
   {id:"general",   name:"通用",       icon:'<circle cx="12" cy="12" r="3.2"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.6-2-3.4-2.4 1a7 7 0 0 0-2-1.2L14 3h-4l-.5 2.6a7 7 0 0 0-2 1.2l-2.4-1-2 3.4 2 1.6A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.6 2 3.4 2.4-1a7 7 0 0 0 2 1.2L10 21h4l.5-2.6a7 7 0 0 0 2-1.2l2.4 1 2-3.4-2-1.6c.1-.4.1-.8.1-1.2Z"/>'},
   {id:"employees", name:"员工与额度", icon:'<circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.3 2.7-5.5 6-5.5s6 2.2 6 5.5"/><path d="M16 5.2a3.5 3.5 0 0 1 0 5.9M18.5 14.9c1.6.9 2.5 2.6 2.5 5.1"/>'},
+  {id:"memory",    name:"团队记忆",   icon:'<path d="M12 4a3 3 0 0 1 3 3c2 .3 3.5 2 3.5 4a4.5 4.5 0 0 1-2 3.9V18a3 3 0 0 1-3 3h-3a3 3 0 0 1-3-3v-3.1A4.5 4.5 0 0 1 5.5 11c0-2 1.5-3.7 3.5-4a3 3 0 0 1 3-3Z"/><path d="M12 4v17"/>'},
   {id:"mcp",       name:"MCP 工具",   icon:'<path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0V8ZM12 17v4"/>'},
   {id:"archived",  name:"已归档",     icon:'<rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v10a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19V9M10 13h4"/>'},
   {id:"data",      name:"数据",       icon:'<ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v13c0 1.7 3.6 3 8 3s8-1.3 8-3v-13M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>'},
@@ -880,7 +912,7 @@ function renderSetCat(){
   const main = $("setMain");
   if(!main || !setCache) return;
   main.scrollTop = 0;
-  ({general:renderSetGeneral, employees:renderSetEmployees, mcp:renderSetMcp,
+  ({general:renderSetGeneral, employees:renderSetEmployees, memory:renderSetMemory, mcp:renderSetMcp,
     archived:renderSetArchived, data:renderSetData, about:renderSetAbout}[setCat])(main);
 }
 function renderSetGeneral(main){
@@ -904,26 +936,57 @@ function renderSetGeneral(main){
   initDropdown(main.querySelector('[data-name="setTheme"]'),
     [{v:"macos_light",label:"浅色"},{v:"macos_dark",label:"深色"}], v.theme);
 }
-async function renderSetEmployees(main){
+let lastHealth = null, lastReadiness = null; /* 就绪/健康推送时只重绘员工列表 */
+const READY_STAGE = {ready:"可派活", ok:"可派活", not_installed:"未安装",
+  not_logged_in:"未登录", login_required:"未登录", headless_failed:"headless 不可用",
+  headless_ok:"headless 可用，完整任务未确认", full_task_failed:"完整任务未通过",
+  task_failed:"完整任务未通过", checking:"检查中", unknown:"状态未知",
+  disabled:"已停用", api:"API 员工"};
+function readyChip(label, v){
+  if(v === true) return `<span class="ready-chip ok">✓ ${label}</span>`;
+  if(v === false) return `<span class="ready-chip no">✗ ${label}</span>`;
+  return `<span class="ready-chip na">— ${label}</span>`;
+}
+function renderEmpList(){
+  const el = $("empList");
+  if(!el || !setCache) return;
   const cfg = setCache.cfg;
   const roleNames = {planner:"规划",supervisor:"监工",executor:"执行",reviewer:"审查"};
-  main.innerHTML = `<h3>员工与额度</h3><div class="sub2">健康检查后台刷新中，结果会推送更新</div>
+  const hmap = {}; ((lastHealth && lastHealth.results) || []).forEach(h=>hmap[h.id]=h);
+  const rmap = {}; ((lastReadiness && lastReadiness.results) || []).forEach(r=>rmap[r.id]=r);
+  el.innerHTML = cfg.employees.map(e=>{
+    const roles = Object.keys(roleNames).filter(r=>cfg.roles[r] && cfg.roles[r].employeeId===e.id)
+      .map(r=>roleNames[r]).join("、") || "替补";
+    const hh = hmap[e.id], rd = rmap[e.id];
+    let ready;
+    if(rd){
+      const stage = READY_STAGE[rd.stage] || rd.stage || "";
+      ready = `<div class="ready-row">${readyChip("已安装", rd.installed)}${readyChip("已登录", rd.loggedIn)}${readyChip("headless", rd.headlessOk)}${readyChip("完整任务", rd.fullTaskOk)}</div>
+        <div class="dim" style="margin-top:6px">${esc(stage)}${rd.detail ? " · " + esc(rd.detail) : ""}</div>`;
+    } else if(lastReadiness && lastReadiness.error){
+      ready = `<div class="dim" style="margin-top:6px">就绪检查不可用：${esc(lastReadiness.error)}</div>`;
+    } else {
+      ready = `<div class="dim" style="margin-top:6px">就绪检查中…（已安装 / 已登录 / headless / 完整任务）</div>`;
+    }
+    return `<div class="row2"><span class="grow"><b>${esc(e.name)}</b><br>
+      <span class="dim">${esc(e.id)} · ${esc(e.type)} · ${roles}${e.enabled===false?" · 已停用":""}</span>${ready}</span>
+      <span class="dim">${hh ? (hh.ok ? "✓ 健康" : "✗ " + esc(hh.detail||"")) : "检查中…"}</span></div>`;
+  }).join("");
+}
+async function renderSetEmployees(main){
+  main.innerHTML = `<h3>员工与额度</h3><div class="sub2">健康与就绪检查后台刷新中，结果会推送更新</div>
     <div id="empList"><div class="sub2">读取中…</div></div>
     <div class="row2" style="border:none;padding-bottom:2px"><span class="grow"><b>额度</b><br>
       <span class="dim">Antigravity 家庭组共享额度，后台异步刷新</span></span></div>
     <div id="quotaList"><div class="sub2">读取中…</div></div>
     <div class="sub2" style="margin-top:14px">换人：在派活高级配置里选，或决策卡一键切换；员工增删改 config.json 后重启生效。WorkBuddy 无额度接口，状态栏显示 —。</div>`;
-  const [health, q] = [await api.health_all(), await api.fetch_quota()];
+  renderEmpList();
+  const [health, q, readiness] = [await api.health_all(), await api.fetch_quota(),
+    api.employee_readiness ? await api.employee_readiness() : null];
   if(setCat !== "employees" || !$("empList")) return;
-  const hmap = {}; (health.results||[]).forEach(h=>hmap[h.id]=h);
-  $("empList").innerHTML = cfg.employees.map(e=>{
-    const roles = Object.keys(roleNames).filter(r=>cfg.roles[r] && cfg.roles[r].employeeId===e.id)
-      .map(r=>roleNames[r]).join("、") || "替补";
-    const hh = hmap[e.id];
-    return `<div class="row2"><span class="grow"><b>${esc(e.name)}</b><br>
-      <span class="dim">${esc(e.id)} · ${esc(e.type)} · ${roles}${e.enabled===false?" · 已停用":""}</span></span>
-      <span class="dim">${hh ? (hh.ok ? "✓ 健康" : "✗ " + esc(hh.detail||"")) : "检查中…"}</span></div>`;
-  }).join("");
+  lastHealth = health;
+  if(readiness) lastReadiness = readiness;
+  renderEmpList();
   let h = "";
   if(!q.ok) h += `<div class="row2">${esc(q.error || "读取失败")}</div>`;
   for(const g of q.groups || []){
@@ -936,6 +999,62 @@ async function renderSetEmployees(main){
     }
   }
   $("quotaList").innerHTML = h || '<div class="sub2">暂无额度数据</div>';
+}
+const MEM_STATUS = {active:["green","已确认"], confirmed:["green","已确认"],
+  verified:["green","已验证"],
+  candidate:["amber","候选"], pending:["amber","候选"],
+  deprecated:["grey","已弃用"], superseded:["grey","已被取代"],
+  rejected:["red","已拒绝"]};
+function memStatusPill(item){
+  const st = item.status || (item.candidate ? "candidate" : "active");
+  const [cls, txt] = MEM_STATUS[st] || ["blue", st];
+  return `<span class="pill ${cls}">${esc(txt)}</span>`;
+}
+function memConfidence(v){
+  if(v === null || v === undefined || v === "") return "";
+  const n = Number(v);
+  if(Number.isNaN(n)) return "置信度 " + esc(String(v));
+  return "置信度 " + Math.round(n <= 1 ? n * 100 : n) + "%";
+}
+async function renderSetMemory(main){
+  main.innerHTML = `<h3>团队记忆</h3>
+    <div class="sub2">团队沉淀的项目记忆与任务经验，只读查看；候选条目尚未确认。</div>
+    <div id="memBody"><div class="sub2">读取中…</div></div>`;
+  const mem = api.team_memory ? await api.team_memory() : null;
+  if(setCat !== "memory" || !$("memBody")) return;
+  if(!mem || mem.ok === false){
+    $("memBody").innerHTML = `<div class="empty-box">暂无团队记忆<br>
+      <span class="dim">${esc((mem && mem.error) || "记忆模块未就绪")}</span></div>`;
+    return;
+  }
+  const project = mem.project || [], task = mem.task || [], counts = mem.counts || {};
+  const cntBits = [];
+  if(counts.project !== undefined) cntBits.push(`项目记忆 ${counts.project}`);
+  if(counts.task !== undefined) cntBits.push(`任务经验 ${counts.task}`);
+  if(counts.candidate !== undefined) cntBits.push(`候选 ${counts.candidate}`);
+  let h = cntBits.length
+    ? `<div class="mem-meta" style="margin:0 0 6px">${cntBits.map(c=>`<span class="ready-chip">${esc(c)}</span>`).join("")}</div>` : "";
+  h += `<div class="mem-sec">项目记忆</div>`;
+  h += project.length ? project.map(m=>`<div class="row2"><span class="grow">
+      <span class="mem-text">${esc(m.text || "")}</span>
+      <span class="mem-meta">${m.category ? `<span class="ready-chip">${esc(m.category)}</span>` : ""}
+      ${memStatusPill(m)}${memConfidence(m.confidence) ? `<span class="dim">${memConfidence(m.confidence)}</span>` : ""}</span>
+    </span></div>`).join("")
+    : '<div class="empty-box">还没有项目记忆</div>';
+  h += `<div class="mem-sec">任务经验</div>`;
+  h += task.length ? task.map(t=>{
+    const arts = (t.artifacts || []).map(a=>
+      typeof a === "string" ? a : (a.name || a.path || "")).filter(Boolean);
+    const issues = (t.openIssues || []).map(x=>
+      typeof x === "string" ? x : (x.text || x.title || "")).filter(Boolean);
+    return `<div class="row2"><span class="grow"><b>${esc(t.title || "未命名任务")}</b>
+      ${t.outcome ? `<br><span class="mem-text dim">${esc(t.outcome)}</span>` : ""}
+      <span class="mem-meta">${memStatusPill(t)}
+      ${arts.map(a=>`<span class="ready-chip">${esc(a)}</span>`).join("")}</span>
+      ${issues.length ? `<div class="dim" style="margin-top:6px">待解决：${issues.map(esc).join("；")}</div>` : ""}
+    </span></div>`;
+  }).join("") : '<div class="empty-box">还没有任务经验</div>';
+  $("memBody").innerHTML = h;
 }
 function renderSetMcp(main){
   const servers = setCache.cfg.mcpServers || [];
@@ -983,7 +1102,7 @@ function renderSetData(main){
     </div>`;
 }
 function renderSetAbout(main){
-  const ver = (setCache.state && setCache.state.version) || "v2.8.1";
+  const ver = (setCache.state && setCache.state.version) || "v2.9";
   main.innerHTML = `<h3>关于</h3><div class="sub2">AgentLoopPlatform ${esc(ver)}</div>
     <div class="row2"><span class="grow">以验收契约为核心、由真实 CLI 员工组成的自动化任务交付平台<br>
       <span class="dim">你当老板定目标，监工拆活派活，执行干活，审查按验收标准把关。</span></span></div>
@@ -1124,8 +1243,33 @@ window.addEventListener("resize", () => {
 });
 /* 桥接事件推送：日志/完成/额度/健康 -> 防抖刷新 */
 let refreshTimer = null;
+/* 关窗确认：后端 closing 时调这里弹自定义圆角框，返回 Promise<boolean>，
+   同时回调 confirm_close / cancel_close_prompt 通知后端真正销毁或清标记 */
+let closeConfirmPromise = null;
+window.__confirmCloseRunning = (count) => {
+  if(closeConfirmPromise) return closeConfirmPromise;
+  closeConfirmPromise = (async () => {
+    const ok = await askDialog({title:"还有任务在运行",
+      body:`有 ${count} 个任务正在运行。关闭平台会终止正在运行的员工进程；已保存的进度和产物保留，下次启动会把失联任务标为已中断，可以重试。确定关闭吗？`,
+      okLabel:"关闭平台", danger:true});
+    closeConfirmPromise = null;
+    if(IS_REAL()){
+      try{ if(ok) await api.confirm_close(); else await api.cancel_close_prompt(); }
+      catch(e){ /* 桥接已断开时窗口多半已在关闭 */ }
+    }
+    return !!ok;
+  })();
+  return closeConfirmPromise;
+};
 window.__bridgeEvent = (ev) => {
   if(ev.type === "run_error") toast("运行出错：" + ev.error, true);
+  if(ev.type === "config_save_failed")
+    toast(ev.error || "配置保存失败，状态已切换，请人工确认", true);
+  if(ev.type === "readiness"){
+    lastReadiness = {ok:!ev.error, pending:false, results:ev.results || [], error:ev.error};
+    if(setCat === "employees") renderEmpList();
+    return; /* 只更新员工列表，不触发整页刷新，避免重复探活 */
+  }
   if(ev.type === "config") themeInit = false; /* 设置窗口改主题/左栏宽，主窗口跟随 */
   clearTimeout(refreshTimer);
   refreshTimer = setTimeout(() => {
