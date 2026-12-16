@@ -863,6 +863,7 @@ def _kill_tree(proc):
         if IS_WIN:
             subprocess.run(["taskkill", "/pid", str(proc.pid), "/T", "/F"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=10,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         else:
             os.killpg(os.getpgid(proc.pid), 9)
@@ -1011,6 +1012,14 @@ def spawn_with_timeout(command, cwd=None, timeout_ms=None, env=None, on_output=N
             pass
     for t in threads:
         t.join(timeout=2)
+    # 显式关管道句柄：子进程被杀后若孙进程仍持有 stdout/stderr，
+    # 不关会让任务目录/文件句柄在 Windows 上延迟释放（WinError 32）
+    for stream in (proc.stdout, proc.stderr):
+        try:
+            if stream:
+                stream.close()
+        except Exception:
+            pass
     if _active_key:
         with _ACTIVE_LOCK:
             if _ACTIVE_PROCS.get(_active_key) is proc:

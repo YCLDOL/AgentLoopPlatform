@@ -2038,7 +2038,10 @@ def main():
 
     check("fill_template prompt quoted", ('"$env:AGENT_LOOP_PROMPT"' in engine.fill_template("agy -p {prompt}", {"model":"","effort":""})) if engine.IS_WIN else True)
 
-    with tempfile.TemporaryDirectory() as tmp27_root:
+    # ignore_cleanup_errors: Windows 上 stop-test 子进程 cwd 在任务目录，
+    # 进程树被杀后句柄/目录锁释放有延迟，清理 PermissionError(WinError 32)
+    # 不应判测试失败（被测行为是停止生效，见第 24 节断言）
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp27_root:
         tmp27 = Path(tmp27_root)
         # 22.1 friendly_status 全状态覆盖
         expected_friendly = {
