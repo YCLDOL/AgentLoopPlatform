@@ -695,11 +695,18 @@ def build_child_env(extra=None):
     员工配置里显式声明的 env 由调用方并入 extra 传入。
     """
     env = {}
-    upper = {k.upper(): (k, v) for k, v in os.environ.items()}
+    upper = {k.upper(): v for k, v in os.environ.items()}
+    # 键名统一大写输出：Windows 上父进程里可能是 Path/SystemRoot 等
+    # 混合大小写（GitHub Actions runner 即如此），原样保留会让按
+    # PATH 取值的调用方/测试拿不到；Windows 环境变量名本就不区分大小写。
     for name in _CHILD_ENV_WHITELIST:
-        hit = upper.get(name.upper())
-        if hit is not None:
-            env[hit[0]] = hit[1]
+        key = name.upper()
+        if key in upper and key not in env:
+            env[key] = upper[key]
+    # 代理变量大小写各一份，兼容只认小写的工具
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        if name in env:
+            env[name.lower()] = env[name]
     if extra:
         for k, v in dict(extra).items():
             if v is not None:
