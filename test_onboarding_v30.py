@@ -226,8 +226,10 @@ def run_tests():
         check("mock 不修改全局 cfg 与 config 文件",
               cfg == cfg_before
               and config_path.read_bytes() == config_bytes_before)
+        # 路径比较大小写不敏感：runner 上 D:\a\... 与 tmp 盘符/大小写可不一致
         check("mock 任务落在临时 tasks 根目录",
-              str(task_dir).startswith(tmp))
+              os.path.normcase(str(Path(task_dir).resolve())).startswith(
+                  os.path.normcase(str(Path(tmp).resolve()))))
 
         # 4. mark_sample_done
         settings = onboarding.mark_sample_done(cfg)
