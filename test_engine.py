@@ -42,7 +42,7 @@ def make_cfg(tmp, employees, supervisor, fallback, executor="exec-fake"):
         employees.append(fake_employee(tmp, "rev-fake", "print('PASS')\n"))
     cfg = {
         "version": 1,
-        "settings": {"healthTimeoutMs": 800, "maxRounds": 2,
+        "settings": {"healthTimeoutMs": 3000, "maxRounds": 2,
                      "taskTimeoutMs": 30000, "tasksDir": "tasks"},
         "employees": employees,
         "roles": {
@@ -711,7 +711,7 @@ def main():
                          sup_fallback=None, review_max_rounds=2):
             c = {
                 "version": 1,
-                "settings": {"healthTimeoutMs": 800, "maxRounds": 2,
+                "settings": {"healthTimeoutMs": 3000, "maxRounds": 2,
                              "reviewMaxRounds": review_max_rounds,
                              "taskTimeoutMs": 30000, "tasksDir": "tasks"},
                 "employees": employees,

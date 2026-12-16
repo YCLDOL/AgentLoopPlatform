@@ -681,6 +681,12 @@ _CHILD_ENV_WHITELIST = frozenset({
     "LANG", "LC_ALL", "LC_CTYPE", "TZ",
     "PYTHONUTF8", "PYTHONIOENCODING",
     "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
+    # PowerShell 模块路径/分析缓存：GitHub windows runner 镜像用
+    # PSModuleAnalysisCachePath 指向预建缓存，丢掉它会让 powershell.exe
+    # 首次自动加载 cmdlet 时全量分析所有已装模块，单次启动 >20s
+    # （本地 PC 无此变量故不慢，v2.8.1 CI 两次失败即此因）
+    "PSMODULEPATH", "PSMODULEANALYSISCACHEPATH",
+    "SYSTEMDRIVE", "ALLUSERSPROFILE", "PUBLIC", "DRIVERDATA",
     # 代理（大小写都留；agy/CodeBuddy 出网靠它）
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
     "http_proxy", "https_proxy", "all_proxy", "no_proxy",

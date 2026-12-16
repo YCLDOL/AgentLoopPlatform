@@ -64,6 +64,14 @@ jobs:
             exit $exitCode
           }
 
+      - name: Upload test log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-output-log
+          path: test_output.log
+          if-no-files-found: ignore
+
       - name: Build AgentLoopPlatform.exe with PyInstaller
         shell: pwsh
         run: |
