@@ -1,4 +1,4 @@
-"""v2.9 网页前端桥接层（pywebview js_api）。
+"""v3.0 网页前端桥接层（pywebview js_api）。
 
 纪律：
 - 只映射 engine 现有函数，不写第二套业务逻辑；状态判断/验真都在 engine。
@@ -25,11 +25,16 @@ from pathlib import Path
 import engine
 
 try:
-    import memory  # v2.9 团队记忆模块（并行实现）；缺失时 team_memory 降级
+    import memory  # 团队记忆模块；缺失时 team_memory 降级
 except Exception:  # noqa: BLE001 - 模块未落地/导入失败都不挡平台启动
     memory = None
 
-VERSION = "v2.9"
+try:
+    import onboarding  # v3.0 新手引导模块；缺失时引导页降级
+except Exception:  # noqa: BLE001
+    onboarding = None
+
+VERSION = "v3.0"
 QUOTA_TTL = 60  # 秒；过期才后台刷新，状态栏先显旧值
 
 _GLYPH = {"spinner": "◐", "question": "?", "check": "✓", "dot": "●"}
@@ -442,7 +447,36 @@ class Bridge:
                         e.get("type") or "",
                         self._event_detail(e)] for e in events[-200:]],
             "log": task["log"][-20000:],
+            "memorySnapshot": self._memory_snapshot_view(d),
         }
+
+    def _memory_snapshot_view(self, task_dir):
+        """任务冻结的记忆快照（为什么员工知道这件事）：只读映射
+        memory_snapshot.json，缺失/损坏返回 None，不假装有。"""
+        try:
+            snap = json.loads((Path(task_dir) / "memory_snapshot.json")
+                              .read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(snap, dict):
+            return None
+        def slim(records):
+            out = []
+            for r in records or []:
+                if not isinstance(r, dict):
+                    continue
+                out.append({k: r.get(k) for k in (
+                    "id", "category", "text", "title", "goal", "outcome",
+                    "source", "createdBy", "createdAt", "confidence",
+                    "kind", "status", "taskId", "reviewedBy", "reviewedAt",
+                    "supersedes", "supersededBy") if r.get(k) is not None})
+            return out
+        return {"frozenAt": snap.get("frozenAt"), "hash": snap.get("hash"),
+                "version": snap.get("version"),
+                "budget": snap.get("budget"),
+                "truncated": bool(snap.get("truncated")),
+                "project": slim(snap.get("project")),
+                "task": slim(snap.get("task"))}
 
     def _event_detail(self, e):
         data = e.get("data") or {}
@@ -882,6 +916,96 @@ class Bridge:
                 "project": result.get("project") or [],
                 "task": result.get("task") or [],
                 "counts": result.get("counts") or {}}
+
+    def _memory_root(self):
+        return memory.memory_root_for(self._config_path)
+
+    def review_memory(self, record_id, action, supersedes=None,
+                      reject_reason=None):
+        """记忆候选审核：只映射 memory.review_candidate，失败如实报。"""
+        if memory is None or not callable(getattr(memory, "review_candidate", None)):
+            return {"ok": False, "error": "团队记忆模块不可用"}
+        try:
+            rec = memory.review_candidate(
+                self._memory_root(), str(record_id), str(action),
+                actor="boss", supersedes=supersedes or None,
+                reject_reason=reject_reason or None)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        self._push({"type": "memory_changed"})
+        return {"ok": True, "record": rec}
+
+    def undo_memory_review(self, record_id):
+        """撤销最近一次记忆审核，恢复 candidate；无可撤销如实报错。"""
+        if memory is None or not callable(getattr(memory, "undo_review", None)):
+            return {"ok": False, "error": "团队记忆模块不可用"}
+        try:
+            rec = memory.undo_review(self._memory_root(), str(record_id),
+                                     actor="boss")
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        self._push({"type": "memory_changed"})
+        return {"ok": True, "record": rec}
+
+    def onboarding_state(self):
+        """新手引导状态+安装指引：只映射 onboarding 模块；
+        就绪结果用缓存并触发后台刷新（不堵 js_api）。"""
+        if onboarding is None:
+            return {"ok": False, "error": "新手引导模块不可用",
+                    "steps": [], "guides": []}
+        readiness = self.employee_readiness()
+        cfg = self._cfg_snapshot()
+        try:
+            state = onboarding.onboarding_state(
+                cfg, readiness.get("results") or [],
+                cfg.get("settings") or {})
+            guides = onboarding.install_guides()
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "steps": [], "guides": []}
+        return {"ok": True, "pending": bool(readiness.get("pending")),
+                "guides": guides, **state}
+
+    def create_sample_task(self, mode="mock"):
+        """示例任务：mock 后台跑通不耗额度并标记完成；real 只创建
+        不自动运行，返回额度警告等用户确认。"""
+        if onboarding is None:
+            return {"ok": False, "error": "新手引导模块不可用"}
+        mode = str(mode or "mock")
+        if mode not in ("mock", "real"):
+            return {"ok": False, "error": f"未知示例任务模式: {mode}"}
+        cfg = self._cfg_snapshot()
+        if mode == "real":
+            try:
+                result = onboarding.create_sample_task(
+                    cfg, self._config_path, mode="real")
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+            if result.get("ok"):
+                self._push({"type": "tasks_changed"})
+            return result
+
+        def worker():
+            try:
+                result = onboarding.create_sample_task(
+                    cfg, self._config_path, mode="mock")
+            except Exception as exc:
+                result = {"ok": False, "error": str(exc), "mode": "mock"}
+            if result.get("ok"):
+                with self._lock:
+                    try:
+                        self.cfg["settings"] = onboarding.mark_sample_done(
+                            self.cfg)
+                        self._save_cfg_locked()
+                    except Exception as exc:
+                        result = {**result, "ok": False,
+                                  "error": f"示例已跑通但标记保存失败：{exc}"}
+            self._push({"type": "sample_done", "result": result})
+            self._push({"type": "tasks_changed"})
+
+        threading.Thread(target=worker, name="sample-mock",
+                         daemon=True).start()
+        return {"ok": True, "pending": True, "mode": "mock",
+                "detail": "Mock 示例运行中，不消耗额度"}
 
     def employee_readiness(self):
         """员工就绪四态（已安装/已登录/headless/完整任务）：异步缓存。

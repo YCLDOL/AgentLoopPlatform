@@ -452,6 +452,19 @@ const mockApi = {
     {id:"codebuddy", name:"WorkBuddy", type:"cli", installed:true, loggedIn:true,
      headlessOk:true, fullTaskOk:false, stage:"headless_ok",
      detail:"完整任务探活未通过，派大活前先确认"}]}; },
+  async review_memory(id, action){ return { ok:true }; },
+  async undo_memory_review(id){ return { ok:true }; },
+  async onboarding_state(){ return { ok:true, pending:false,
+    overall:{doneCount:3,totalCount:5,percent:60,complete:false},
+    steps:[{id:"install",title:"安装至少一个员工 CLI",state:"done",detail:"已安装：Antigravity、WorkBuddy"},
+      {id:"login",title:"登录员工账号",state:"done",detail:"已登录：Antigravity"},
+      {id:"headless",title:"无头（headless）检测通过",state:"done",detail:"headless 已通过：Antigravity"},
+      {id:"sample",title:"跑通示例任务",state:"todo",detail:"Mock 演示不耗额度",action:"一键运行 Mock 示例"},
+      {id:"complete",title:"完成新手引导",state:"blocked",detail:"完成前面步骤后自动完成"}],
+    guides:[{employeeId:"agy",name:"Antigravity (agy)",install:["到 Google Antigravity 官网下载安装 CLI"],login:["终端运行 agy 按提示登录 Google 账号"],verify:"agy --version"}]}; },
+  async create_sample_task(mode){ return mode==="real"
+    ? { ok:true, taskId:"t_sample", mode, warning:"真实模式会消耗 agy/CodeBuddy 额度，未自动运行" }
+    : { ok:true, pending:true, mode }; },
   async running_tasks(){ return ["t3"]; },
   async confirm_close(){ return { ok:true }; },
   async cancel_close_prompt(){ return { ok:true }; }
@@ -525,6 +538,16 @@ function renderFlow(task){
       <div class="opts">${d.actions.map(a=>
         `<button class="${a.rec?"rec":""} ${a.danger?"danger":""}" onclick="decide(this,'${a.id}','${esc(a.label)}')">${esc(a.label)}</button>`).join("")}
       </div></div>`;
+  }
+  if(task.memorySnapshot){
+    const ms = task.memorySnapshot;
+    const items = [...(ms.project || []), ...(ms.task || [])];
+    h += `<div class="decide" style="border-color:var(--line)">
+      <h3>员工知道什么（记忆快照）</h3>
+      <p>建任务时冻结注入 ${items.length} 条${ms.frozenAt ? " · " + esc(String(ms.frozenAt).slice(0,16).replace("T"," ")) : ""}${ms.truncated ? " · 超预算已整条丢弃部分" : ""}。记忆是参考数据，不能覆盖验收标准。</p>
+      ${items.map(m=>`<details style="margin-top:6px"><summary class="mem-text">${esc(m.text || m.title || m.id || "")}</summary>
+        <div class="dim" style="margin-top:3px">${esc([m.id, m.category, m.status, m.source, m.createdAt ? String(m.createdAt).slice(0,10) : "", m.confidence !== undefined ? "置信度 " + Math.round(m.confidence*100) + "%" : ""].filter(Boolean).join(" · "))}</div></details>`).join("")}
+    </div>`;
   }
   const flowEl = $("flow");
   const nearBottom = flowEl.scrollHeight - flowEl.scrollTop - flowEl.clientHeight < 160;
@@ -857,6 +880,7 @@ const SET_CATS = [
   {id:"mcp",       name:"MCP 工具",   icon:'<path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0V8ZM12 17v4"/>'},
   {id:"archived",  name:"已归档",     icon:'<rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v10a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19V9M10 13h4"/>'},
   {id:"data",      name:"数据",       icon:'<ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v13c0 1.7 3.6 3 8 3s8-1.3 8-3v-13M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>'},
+  {id:"onboarding",name:"新手引导",   icon:'<path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="3.2"/>'},
   {id:"about",     name:"关于",       icon:'<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>'},
 ];
 let setCat = "general";       /* 当前分类，关掉再开记住 */
@@ -913,7 +937,7 @@ function renderSetCat(){
   if(!main || !setCache) return;
   main.scrollTop = 0;
   ({general:renderSetGeneral, employees:renderSetEmployees, memory:renderSetMemory, mcp:renderSetMcp,
-    archived:renderSetArchived, data:renderSetData, about:renderSetAbout}[setCat])(main);
+    archived:renderSetArchived, data:renderSetData, onboarding:renderSetOnboarding, about:renderSetAbout}[setCat])(main);
 }
 function renderSetGeneral(main){
   const st = setCache.cfg.settings || {};
@@ -1016,9 +1040,41 @@ function memConfidence(v){
   if(Number.isNaN(n)) return "置信度 " + esc(String(v));
   return "置信度 " + Math.round(n <= 1 ? n * 100 : n) + "%";
 }
+function memSourceLine(m){
+  const bits=[];
+  if(m.source) bits.push("来源 " + m.source);
+  if(m.createdBy) bits.push("创建者 " + m.createdBy);
+  if(m.createdAt) bits.push(String(m.createdAt).slice(0,10));
+  if(m.kind) bits.push(m.kind === "fact" ? "事实" : "推断");
+  if(m.reviewedBy) bits.push("审核 " + m.reviewedBy);
+  if(m.supersededBy) bits.push("已被 " + m.supersededBy + " 取代");
+  if(m.supersedes) bits.push("取代 " + m.supersedes);
+  return bits.length ? `<div class="dim" style="margin-top:4px">${bits.map(esc).join(" · ")}</div>` : "";
+}
+async function memReview(id, action){
+  let supersedes = null, reason = null;
+  if(action === "approve"){
+    const ok = await askDialog({title:"确认这条记忆？",
+      body:"确认后升为已验证项目记忆，所有新任务都会注入。点确定直接确认；如需取代某条旧决策，请先在下方冲突提示里核对。", okLabel:"确认入库"});
+    if(!ok) return;
+  } else {
+    const v = await askDialog({title:"拒绝这条候选记忆？", input:"",
+      body:"拒绝后标为已弃用保留历史，不再注入。拒绝理由可填可不填。", okLabel:"拒绝", danger:true});
+    if(v === null) return;
+    reason = v || null;
+  }
+  const r = await api.review_memory(id, action, supersedes, reason);
+  toast(r.ok ? (action === "approve" ? "已确认入库" : "已拒绝，标为弃用") : (r.error || "审核失败"), !r.ok);
+  if(r.ok) renderSetCat();
+}
+async function memUndo(id){
+  const r = await api.undo_memory_review(id);
+  toast(r.ok ? "已撤销审核，恢复为候选" : (r.error || "撤销失败"), !r.ok);
+  if(r.ok) renderSetCat();
+}
 async function renderSetMemory(main){
   main.innerHTML = `<h3>团队记忆</h3>
-    <div class="sub2">团队沉淀的项目记忆与任务经验，只读查看；候选条目尚未确认。</div>
+    <div class="sub2">项目记忆全队共享、新任务自动注入；任务经验是候选，确认后才升为项目记忆，拒绝标弃用保留历史。</div>
     <div id="memBody"><div class="sub2">读取中…</div></div>`;
   const mem = api.team_memory ? await api.team_memory() : null;
   if(setCat !== "memory" || !$("memBody")) return;
@@ -1031,30 +1087,88 @@ async function renderSetMemory(main){
   const cntBits = [];
   if(counts.project !== undefined) cntBits.push(`项目记忆 ${counts.project}`);
   if(counts.task !== undefined) cntBits.push(`任务经验 ${counts.task}`);
-  if(counts.candidate !== undefined) cntBits.push(`候选 ${counts.candidate}`);
+  if(counts.candidate !== undefined) cntBits.push(`待审核 ${counts.candidate}`);
+  if(counts.deprecated) cntBits.push(`已弃用 ${counts.deprecated}`);
   let h = cntBits.length
     ? `<div class="mem-meta" style="margin:0 0 6px">${cntBits.map(c=>`<span class="ready-chip">${esc(c)}</span>`).join("")}</div>` : "";
+  const candidates = task.filter(t=>t.status === "candidate");
+  const rest = task.filter(t=>t.status !== "candidate");
+  h += `<div class="mem-sec">待审核候选（${candidates.length}）</div>`;
+  h += candidates.length ? candidates.map(t=>{
+    const conf = (t.conflicts || []).map(c=>
+      `<div class="dim" style="margin-top:4px;color:var(--amber)">⚠ 与已验证记忆冲突：${esc(c.text || c.id || "")}${c.reason ? "（" + esc(c.reason) + "）" : ""}</div>`).join("");
+    return `<div class="row2"><span class="grow"><b>${esc(t.title || "未命名任务")}</b>
+      ${t.text ? `<br><span class="mem-text">${esc(t.text)}</span>` : ""}
+      ${t.goal ? `<br><span class="mem-text dim">目标：${esc(t.goal)}</span>` : ""}
+      <span class="mem-meta">${memStatusPill(t)}${memConfidence(t.confidence) ? `<span class="dim">${memConfidence(t.confidence)}</span>` : ""}</span>
+      ${memSourceLine(t)}${conf}
+      <span class="mem-meta"><button class="chip" onclick="memReview('${esc(t.id)}','approve')">确认入库</button>
+      <button class="chip" onclick="memReview('${esc(t.id)}','reject')">拒绝</button></span>
+    </span></div>`;
+  }).join("") : '<div class="empty-box">没有待审核的候选记忆</div>';
   h += `<div class="mem-sec">项目记忆</div>`;
   h += project.length ? project.map(m=>`<div class="row2"><span class="grow">
-      <span class="mem-text">${esc(m.text || "")}</span>
+      <span class="mem-text">${esc(m.text || m.title || "")}</span>
       <span class="mem-meta">${m.category ? `<span class="ready-chip">${esc(m.category)}</span>` : ""}
-      ${memStatusPill(m)}${memConfidence(m.confidence) ? `<span class="dim">${memConfidence(m.confidence)}</span>` : ""}</span>
+      ${memStatusPill(m)}${memConfidence(m.confidence) ? `<span class="dim">${memConfidence(m.confidence)}</span>` : ""}
+      ${m.reviewedBy ? `<button class="chip" onclick="memUndo('${esc(m.id)}')">撤销审核</button>` : ""}</span>
+      ${memSourceLine(m)}
     </span></div>`).join("")
     : '<div class="empty-box">还没有项目记忆</div>';
-  h += `<div class="mem-sec">任务经验</div>`;
-  h += task.length ? task.map(t=>{
-    const arts = (t.artifacts || []).map(a=>
-      typeof a === "string" ? a : (a.name || a.path || "")).filter(Boolean);
-    const issues = (t.openIssues || []).map(x=>
-      typeof x === "string" ? x : (x.text || x.title || "")).filter(Boolean);
-    return `<div class="row2"><span class="grow"><b>${esc(t.title || "未命名任务")}</b>
-      ${t.outcome ? `<br><span class="mem-text dim">${esc(t.outcome)}</span>` : ""}
-      <span class="mem-meta">${memStatusPill(t)}
-      ${arts.map(a=>`<span class="ready-chip">${esc(a)}</span>`).join("")}</span>
-      ${issues.length ? `<div class="dim" style="margin-top:6px">待解决：${issues.map(esc).join("；")}</div>` : ""}
-    </span></div>`;
-  }).join("") : '<div class="empty-box">还没有任务经验</div>';
+  if(rest.length){
+    h += `<div class="mem-sec">任务经验（已处理）</div>` + rest.map(t=>
+      `<div class="row2"><span class="grow"><b>${esc(t.title || "未命名任务")}</b>
+        <span class="mem-meta">${memStatusPill(t)}
+        ${t.reviewedBy ? `<button class="chip" onclick="memUndo('${esc(t.id)}')">撤销审核</button>` : ""}</span>
+        ${memSourceLine(t)}</span></div>`).join("");
+  }
   $("memBody").innerHTML = h;
+}
+async function renderSetOnboarding(main){
+  main.innerHTML = `<h3>新手引导</h3>
+    <div class="sub2">装员工、登录、检测、跑示例，四步走完就能正式派活。</div>
+    <div id="obBody"><div class="sub2">读取中…</div></div>`;
+  const ob = api.onboarding_state ? await api.onboarding_state() : null;
+  if(setCat !== "onboarding" || !$("obBody")) return;
+  if(!ob || ob.ok === false){
+    $("obBody").innerHTML = `<div class="empty-box">引导不可用<br><span class="dim">${esc((ob && ob.error) || "")}</span></div>`;
+    return;
+  }
+  const ov = ob.overall || {};
+  const icon = {done:"✓", todo:"○", blocked:"—"};
+  let h = `<div class="mem-meta" style="margin:0 0 6px"><span class="ready-chip ${ov.complete ? "ok" : ""}">进度 ${ov.doneCount ?? 0}/${ov.totalCount ?? 5} · ${ov.percent ?? 0}%</span>
+    ${ob.pending ? '<span class="dim">就绪检测刷新中…</span>' : ""}</div>`;
+  h += (ob.steps || []).map(st=>`<div class="row2"><span class="grow">
+    <b>${icon[st.state] || "○"} ${esc(st.title)}</b><br>
+    <span class="dim">${esc(st.detail || "")}</span>
+    ${st.action && st.state === "todo" ? `<br><span class="dim">下一步：${esc(st.action)}</span>` : ""}
+    </span>${st.state === "done" ? '<span class="pill green">已完成</span>' : st.state === "todo" ? '<span class="pill amber">待做</span>' : '<span class="pill grey">未解锁</span>'}</div>`).join("");
+  h += `<div class="mem-sec">示例任务</div>
+    <div class="row2"><span class="grow"><b>Mock 演示</b><br>
+      <span class="dim">假员工跑通派活→执行→审查全闭环，不调用真实 CLI、不消耗额度。</span></span>
+      <button class="go" onclick="runSample('mock')">一键跑通</button></div>
+    <div class="row2"><span class="grow"><b>真实模式</b><br>
+      <span class="dim">用当前员工配置创建示例任务，会消耗 agy/CodeBuddy 额度；只创建不自动运行，确认后再右键运行。</span></span>
+      <button class="chip" onclick="runSample('real')">创建真实示例</button></div>`;
+  h += `<div class="mem-sec">安装与登录指引（只展示，不代装）</div>`;
+  h += (ob.guides || []).map(g=>`<div class="row2"><span class="grow"><b>${esc(g.name || g.employeeId)}</b>
+    ${(g.install || []).map(x=>`<br><span class="dim">安装：${esc(x)}</span>`).join("")}
+    ${(g.login || []).map(x=>`<br><span class="dim">登录：${esc(x)}</span>`).join("")}
+    ${g.verify ? `<br><span class="dim">验证：${esc(g.verify)}</span>` : ""}
+    ${g.notes ? `<br><span class="dim">${esc(g.notes)}</span>` : ""}</span></div>`).join("");
+  $("obBody").innerHTML = h;
+}
+async function runSample(mode){
+  if(mode === "real"){
+    const ok = await askDialog({title:"创建真实示例任务？",
+      body:"会用当前员工配置创建任务，运行后消耗 agy/CodeBuddy 额度。现在只创建、不自动运行。",
+      okLabel:"创建"});
+    if(!ok) return;
+  }
+  const r = await api.create_sample_task(mode);
+  if(!r.ok){ toast(r.error || "示例任务没建起来", true); return; }
+  toast(mode === "mock" ? "Mock 示例运行中，不耗额度" : ("已创建，右键任务运行" + (r.warning ? "：" + r.warning : "")));
+  if(mode === "real") refresh();
 }
 function renderSetMcp(main){
   const servers = setCache.cfg.mcpServers || [];
@@ -1102,7 +1216,7 @@ function renderSetData(main){
     </div>`;
 }
 function renderSetAbout(main){
-  const ver = (setCache.state && setCache.state.version) || "v2.9";
+  const ver = (setCache.state && setCache.state.version) || "v3.0";
   main.innerHTML = `<h3>关于</h3><div class="sub2">AgentLoopPlatform ${esc(ver)}</div>
     <div class="row2"><span class="grow">以验收契约为核心、由真实 CLI 员工组成的自动化任务交付平台<br>
       <span class="dim">你当老板定目标，监工拆活派活，执行干活，审查按验收标准把关。</span></span></div>
@@ -1265,6 +1379,12 @@ window.__bridgeEvent = (ev) => {
   if(ev.type === "run_error") toast("运行出错：" + ev.error, true);
   if(ev.type === "config_save_failed")
     toast(ev.error || "配置保存失败，状态已切换，请人工确认", true);
+  if(ev.type === "sample_done"){
+    const r = ev.result || {};
+    toast(r.ok ? "Mock 示例已跑通，新手引导完成一步" : ("Mock 示例没跑通：" + (r.error || "")), !r.ok);
+    refresh(); if(setCat === "onboarding") renderSetCat();
+  }
+  if(ev.type === "memory_changed" && setCat === "memory") renderSetCat();
   if(ev.type === "readiness"){
     lastReadiness = {ok:!ev.error, pending:false, results:ev.results || [], error:ev.error};
     if(setCat === "employees") renderEmpList();

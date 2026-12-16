@@ -123,7 +123,7 @@ def test_freeze_budget_and_format(tmp):
 
     check("快照落盘", (task_dir / "memory_snapshot.json").is_file())
     on_disk = json.loads((task_dir / "memory_snapshot.json").read_text(encoding="utf-8"))
-    check("快照 schema/version", snap["schema"] == 1 and snap["version"] == "2.9"
+    check("快照 schema/version", snap["schema"] == 1 and snap["version"] == "3.0"
           and on_disk == snap and bool(snap["frozenAt"]))
     budget = snap["budget"]
     check("预算上限", budget["projectChars"] <= 2000

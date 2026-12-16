@@ -1,4 +1,4 @@
-"""AgentLoopPlatform v2.9 入口：pywebview + 系统 WebView2 网页前端。
+"""AgentLoopPlatform v3.0 入口：pywebview + 系统 WebView2 网页前端。
 
 Qt 版 app.py 保留为回退，不删。引擎 engine.py 不变，桥接见 bridge.py。
 v2.9：启动时把本进程加入 kill-on-close Job Object（Windows），平台退出

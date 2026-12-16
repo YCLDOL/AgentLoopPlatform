@@ -1,11 +1,23 @@
-"""AgentLoopPlatform v2.9 切片1：团队共享记忆（纯标准库）。
+"""AgentLoopPlatform v3.0 切片A：团队共享记忆 + 候选审核后端（纯标准库）。
 
 两层记忆：
 - 项目记忆 project_memory.json：人工/种子维护的已核实事实（status="verified"），
-  本模块只在文件缺失时写入种子，绝不覆盖已有文件，也绝不由任务自动写入。
+  本模块只在文件缺失时写入种子，绝不覆盖已有文件，也绝不由任务自动写入
+  （唯一例外是 v3.0 人工审核 approve 把 candidate 转入，见 review_candidate）。
 - 任务记忆 task_memory.json：任务到达终态时自动沉淀的候选记忆
-  （status="candidate", kind="inference", confidence=0.6），等待后续人工审查
-  （v3.0）才可能升级进项目记忆。
+  （status="candidate", kind="inference", confidence=0.6），等待人工审查
+  才可能升级进项目记忆；reject 后以 status="deprecated" 留在任务记忆中。
+
+v3.0 审核后端：
+- check_conflicts：candidate 与已核实项目记忆的关键词/极性冲突检测；
+  memory_overview 给每条 candidate 现算附 conflicts 字段（不落盘）。
+- review_candidate：approve 转 verified 入项目记忆（可 supersedes 旧条目，
+  旧条目标 deprecated 并链 supersededBy）；reject 标 deprecated 留任务记忆。
+- 每次审核/撤销向 audit.jsonl 原子追加一行审计（含审核前快照，供回滚）。
+- undo_review：撤销该条目最近一次未撤销的审核，恢复 candidate；
+  无可撤销审核时抛 ValueError，不假装成功。
+- freeze_snapshot 只注入 verified 项目记忆与 candidate/verified 任务记忆，
+  deprecated/rejected 一律不注入。
 
 任务开始时用 freeze_snapshot 把相关记忆按预算冻结进任务目录的
 memory_snapshot.json，之后 format_memory_section 把快照渲染成参考段落注入
@@ -23,6 +35,7 @@ import json
 import os
 import re
 import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -35,11 +48,16 @@ __all__ = [
     "format_memory_section",
     "record_task_memory",
     "memory_overview",
+    "check_conflicts",
+    "review_candidate",
+    "undo_review",
+    "load_audit",
 ]
 
-VERSION = "2.9"
+VERSION = "3.0"
 PROJECT_FILE = "project_memory.json"
 TASK_FILE = "task_memory.json"
+AUDIT_FILE = "audit.jsonl"
 SNAPSHOT_FILE = "memory_snapshot.json"
 ENV_MEMORY_DIR = "AGENT_LOOP_MEMORY_DIR"
 
@@ -216,12 +234,28 @@ def load_task_memories(root):
 
 
 def memory_overview(root):
-    """总览：先 ensure 种子，再返回项目/任务记录与计数。"""
+    """总览：先 ensure 种子，再返回项目/任务记录与计数。
+
+    每条记录附 conflicts 字段：candidate 现算与 verified 项目记忆的冲突
+    列表（见 check_conflicts），其余状态为 []。conflicts 只出现在返回的
+    副本里，不落盘，project/task 记忆文件不因此被改写。
+    """
     project = ensure_project_memory(root)
     task = load_task_memories(root)
+
+    def with_conflicts(records):
+        out = []
+        for record in records:
+            item = dict(record)
+            item["conflicts"] = (
+                _conflicts_against(record, project)
+                if record.get("status") == "candidate" else [])
+            out.append(item)
+        return out
+
     return {
-        "project": project,
-        "task": task,
+        "project": with_conflicts(project),
+        "task": with_conflicts(task),
         "counts": {
             "project": len(project),
             "task": len(task),
@@ -230,6 +264,8 @@ def memory_overview(root):
                             if r.get("status") == "verified"),
             "candidate": sum(1 for r in project + task
                              if r.get("status") == "candidate"),
+            "deprecated": sum(1 for r in project + task
+                              if r.get("status") == "deprecated"),
         },
     }
 
@@ -375,10 +411,14 @@ def freeze_snapshot(task_dir, root, brief="", acceptance=""):
     的关键词重叠打分降序（有查询词时零重叠的不选；无查询词时按新近优先）。
     预算：项目段 <=2000 字、任务段 <=2000 字、合计 <=4000 字
     （均为格式化行文本长度），整条保留/丢弃，绝不截条目中段。
+    只注入 verified 项目记忆与 candidate/verified 任务记忆；
+    deprecated/rejected（及其它状态）一律不注入。
     """
     task_dir = Path(task_dir)
-    project_all = ensure_project_memory(root)
-    task_all = load_task_memories(root)
+    project_all = [r for r in ensure_project_memory(root)
+                   if r.get("status") == "verified"]
+    task_all = [r for r in load_task_memories(root)
+                if r.get("status") in ("candidate", "verified")]
 
     project_sorted = sorted(
         project_all,
@@ -615,3 +655,379 @@ def record_task_memory(root, task_dir, status):
         existing.append(record)
     _atomic_write_json(root / TASK_FILE, existing)
     return dict(record)
+
+
+# ---------------------------------------------------------------------------
+# v3.0 候选审核：冲突检测 / approve·reject·supersede / 审计 / 回滚
+# ---------------------------------------------------------------------------
+
+# 极性标记：否定/反义 vs 肯定/采用。只做启发式提示给审核人，
+# 不自动拦截 approve——是否冲突最终由审核人判断。
+_NEGATIVE_MARKERS = (
+    "不再", "已否决", "否决", "禁止", "不要", "不得", "不能", "不应",
+    "不允许", "不自动", "不引入", "不使用", "先不", "避免", "拒绝",
+    "禁用", "废弃", "换掉", "去掉", "deprecated", "forbidden", "never",
+    "no longer",
+    "do not", "must not", "banned", "reject",
+)
+_POSITIVE_MARKERS = (
+    "应该", "应当", "使用", "采用", "引入", "启用", "推荐", "优先",
+    "必须", "需要", "保留", "恢复", "继续", "should", "adopt",
+    "enable", "use", "using",
+)
+_CLAUSE_SPLIT_RE = re.compile(r"[，。；：、,.!?！？;:\n]+")
+
+
+def _conflict_text(record):
+    """冲突检测用正文：text/title/goal + 审查与未决条目；
+    不含 category/outcome/artifacts 路径，避免无关重叠噪声。"""
+    fields = [record.get("text"), record.get("title"), record.get("goal")]
+    fields += [str(x) for x in (record.get("reviewFindings") or [])]
+    fields += [str(x) for x in (record.get("openIssues") or [])]
+    return " ".join(str(f) for f in fields if f)
+
+
+def _markers_in(text, markers):
+    """文本中出现的极性标记；拉丁标记按词边界匹配，中文按子串。"""
+    lowered = str(text or "").lower()
+    found = []
+    for marker in markers:
+        if _LATIN_RE.fullmatch(marker.replace(" ", "")) and marker.isascii():
+            if re.search(r"\b" + re.escape(marker) + r"\b", lowered):
+                found.append(marker)
+        elif marker in lowered:
+            found.append(marker)
+    return found
+
+
+def _polarity(text, shared_tokens):
+    """只看与对方共享关键词的子句的极性，避免无关子句的标记误报。
+
+    子句内同时有否定与肯定标记时否定优先（如「禁止使用」是反对，
+    不是「使用」的肯定）。返回 "negative"/"positive"/"mixed"/"neutral"
+    及命中的标记列表。
+    """
+    polarities, markers = set(), []
+    for clause in _CLAUSE_SPLIT_RE.split(str(text or "")):
+        if not clause.strip():
+            continue
+        if shared_tokens and not (_tokens(clause) & shared_tokens):
+            continue
+        neg = _markers_in(clause, _NEGATIVE_MARKERS)
+        pos = _markers_in(clause, _POSITIVE_MARKERS)
+        if neg:
+            polarities.add("negative")
+            markers.extend(neg)
+        elif pos:
+            polarities.add("positive")
+            markers.extend(pos)
+    if len(polarities) > 1:
+        return "mixed", markers
+    return (polarities.pop() if polarities else "neutral"), markers
+
+
+def _token_weight(tokens):
+    return sum(2 if _LATIN_RE.fullmatch(t) else 1 for t in tokens)
+
+
+def _conflicts_against(record, project_records):
+    """record 与 verified 项目记忆逐条比对，返回冲突列表（score 降序）。
+
+    score = 共享关键词权重 / 两边较小一边的关键词总权重（拉丁词权重 2、
+    中文二元组权重 1，同 _relevance）。判定：
+    - 极性相反（一方否定/否决、另一方应该/使用等）且 score>=0.15
+      且共享权重>=3 或共享拉丁词 -> 冲突；
+    - 一方否定、另一方中性且 score>=0.5（或 score>=0.3 且共享拉丁词、
+      共享权重>=4，如「禁止使用现行技术栈」）-> 冲突（疑似重提已否决事项
+      或否定现行已核实事实）。
+    同极性（都反对/都赞成）或低重叠不报。
+    """
+    if not isinstance(record, dict):
+        raise ValueError("check_conflicts 的 record 必须是 dict")
+    cand_text = _conflict_text(record)
+    cand_tokens = _tokens(cand_text)
+    if not cand_tokens:
+        return []
+    conflicts = []
+    for verified in project_records:
+        if verified.get("status") != "verified":
+            continue
+        if verified.get("id") and verified.get("id") == record.get("id"):
+            continue
+        ver_text = _conflict_text(verified)
+        ver_tokens = _tokens(ver_text)
+        shared = cand_tokens & ver_tokens
+        if not shared:
+            continue
+        shared_weight = _token_weight(shared)
+        denom = min(_token_weight(cand_tokens), _token_weight(ver_tokens))
+        score = shared_weight / denom if denom else 0.0
+        cand_pol, cand_markers = _polarity(cand_text, shared)
+        ver_pol, ver_markers = _polarity(ver_text, shared)
+        shared_latin = any(_LATIN_RE.fullmatch(t) for t in shared)
+        reason = None
+        if {cand_pol, ver_pol} == {"negative", "positive"} \
+                and score >= 0.15 and (shared_weight >= 3 or shared_latin):
+            reason = (
+                f"极性相反：候选含「{'、'.join(cand_markers)}」，"
+                f"已核实记忆含「{'、'.join(ver_markers)}」，"
+                f"共享关键词 {'、'.join(sorted(shared)[:8])}")
+        elif "negative" in (cand_pol, ver_pol) \
+                and "neutral" in (cand_pol, ver_pol) \
+                and (score >= 0.5
+                     or (score >= 0.3 and shared_latin and shared_weight >= 4)):
+            neg_markers = cand_markers if cand_pol == "negative" else ver_markers
+            reason = (
+                f"含否定标记「{'、'.join(neg_markers)}」且与已核实记忆高度重叠"
+                f"（疑似重提已否决事项或否定现行事实），"
+                f"共享关键词 {'、'.join(sorted(shared)[:8])}")
+        if reason:
+            conflicts.append({
+                "id": verified.get("id", ""),
+                "text": _record_text(verified),
+                "score": round(score, 3),
+                "reason": reason,
+            })
+    conflicts.sort(key=lambda c: (-c["score"], str(c["id"])))
+    return conflicts
+
+
+def check_conflicts(root, record):
+    """candidate 与现有 verified 项目记忆的冲突列表 [{id,text,score,reason}]。
+
+    root 为记忆目录（同 memory_root_for 的返回值）；项目记忆缺失时
+    先 ensure 种子再比对。无冲突返回 []。
+    """
+    return _conflicts_against(record, ensure_project_memory(root))
+
+
+def load_audit(root):
+    """读 audit.jsonl 全部审计行（dict 列表）；文件缺失返回 []，
+    损坏行抛 ValueError（不静默吞掉审计记录）。"""
+    path = Path(root) / AUDIT_FILE
+    if not path.is_file():
+        return []
+    entries = []
+    for lineno, line in enumerate(
+            path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError as err:
+            raise ValueError(f"审计文件损坏：{path} 第 {lineno} 行：{err}") from err
+        if isinstance(entry, dict):
+            entries.append(entry)
+    return entries
+
+
+def _append_audit(root, entry):
+    """向 audit.jsonl 原子追加一行：O_APPEND 单次 write + fsync。"""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(root / AUDIT_FILE, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644)
+    try:
+        os.write(fd, line)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return entry
+
+
+def _audit_entry(action, actor, record_id, supersedes, result, **extra):
+    entry = {
+        "auditId": uuid.uuid4().hex,
+        "timestamp": _now_iso(),
+        "actor": actor,
+        "action": action,
+        "recordId": record_id,
+        "supersedes": supersedes,
+        "result": result,
+    }
+    entry.update(extra)
+    return entry
+
+
+def review_candidate(root, record_id, action, actor="boss", supersedes=None,
+                     reject_reason=None):
+    """审核一条 candidate 任务记忆，返回审核后的记录 dict。
+
+    action="approve"：candidate 转 verified 并移入 project_memory.json，
+    保留来源/创建者/时间/关联文件等全部原字段，补 text/category/priority
+    （缺失时），status="verified"，记 reviewedBy/reviewedAt，kind 保留，
+    confidence 提升到至少 0.9（上限 0.95，原值更高则不变）并记
+    previousConfidence 与 confidenceNote 说明。
+    supersedes=<旧 verified 条目 id>（仅 approve）：旧条目标 deprecated、
+    链 supersededBy=<本条目 id> 并记 deprecatedAt；新条目记 supersedes。
+    action="reject"：条目留在 task_memory.json，status="deprecated"，
+    记 reviewedBy/reviewedAt；reject_reason 非空时记 rejectReason。
+
+    每次审核向 audit.jsonl 追加一行（时间/actor/action/recordId/
+    supersedes/结果，另含审核前快照 previous 供 undo_review 回滚）。
+    id 不存在、不是 candidate、action 非法、supersedes 不存在/非
+    verified/与 reject 同用时抛 ValueError，且不改任何文件。
+    """
+    root = Path(root)
+    actor = str(actor or "boss").strip() or "boss"
+    if action not in ("approve", "reject"):
+        raise ValueError(f"未知审核动作：{action!r}（应为 approve 或 reject）")
+    if supersedes and action != "approve":
+        raise ValueError("supersedes 只能与 approve 同用")
+
+    project = ensure_project_memory(root)
+    task = load_task_memories(root)
+    index = next((i for i, r in enumerate(task) if r.get("id") == record_id),
+                 None)
+    if index is None:
+        if any(r.get("id") == record_id for r in project):
+            raise ValueError(f"条目 {record_id} 已在项目记忆中，不是待审核 candidate")
+        raise ValueError(f"找不到待审核条目：{record_id}")
+    candidate = task[index]
+    if candidate.get("status") != "candidate":
+        raise ValueError(
+            f"条目 {record_id} 状态为 {candidate.get('status')!r}，不是 candidate，"
+            "不能重复审核")
+
+    now = _now_iso()
+    if action == "reject":
+        rejected = dict(candidate)
+        rejected["status"] = "deprecated"
+        rejected["reviewedBy"] = actor
+        rejected["reviewedAt"] = now
+        reason = str(reject_reason or "").strip()
+        if reason:
+            rejected["rejectReason"] = reason
+        task[index] = rejected
+        _atomic_write_json(root / TASK_FILE, task)
+        _append_audit(root, _audit_entry(
+            "reject", actor, record_id, None, "deprecated",
+            rejectReason=reason or None, previous=dict(candidate)))
+        return dict(rejected)
+
+    # approve
+    if any(r.get("id") == record_id for r in project):
+        raise ValueError(f"项目记忆中已存在 id={record_id} 的条目，不能重复入库")
+    superseded_previous = None
+    if supersedes:
+        if supersedes == record_id:
+            raise ValueError("supersedes 不能指向条目自身")
+        old_index = next((i for i, r in enumerate(project)
+                          if r.get("id") == supersedes), None)
+        if old_index is None:
+            raise ValueError(f"supersedes 指向的条目不存在：{supersedes}")
+        old = project[old_index]
+        if old.get("status") != "verified":
+            raise ValueError(
+                f"supersedes 指向的条目 {supersedes} 状态为 "
+                f"{old.get('status')!r}，不是 verified")
+        superseded_previous = dict(old)
+        deprecated_old = dict(old)
+        deprecated_old["status"] = "deprecated"
+        deprecated_old["supersededBy"] = record_id
+        deprecated_old["deprecatedAt"] = now
+        project[old_index] = deprecated_old
+
+    approved = dict(candidate)
+    approved["status"] = "verified"
+    approved["reviewedBy"] = actor
+    approved["reviewedAt"] = now
+    approved.pop("rejectReason", None)
+    approved.pop("supersededBy", None)
+    if not approved.get("text"):
+        approved["text"] = _record_text(candidate)
+    if not approved.get("category"):
+        approved["category"] = "task"
+    if not isinstance(approved.get("priority"), (int, float)):
+        approved["priority"] = 50
+    if not approved.get("kind"):
+        approved["kind"] = "inference"
+    old_conf = _num(candidate.get("confidence"), 0.6)
+    new_conf = round(min(0.95, max(old_conf, 0.9)), 2)
+    approved["confidence"] = new_conf
+    approved["previousConfidence"] = old_conf
+    approved["confidenceNote"] = (
+        f"审核通过（{actor}）：confidence {old_conf:.2f} → {new_conf:.2f}")
+    if supersedes:
+        approved["supersedes"] = supersedes
+
+    project.append(approved)
+    del task[index]
+    _atomic_write_json(root / PROJECT_FILE, project)
+    _atomic_write_json(root / TASK_FILE, task)
+    _append_audit(root, _audit_entry(
+        "approve", actor, record_id, supersedes, "verified",
+        previous=dict(candidate), supersededPrevious=superseded_previous))
+    return dict(approved)
+
+
+def undo_review(root, record_id, actor="boss"):
+    """撤销 record_id 最近一次未撤销的审核，恢复为 candidate 并返回该记录。
+
+    approve 的撤销：从项目记忆移除、按审计快照原样恢复回 task candidate；
+    若当时 supersedes 了旧条目，旧条目一并恢复 verified 原样。
+    reject 的撤销：task 中 deprecated 条目恢复 candidate 原样。
+    撤销本身也写 audit.jsonl 一行（action="undo"，undoes=<原 auditId>）。
+    无可撤销审核、当前状态与审计记录对不上时抛 ValueError，不假装成功。
+    """
+    root = Path(root)
+    actor = str(actor or "boss").strip() or "boss"
+    entries = load_audit(root)
+    undone = {e.get("undoes") for e in entries if e.get("action") == "undo"}
+    target = None
+    for entry in reversed(entries):
+        if entry.get("recordId") == record_id \
+                and entry.get("action") in ("approve", "reject") \
+                and entry.get("auditId") not in undone:
+            target = entry
+            break
+    if target is None:
+        raise ValueError(f"没有可撤销的审核：{record_id}")
+    previous = target.get("previous")
+    if not isinstance(previous, dict):
+        raise ValueError(
+            f"条目 {record_id} 的审核审计缺少审核前快照，无法安全撤销")
+
+    project = load_project_memory(root)
+    task = load_task_memories(root)
+    supersedes = target.get("supersedes")
+
+    if target["action"] == "reject":
+        index = next((i for i, r in enumerate(task)
+                      if r.get("id") == record_id), None)
+        if index is None or task[index].get("status") != "deprecated":
+            raise ValueError(
+                f"条目 {record_id} 当前不在 task 记忆的 deprecated 状态，"
+                "与审计记录对不上，拒绝撤销")
+        task[index] = dict(previous)
+        _atomic_write_json(root / TASK_FILE, task)
+    else:  # approve
+        index = next((i for i, r in enumerate(project)
+                      if r.get("id") == record_id), None)
+        if index is None or project[index].get("status") != "verified":
+            raise ValueError(
+                f"条目 {record_id} 当前不在项目记忆的 verified 状态，"
+                "与审计记录对不上，拒绝撤销")
+        if any(r.get("id") == record_id for r in task):
+            raise ValueError(
+                f"task 记忆中已存在 id={record_id} 的条目，拒绝撤销以免覆盖")
+        if supersedes:
+            old_index = next((i for i, r in enumerate(project)
+                              if r.get("id") == supersedes), None)
+            old_previous = target.get("supersededPrevious")
+            if old_index is None or not isinstance(old_previous, dict) \
+                    or project[old_index].get("status") != "deprecated" \
+                    or project[old_index].get("supersededBy") != record_id:
+                raise ValueError(
+                    f"被取代的旧条目 {supersedes} 当前状态与审计记录对不上，"
+                    "拒绝撤销")
+            project[old_index] = dict(old_previous)
+        del project[index]
+        task.append(dict(previous))
+        _atomic_write_json(root / PROJECT_FILE, project)
+        _atomic_write_json(root / TASK_FILE, task)
+
+    _append_audit(root, _audit_entry(
+        "undo", actor, record_id, supersedes, "candidate",
+        undoes=target.get("auditId"), undoneAction=target["action"]))
+    return dict(previous)
