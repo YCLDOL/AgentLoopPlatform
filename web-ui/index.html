@@ -693,7 +693,7 @@ async function refreshSettingsInPlace(){
   if(cnt){ cnt.textContent = n; cnt.style.display = n ? "" : "none"; }
   const main = $("setMain");
   const keep = main ? main.scrollTop : 0;
-  renderSetCat();
+  await renderSetCat(keep);
   if(main) main.scrollTop = keep;
 }
 async function taskAction(kind, id){
@@ -941,14 +941,21 @@ function capturePending(){
     reviewMaxRounds: parseInt($("setReviewRounds").value) || 0};
 }
 function setCategory(id){ capturePending(); setCat = id; renderSetCat(); }
-function renderSetCat(){
+function renderSetCat(keepScroll){
   document.querySelectorAll(".set-item").forEach(b=>
     b.classList.toggle("on", b.dataset.cat === setCat));
   const main = $("setMain");
   if(!main || !setCache) return;
-  main.scrollTop = 0;
-  ({general:renderSetGeneral, employees:renderSetEmployees, memory:renderSetMemory, mcp:renderSetMcp,
-    archived:renderSetArchived, data:renderSetData, onboarding:renderSetOnboarding, about:renderSetAbout}[setCat])(main);
+  /* keepScroll 有值=原地刷新：重渲染会先把内容换成短占位，scrollHeight 变小
+     浏览器把 scrollTop 钳到 0，异步填回后必须再恢复，否则滑到底自动回跳顶部 */
+  main.scrollTop = keepScroll || 0;
+  const r = ({general:renderSetGeneral, employees:renderSetEmployees, memory:renderSetMemory, mcp:renderSetMcp,
+    archived:renderSetArchived, data:renderSetData, onboarding:renderSetOnboarding, about:renderSetAbout}[setCat])(main, keepScroll);
+  if(keepScroll) main.scrollTop = keepScroll;
+  return r;
+}
+function restoreSetScroll(main, keepScroll){
+  if(main && keepScroll) main.scrollTop = keepScroll;
 }
 function renderSetGeneral(main){
   const st = setCache.cfg.settings || {};
@@ -1008,7 +1015,15 @@ function renderEmpList(){
       <span class="dim">${hh ? (hh.ok ? "✓ 健康" : "✗ " + esc(hh.detail||"")) : "检查中…"}</span></div>`;
   }).join("");
 }
-async function renderSetEmployees(main){
+let lastQuotaHtml = null;
+async function renderSetEmployees(main, keepScroll){
+  if($("empList") && $("quotaList")){
+    /* 原地刷新：结构已在，只更新员工/额度列表，不重建容器、不塌缩高度 */
+    renderEmpList();
+    if(lastQuotaHtml !== null) $("quotaList").innerHTML = lastQuotaHtml;
+    restoreSetScroll(main, keepScroll);
+    return;
+  }
   main.innerHTML = `<h3>员工与额度</h3><div class="sub2">健康与就绪检查后台刷新中，结果会推送更新</div>
     <div id="empList"><div class="sub2">读取中…</div></div>
     <div class="row2" style="border:none;padding-bottom:2px"><span class="grow"><b>额度</b><br>
@@ -1020,6 +1035,7 @@ async function renderSetEmployees(main){
     api.employee_readiness ? await api.employee_readiness() : null];
   if(setCat !== "employees" || !$("empList")) return;
   lastHealth = health;
+  restoreSetScroll(main, keepScroll);
   if(readiness) lastReadiness = readiness;
   renderEmpList();
   let h = "";
@@ -1033,7 +1049,9 @@ async function renderSetEmployees(main){
         <b>${pct}%</b><span class="dim">${b.resetTime ? "恢复 " + esc(b.resetTime) : ""}</span></div>`;
     }
   }
-  $("quotaList").innerHTML = h || '<div class="sub2">暂无额度数据</div>';
+  lastQuotaHtml = h || '<div class="sub2">暂无额度数据</div>';
+  $("quotaList").innerHTML = lastQuotaHtml;
+  restoreSetScroll(main, keepScroll);
 }
 const MEM_STATUS = {active:["green","已确认"], confirmed:["green","已确认"],
   verified:["green","已验证"],
@@ -1083,7 +1101,7 @@ async function memUndo(id){
   toast(r.ok ? "已撤销审核，恢复为候选" : (r.error || "撤销失败"), !r.ok);
   if(r.ok) renderSetCat();
 }
-async function renderSetMemory(main){
+async function renderSetMemory(main, keepScroll){
   main.innerHTML = `<h3>团队记忆</h3>
     <div class="sub2">项目记忆全队共享、新任务自动注入；任务经验是候选，确认后才升为项目记忆，拒绝标弃用保留历史。</div>
     <div id="memBody"><div class="sub2">读取中…</div></div>`;
@@ -1134,8 +1152,9 @@ async function renderSetMemory(main){
         ${memSourceLine(t)}</span></div>`).join("");
   }
   $("memBody").innerHTML = h;
+  restoreSetScroll(main, keepScroll);
 }
-async function renderSetOnboarding(main){
+async function renderSetOnboarding(main, keepScroll){
   main.innerHTML = `<h3>新手引导</h3>
     <div class="sub2">装员工、登录、检测、跑示例，四步走完就能正式派活。</div>
     <div id="obBody"><div class="sub2">读取中…</div></div>`;
@@ -1168,6 +1187,7 @@ async function renderSetOnboarding(main){
     ${g.verify ? `<br><span class="dim">验证：${esc(g.verify)}</span>` : ""}
     ${g.notes ? `<br><span class="dim">${esc(g.notes)}</span>` : ""}</span></div>`).join("");
   $("obBody").innerHTML = h;
+  restoreSetScroll(main, keepScroll);
 }
 async function runSample(mode){
   if(mode === "real"){
@@ -1393,9 +1413,16 @@ window.__bridgeEvent = (ev) => {
   if(ev.type === "sample_done"){
     const r = ev.result || {};
     toast(r.ok ? "Mock 示例已跑通，新手引导完成一步" : ("Mock 示例没跑通：" + (r.error || "")), !r.ok);
-    refresh(); if(setCat === "onboarding") renderSetCat();
+    refresh(); if(setCat === "onboarding") renderSetCat($("setMain") ? $("setMain").scrollTop : 0);
   }
-  if(ev.type === "memory_changed" && setCat === "memory") renderSetCat();
+  if(ev.type === "memory_changed" && setCat === "memory")
+    renderSetCat($("setMain") ? $("setMain").scrollTop : 0);
+  if(ev.type === "health"){
+    lastHealth = {ok:true, results:ev.results || []};
+    if(setCat === "employees") renderEmpList();
+    return; /* 健康推送只更新员工列表，不整页重渲染 */
+  }
+  if(ev.type === "quota") return; /* 额度已由页面读取渲染，推送不重绘 */
   if(ev.type === "readiness"){
     lastReadiness = {ok:!ev.error, pending:false, results:ev.results || [], error:ev.error};
     if(setCat === "employees") renderEmpList();
