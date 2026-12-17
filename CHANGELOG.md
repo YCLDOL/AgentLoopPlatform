@@ -1,5 +1,12 @@
 # Changelog
 
+## v3.5
+### 桌面 Mock E2E + 执行者替补
+- **执行者替补**：执行工位替补队列真正生效——执行者额度耗尽/登录过期（executor 报告 status=failed 且命中登录/额度错误）、派活后挂死（有 dispatched 无 reported 且监工超时）、或开跑前主执行者不合格（停用/API/manual/不存在）时，自动换替补队列中首个合格员工（已启用 CLI、具备执行能力，只用现有员工互替）以同一位监工重跑；每位执行者只试一次。验收 FAIL（监工/Reviewer）绝不换人；执行者故障明确时不误换监工。换人写 status swaps + executor_swapped 事件 + 审计，任务详情可见；新执行者与监工/Reviewer 同人时标注独立性警告。无合格替补转 BLOCKED（executor_unavailable）等老板决策（Needs You 可换执行员工恢复），不假装完成
+- **监工提示词**：执行者因登录/额度/超时失败时要求报告写 status=failed 并带原始错误，不要顶替执行、不要把员工故障写成验收 FAIL，平台据此换替补
+- **桌面 Mock E2E**：新增 `e2e_desktop_mock.py`——真窗口模式（本地桌面跑）启动 pywebview 窗口加载前端，经 JS 调 bridge 建任务、Mock 员工执行产出、Reviewer PASS、校验 UI 收到推送且 DOM 显示完成，再以新进程重启应用校验状态/事件一致；`--headless-bridge` 模式不起窗口走同一链路（CI 可跑，不验证 JS/WebView 本身）。隔离临时目录+Mock 员工，不碰真实配置、不耗额度；无 GUI/无 pywebview 时明确 SKIP（退出码 2）不假绿。CI 跑 headless 链路（AGENT_LOOP_E2E_SKIP_DESKTOP=1）
+- 测试十一组全过：test_engine 196 + test_memory_v29 76 + test_memory_v30 53 + test_onboarding_v30 41 + test_bridge_v301 25 + test_employee_v31 62 + test_performance_v33 29 + test_v331 100（Windows 98）+ test_intensity_v34 78 + test_executor_fallback_v35 40 + test_e2e_v35 29，共 729 项（Windows 727），CI 一并跑
+
 ## v3.4
 ### 任务强度分级记录（只记录与推荐，不自动派活）
 - **分级结构**：建任务即记录 `intensity`——等级 L1–L4、理由、五维分数（推理/执行/验收/风险/不确定性，各 1–5）、推荐员工与实际派发（监工/执行/审查）、不一致理由、来源（手动/规则粗算）；分数只作分类依据，不假装统计意义

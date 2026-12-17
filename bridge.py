@@ -42,7 +42,7 @@ try:
 except Exception:  # noqa: BLE001
     onboarding = None
 
-VERSION = "v3.4"
+VERSION = "v3.5"
 QUOTA_TTL = 60  # 秒；过期才后台刷新，状态栏先显旧值
 
 _GLYPH = {"spinner": "◐", "question": "?", "check": "✓", "dot": "●"}
@@ -788,6 +788,20 @@ class Bridge:
                     or self._role_employee(cfg, "supervisor")),
                 "time": _fmt_time(s.get("updatedAt")),
                 "text": str(s["report"])[:4000]})
+        # v3.5: 自动换人记录（监工/执行/审查替补）在详情可见
+        for sw in s.get("swaps") or []:
+            if not isinstance(sw, dict):
+                continue
+            role_name = {"supervisor": "监工", "executor": "执行",
+                         "reviewer": "审查"}.get(sw.get("role"), sw.get("role") or "")
+            text = (f"自动换人：{role_name} "
+                    f"{self._employee_name(cfg, sw.get('from'))} -> "
+                    f"{self._employee_name(cfg, sw.get('to'))}"
+                    f"（{sw.get('reason') or ''}）")
+            if sw.get("independenceWarning"):
+                text += "\n警告：" + str(sw["independenceWarning"])
+            msgs.append({"from": "supervisor", "who": "系统",
+                         "time": _fmt_time(sw.get("at")), "text": text})
         if st == "failed" and s.get("failureReason"):
             msgs.append({"from": "supervisor", "who": "系统",
                          "time": _fmt_time(s.get("updatedAt")),

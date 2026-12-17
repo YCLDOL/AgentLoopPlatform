@@ -2406,6 +2406,125 @@ def _role_type_problem(role, employee):
     return None
 
 
+# ---------- v3.5 切片1：执行者替补 ----------
+# 执行者由监工在运行中派活（命令写进监工提示词），平台不直接调用，
+# 此前 executor 固定取 roles.executor.employeeId、fallback 队列未用：
+# 执行者登录过期/额度耗尽时监工只能报 FAIL 或自己顶替。v3.5 起
+# run_task 按候选队列自动换执行者重跑监工 attempt；故障证据只认
+# executor/dispatch-*.json 与 report-*.json 入账后的事件（见
+# _executor_fault_from_events），验收 FAIL 本身绝不触发换人。
+
+def _executor_candidate_ids(cfg):
+    """执行者候选队列：[roles.executor.employeeId] + fallback，去重保序。"""
+    role = ((cfg or {}).get("roles") or {}).get("executor") or {}
+    ids = []
+    for cid in [role.get("employeeId")] + list(role.get("fallback") or []):
+        if cid and cid not in ids:
+            ids.append(cid)
+    return ids
+
+
+def _executor_qualification_problem(cfg, employee_id):
+    """执行者候选是否合格上岗，不合格返回原因字符串，合格返回 None。
+
+    合格 = 员工存在、enabled 不是 False、CLI 型且具备 can_execute
+    （经 _role_type_problem / make_adapter capabilities 校验，
+    API/manual/未知类型一律不合格），且配了派活 command（监工要
+    照命令派活，空命令等于没法派）。
+    """
+    emp = get_employee(cfg, employee_id)
+    if emp is None:
+        return f"员工 {employee_id} 不存在"
+    if emp.get("enabled") is False:
+        return f"员工 {employee_id} 已停用（enabled=false），停用员工不上岗"
+    problem = _role_type_problem("executor", emp)
+    if problem:
+        return problem
+    if not str(emp.get("command") or "").strip():
+        return f"CLI 员工 {employee_id} 未配置 command，监工无从派活"
+    return None
+
+
+def _next_qualified_executor(cfg, candidate_ids, start_index=0, log=None):
+    """从 start_index 起找首个合格执行者，返回 (index, employee)。
+
+    不合格候选（不存在/停用/API/manual 等）逐个 log 跳过；队列
+    耗尽返回 (None, None)，调用方转 BLOCKED，不循环重试。
+    """
+    for idx in range(start_index, len(candidate_ids)):
+        cid = candidate_ids[idx]
+        problem = _executor_qualification_problem(cfg, cid)
+        if problem:
+            if log:
+                log(f"[executor] 跳过不合格执行者候选 {cid}: {problem}")
+            continue
+        return idx, get_employee(cfg, cid)
+    return None, None
+
+
+def _executor_independence_warning(cfg, executor_id, supervisor_id=None):
+    """新执行者与监工/Reviewer 同人兼岗时返回警告文案，否则 None。
+
+    与 swap_role 的 warnings 同口径（不拒绝、只明示）：监工取本次
+    实际在跑的员工（可能是替补），Reviewer 取工位主员工。
+    """
+    roles = (cfg or {}).get("roles") or {}
+    sup_id = supervisor_id or (roles.get("supervisor") or {}).get("employeeId")
+    rev_id = (roles.get("reviewer") or {}).get("employeeId")
+    others = []
+    if executor_id and executor_id == sup_id:
+        others.append("supervisor")
+    if executor_id and executor_id == rev_id:
+        others.append("reviewer")
+    if not others:
+        return None
+    return (f"员工 {executor_id} 同时担任 executor 与 "
+            f"{'、'.join(others)}（兼岗）：额度/登录问题会同时影响"
+            "这些工位，且派活与执行/审查同人时独立性打折")
+
+
+def _executor_fault_from_events(events, attempt_id, timed_out=False):
+    """从本 attempt 入账的 executor 事件判定执行者员工故障。
+
+    返回 {kind, reason, summary} 或 None。只认两类明确证据
+    （external_unavailable 类）：
+    (a) executor_reported status=failed 且 summary 命中
+        is_auth_quota_error（登录/额度/会员类）；
+    (b) 有 executor_dispatched、无 executor_reported 且监工
+        attempt timedOut（执行者疑似挂死，监工等到超时）。
+    验收 FAIL、report failed 但 summary 是产物质量问题等一律
+    返回 None，不换执行者。
+    """
+    dispatched = []
+    reported = []
+    for ev in events or []:
+        if not isinstance(ev, dict):
+            continue
+        data = ev.get("data") or {}
+        ev_att = data.get("attemptId") or ev.get("attempt_id")
+        if str(ev_att) != str(attempt_id):
+            continue
+        if ev.get("type") == "executor_dispatched":
+            dispatched.append(data)
+        elif ev.get("type") == "executor_reported":
+            reported.append(data)
+    for data in reported:
+        summary = str(data.get("summary") or "")
+        if data.get("status") == "failed" and is_auth_quota_error(summary):
+            return {
+                "kind": "auth_quota",
+                "reason": "执行者疑似登录/额度问题",
+                "summary": summary.strip()[:500],
+            }
+    if timed_out and dispatched and not reported:
+        return {
+            "kind": "timeout_no_report",
+            "reason": "执行者派活后无报告且监工超时（疑似挂死）",
+            "summary": "",
+        }
+    return None
+
+
 def _audit_payload(action, detail):
     return {"action": action, "detail": detail}
 
@@ -5729,6 +5848,7 @@ def build_supervisor_prompt(
         f"- Report file path: executor/report-{att_id}-<seq>.json",
         "  Fields: schema (1), type (\"executor_reported\"), attemptId, seq (int >= 1), status (\"done\" or \"failed\"), summary, claimedArtifacts ([{path, description}]), reportedAt (ISO-8601 UTC).",
         f"  Example: {report_example}",
+        "- If the executor command itself fails because of login/auth, quota/rate-limit, membership expiry, or timeout, still write the report JSON with status \"failed\" and put the ORIGINAL error text in summary; do NOT do the executor's work yourself as a substitute, and do NOT report an employee login/quota failure as an acceptance FAIL - the platform will swap in a fallback executor based on that report.",
         "- Only write these JSON files inside executor/. Do NOT edit status.json or events.jsonl.",
         "",
         f"Task directory: {task_dir_path}",
@@ -6753,6 +6873,15 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
     监工员工出现登录/额度类错误、超时或未启用时，自动切到替补队列下一位
     重试，并把换人记录写进 status.json + log.txt。验收 FAIL 是任务结论，
     不触发换人。
+
+    v3.5: 执行者同样有替补。开跑前执行者不合格（停用/API/manual/
+    不存在）直接选首个合格替补；运行中 executor report 明确报
+    登录/额度故障、或派活后无报告且监工超时，换下一合格执行者
+    以新 attempt 重跑监工（每位执行者只试一次）。无合格替补且
+    故障明确时转 BLOCKED（blockCause=executor_unavailable），
+    不假装完成、不静默 failed。验收 FAIL（无执行者故障证据）与
+    Reviewer FAIL 绝不换执行者；执行者故障证据明确时优先于
+    监工换人判定，不误换监工。
     """
     d = task_dir(cfg, task_id, config_path)
     _stop_key = _task_key(d)
@@ -7067,9 +7196,107 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                 log(f"[{_now_iso()}] 检测到高风险信号（{len(risk['hits'])} 项），进入 waiting_approval，等待审批")
                 return status
 
-        executor = get_employee(cfg, (cfg["roles"].get("executor") or {}).get("employeeId"))
+        # v3.5: 执行者候选队列（主员工 + fallback，去重）与换人/
+        # 阻塞收尾。开跑前主执行者不合格（停用/API/manual/不存在）
+        # 直接选首个合格替补并记 swap；一个合格的都没有则转
+        # BLOCKED 等老板决策，不再抛错或硬跑不合格员工。
+        def _record_executor_swap(from_id, to_emp, reason,
+                                  attempt_id=None, supervisor_id=None):
+            warning = _executor_independence_warning(
+                cfg, to_emp["id"], supervisor_id=supervisor_id)
+            swap = {
+                "at": _now_iso(), "role": "executor",
+                "from": from_id, "to": to_emp["id"], "reason": reason,
+            }
+            if warning:
+                swap["independenceWarning"] = warning
+            if not isinstance(status.get("swaps"), list):
+                status["swaps"] = []
+            status["swaps"].append(swap)
+            status["executorEmployeeId"] = to_emp["id"]
+            save_status()
+            event_data = {"from": from_id, "to": to_emp["id"],
+                          "reason": reason}
+            if warning:
+                event_data["independenceWarning"] = warning
+            emit_event(d, "executor", "executor_swapped", event_data,
+                       attempt_id=attempt_id, task_id=task_id)
+            log(f"自动换人: 执行者 {from_id} -> {to_emp['id']}（{reason}）")
+            if warning:
+                log(f"[executor] 警告: {warning}")
+            return swap
+
+        def _finish_executor_blocked(reason, executor_id=None,
+                                     attempt_id=None, session_id=None,
+                                     summary=""):
+            """执行者故障明确且无合格替补：转 BLOCKED 等老板决策。
+
+            与 no_reviewer 等 blocked 路径同收尾：状态转换 + 事件 +
+            检查点/上下文（有 attempt 时）+ 审计，不假装完成、不
+            静默 failed。needs_you_items 按
+            blockCause=executor_unavailable 生成决策项。
+            """
+            stop_heartbeat()
+            failure_reason = reason + (f"：{summary}" if summary else "")
+            fields = {
+                "blockCause": "executor_unavailable",
+                "failureKind": "external_unavailable",
+                "failureReason": failure_reason,
+                "executorEmployeeId": executor_id,
+            }
+            if normalize_status(status.get("status")) == "blocked":
+                def _mark_exec_blocked(fresh):
+                    fresh.update(fields)
+                    return fresh
+                with status_lock:
+                    _written = update_status(d, _mark_exec_blocked)
+                    status.clear()
+                    status.update(_written)
+            else:
+                _transition(
+                    "blocked", "task_blocked", "system",
+                    detail=f"executor unavailable: {reason}",
+                    extra_fields=fields)
+            emit_event(d, "executor", "executor_blocked",
+                       {"attemptId": attempt_id, "executor": executor_id,
+                        "blockCause": "executor_unavailable",
+                        "failureKind": "external_unavailable",
+                        "reason": reason, "summary": summary},
+                       attempt_id=attempt_id, task_id=task_id)
+            emit_event(d, "system", "run_finished",
+                       {"verdict": "blocked",
+                        "blockCause": "executor_unavailable"},
+                       attempt_id=attempt_id, task_id=task_id)
+            if attempt_id:
+                write_attempt_checkpoint(
+                    d, attempt_id, status=status, stage="terminal",
+                    session_id=session_id, task_id=task_id)
+                write_attempt_context(
+                    d, attempt_id, status=status,
+                    failure_reason=failure_reason, task_id=task_id)
+            write_task_audit(
+                d, status, risk_level=risk_level,
+                approval_gate=approval_gate,
+                attempt_id=attempt_id, task_id=task_id)
+            log(f"结果: BLOCKED（执行者不可用且无合格替补） {failure_reason}")
+            return status
+
+        executor_ids = _executor_candidate_ids(cfg)
+        executor_index, executor = _next_qualified_executor(
+            cfg, executor_ids, 0, log=log)
         if executor is None:
-            raise ValueError("执行工位没有配置员工")
+            primary_id = executor_ids[0] if executor_ids else None
+            problem = (_executor_qualification_problem(cfg, primary_id)
+                       if primary_id else "执行工位没有配置员工")
+            return _finish_executor_blocked(
+                f"无合格执行者可用（{problem}），替补队列亦无合格候选",
+                executor_id=primary_id)
+        if executor_index > 0:
+            primary_id = executor_ids[0]
+            problem = _executor_qualification_problem(cfg, primary_id)
+            _record_executor_swap(
+                primary_id, executor,
+                f"执行者开跑前不合格（{problem}），自动替补")
         sup_role = cfg["roles"].get("supervisor") or {}
         candidates = []
         for cid in [sup_role.get("employeeId")] + list(sup_role.get("fallback") or []):
@@ -7117,8 +7344,9 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             )
             hb_thread.start()
         emit_event(d, "system", "run_started",
-                   {"executor": executor["id"], "candidates": candidates}, task_id=task_id)
-        log(f"[{_now_iso()}] 开始运行。执行员工={executor['id']}，监工候选={' -> '.join(candidates)}")
+                   {"executor": executor["id"], "candidates": candidates,
+                    "executorCandidates": executor_ids}, task_id=task_id)
+        log(f"[{_now_iso()}] 开始运行。执行员工={executor['id']}（候选={' -> '.join(executor_ids)}），监工候选={' -> '.join(candidates)}")
         if mcp_path:
             log(f"已写入 MCP 配置: {mcp_path.name}（{len(mcp_data['mcpServers'])} 个服务器）")
         check_unconfirmed_inbox_messages(d, task_id=task_id, log=log)
@@ -7131,10 +7359,17 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
         while True:
             sup_passed = False
             passed_attempt_id = None
-            for i, candidate_id in enumerate(candidates):
+            # 监工候选下标手动推进：执行者故障换人后以同一位监工
+            # 重跑新 attempt（不回退到已故障的监工候选），监工
+            # 自身故障才推进到下一位监工候选。
+            sup_index = 0
+            while sup_index < len(candidates):
+                i = sup_index
+                candidate_id = candidates[i]
                 sup = get_employee(cfg, candidate_id)
                 if sup is None:
                     log(f"监工候选 {candidate_id} 不存在，跳过")
+                    sup_index += 1
                     continue
                 attempt_id = f"attempt_{len(status.get('attempts') or []) + 1:03d}"
                 consumed_messages = consume_inbox_messages(
@@ -7196,7 +7431,9 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                     return _finish_stopped(attempt_id)
                 status["report"] = output.strip()[-4000:]
                 status["heartbeatAt"] = _now_iso()
-                ingest_executor_events(d, attempt_id=attempt_id, task_id=task_id, status=status, log=log)
+                executor_events = ingest_executor_events(
+                    d, attempt_id=attempt_id, task_id=task_id,
+                    status=status, log=log)
                 save_status()
                 emit_event(d, "supervisor", "attempt_finished",
                            {"supervisor": sup["id"], "executor": executor["id"],
@@ -7225,6 +7462,39 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                     sup_passed = True
                     passed_attempt_id = attempt_id
                     break
+
+                # v3.5: 执行者故障证据明确时优先于验收 FAIL 终态
+                # 与监工换人判定——员工登录/额度故障不是验收结论，
+                # 也不是监工的锅。换下一合格执行者以同一位监工
+                # 重跑新 attempt（prompt 用新执行者命令）；队列
+                # 耗尽/无合格替补转 BLOCKED。每位执行者只试一次
+                # （executor_index 单调推进）。PASS 已在上面 break：
+                # 执行者中途故障但已恢复并交付时不换人。
+                executor_fault = _executor_fault_from_events(
+                    executor_events, attempt_id,
+                    timed_out=r["timedOut"])
+                if executor_fault:
+                    next_index, next_executor = _next_qualified_executor(
+                        cfg, executor_ids, executor_index + 1, log=log)
+                    if next_executor is None:
+                        return _finish_executor_blocked(
+                            executor_fault["reason"]
+                            + "，且无合格替补执行者",
+                            executor_id=executor["id"],
+                            attempt_id=attempt_id,
+                            session_id=sup_session_id,
+                            summary=executor_fault["summary"])
+                    reason = executor_fault["reason"]
+                    if executor_fault["summary"]:
+                        reason += f"：{executor_fault['summary'][:200]}"
+                    _record_executor_swap(
+                        executor["id"], next_executor, reason,
+                        attempt_id=attempt_id, supervisor_id=sup["id"])
+                    executor_index, executor = next_index, next_executor
+                    last_error = executor_fault["summary"] or reason
+                    last_timed_out = bool(r["timedOut"])
+                    continue
+
                 if r["code"] == 0 and attempt["verdict"] == "fail":
                     stop_heartbeat()
                     _transition(
@@ -7265,6 +7535,7 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                     status["swaps"].append(swap)
                     save_status()
                     log(f"自动换人: 监工 {swap['from']} -> {swap['to']}（{swap['reason']}）")
+                    sup_index += 1
                     continue
                 break
 
@@ -8726,6 +8997,16 @@ def needs_you_items(tasks_dir):
                      {"id": "terminate", "label": "终止任务"}],
                     created_at, 2,
                 ))
+            elif cause == "executor_unavailable":
+                collected.append(_decision_item(
+                    tid, name, "executor_unavailable", st,
+                    "执行员工不可用，任务暂停推进",
+                    "执行员工登录/额度故障或不合格，且替补队列无合格执行者。换一位执行员工继续，或等登录/额度恢复、配好替补后再换人重跑。",
+                    "switch_employee",
+                    [{"id": "switch_employee", "label": "换执行员工"},
+                     {"id": "terminate", "label": "终止任务"}],
+                    created_at, 1,
+                ))
             else:
                 collected.append(_decision_item(
                     tid, name, "blocked", st,
@@ -8846,7 +9127,13 @@ def _decision_switch_employee(d, task_id, status, config, action_id):
         return {"ok": False,
                 "detail": "该阻塞是证据/配置快照完整性问题，换人无法解决，"
                           "请确认后以 retry:confirm 重新冻结/重建快照"}
-    role_name = "reviewer" if cause in ("review_max_rounds", "no_reviewer") else "supervisor"
+    if cause in ("review_max_rounds", "no_reviewer"):
+        role_name = "reviewer"
+    elif cause == "executor_unavailable":
+        # v3.5: 执行者不可用时换执行工位的人，不是监工。
+        role_name = "executor"
+    else:
+        role_name = "supervisor"
     role = cfg["roles"].get(role_name)
     if not isinstance(role, dict):
         return {"ok": False, "detail": f"未配置可用的 {role_name} 工位"}

@@ -73,6 +73,11 @@ jobs:
           if errorlevel 1 exit /b 1
           python -u test_v331.py >> test_output.log 2>&1
           python -u test_intensity_v34.py >> test_output.log 2>&1
+          if errorlevel 1 exit /b 1
+          python -u test_executor_fallback_v35.py >> test_output.log 2>&1
+          if errorlevel 1 exit /b 1
+          set AGENT_LOOP_E2E_SKIP_DESKTOP=1
+          python -u test_e2e_v35.py >> test_output.log 2>&1
           set EXITCODE=%ERRORLEVEL%
           type test_output.log
           exit /b %EXITCODE%
