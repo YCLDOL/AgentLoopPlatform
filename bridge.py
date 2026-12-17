@@ -37,7 +37,7 @@ try:
 except Exception:  # noqa: BLE001
     onboarding = None
 
-VERSION = "v3.0.1"
+VERSION = "v3.0.2"
 QUOTA_TTL = 60  # 秒；过期才后台刷新，状态栏先显旧值
 
 _GLYPH = {"spinner": "◐", "question": "?", "check": "✓", "dot": "●"}

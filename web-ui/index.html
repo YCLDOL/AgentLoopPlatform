@@ -171,7 +171,7 @@ body.dragging .splitter::after{left:2px;width:3px;border-radius:2px;background:v
 .panel .box{background:var(--card);border:1px solid var(--line);border-radius:20px;box-shadow:var(--shadow-lg);width:min(560px,92vw);max-height:84vh;overflow-y:auto;overflow-x:hidden;padding:22px 24px;animation:fade .2s}
 .panel h2{font-size:17px;margin-bottom:4px}.panel .sub2{color:var(--muted);font-size:12.5px;margin-bottom:16px}
 .panel .row2{display:flex;align-items:center;gap:10px;min-width:0;padding:10px 0;border-bottom:1px solid var(--line2);font-size:13px}
-.panel .row2 .grow{flex:1;min-width:0;overflow-wrap:anywhere}.panel .row2 .dim{color:var(--muted);font-size:12px}
+.panel .row2 .grow{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}.panel .row2>.dim{flex:0 1 38%;min-width:0;overflow-wrap:anywhere;text-align:right}.panel .row2 .dim{color:var(--muted);font-size:12px}
 .panel input[type=text],.panel input[type=number]{background:var(--card2);border:1px solid var(--line);border-radius:var(--r-ctl);color:var(--text);padding:7px 11px;font-size:13px;font-family:inherit;outline:none}
 .panel input:focus{border-color:var(--accent)}
 .panel .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}
@@ -236,7 +236,7 @@ body.panel-dragging *{user-select:none!important;-webkit-user-select:none!import
 .icon-btn.danger:hover{color:var(--red-text);background:rgba(255,59,48,.10)}
 .icon-btn svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .ready-row{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
-.ready-chip{font-size:12px;font-weight:600;border-radius:var(--r-pill);padding:3px 10px;background:var(--set-input);color:var(--set-sub);border:1px solid var(--line2)}
+.ready-chip{white-space:nowrap;font-size:12px;font-weight:600;border-radius:var(--r-pill);padding:3px 10px;background:var(--set-input);color:var(--set-sub);border:1px solid var(--line2)}
 .ready-chip.ok{background:rgba(52,199,89,.14);color:var(--green-text);border-color:transparent}
 .ready-chip.no{background:rgba(255,59,48,.10);color:var(--red-text);border-color:transparent}
 .ready-chip.na{opacity:.95}
@@ -1247,7 +1247,7 @@ function renderSetData(main){
     </div>`;
 }
 function renderSetAbout(main){
-  const ver = (setCache.state && setCache.state.version) || "v3.0.1";
+  const ver = (setCache.state && setCache.state.version) || "v3.0.2";
   main.innerHTML = `<h3>关于</h3><div class="sub2">AgentLoopPlatform ${esc(ver)}</div>
     <div class="row2"><span class="grow">以验收契约为核心、由真实 CLI 员工组成的自动化任务交付平台<br>
       <span class="dim">你当老板定目标，监工拆活派活，执行干活，审查按验收标准把关。</span></span></div>
