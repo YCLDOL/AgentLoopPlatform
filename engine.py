@@ -8083,3 +8083,573 @@ def apply_decision(task_dir, action_id, config=None):
         return {"ok": True, "detail": "已终止该任务"}
 
     return {"ok": False, "detail": f"未知决策动作: {action_raw}"}
+
+
+# ---------------------------------------------------------------------------
+# v3.3 绩效统计（只读聚合）
+# ---------------------------------------------------------------------------
+# 口径总览（前端按此形状渲染，字段名不要改）：
+# - calls（直接调用次数）= supervisor attempts 数 + reviewer
+#   review_started 数。executor 由监工在运行中调度、平台不直接调用，
+#   单列 participations（attempts 中作为 executor 出现的次数），不计入
+#   calls。额度只报调用次数，不估算/编造 token 或额度消耗。
+# - 终态 = TERMINAL_TASK_STATUSES（completed/failed/blocked/rejected/
+#   interrupted，与引擎既有定义一致；blocked/interrupted 表示本轮运行
+#   已结束、需人工处理或重试）。totals.other 为其余状态（idle/running/
+#   reviewing/paused/waiting_approval/未知状态，以及不单列的 rejected），
+#   故 completed+failed+blocked+interrupted+other = tasks。
+# - supervisor successRate = pass/(pass+fail)，verdict 缺失/异常计 other
+#   且不进分母；分母为 0 时为 None。
+# - 返工：review_finished 按 attempt_id 关联 attempt 的 supervisor/
+#   executor；reviewedAttempts 为被 review_finished 覆盖的次数（同一
+#   attempt 多轮审查多次计），rework 为其中 verdict=NEEDS_REVISION 的
+#   次数，reworkRate = rework/reviewedAttempts，分母为 0 时为 None。
+#   reviewer reworkRate = needsRevision/finished，分母为 0 时为 None。
+# - executor completedTasks/terminalTasks 按任务去重（参与证据见下），
+#   taskSuccessRate = completedTasks/terminalTasks，分母为 0 时为 None。
+# - 参与证据（byRisk 的 tasks/completed 与 executor 任务数）：attempts
+#   的 supervisor/executor、attempt_finished 的 supervisor/executor、
+#   review_started/review_finished 的 reviewer、status 的三个
+#   *EmployeeId（均在实际开跑/试跑时才写入，建任务时为 None）。swaps
+#   的 from/to 只用于发现历史员工与 reviewer 超时补记，不单独算参与
+#   （换上的人是否真跑以 attempt/事件为准）。
+# - reviewer 超时去重：失败/超时换人的 reviewer 没有 review_finished，
+#   只有 review_started + swaps 超时记录；个别路径 review_finished 也
+#   带 timedOut。同一任务同一 reviewer 取两来源计数较大者，避免同一
+#   次超时双记，又不漏只有一侧记录的超时。supervisor 超时只认
+#   attempts 的 timedOut（swaps 里的监工超时与 attempt 记录是同一
+#   次，不重复计）。
+# - 时长：attempt_finished/review_finished 的 durationMs；attempt 无
+#   可用事件时长时用 endedAt-startedAt 兜底（仅 supervisor）。同一
+#   attempt 多条 attempt_finished 只取第一条可用时长，避免重复采样。
+# - byRisk：audit.json 的 riskLevel 为 low/high 才分档，其余（含
+#   audit 缺失/损坏、riskLevel 缺失或其它值）归 unknown；attempts 为
+#   该员工在该档任务中的 supervisor attempts 数。
+# - 损坏/缺失：status.json 存在但不可解析或非 dict 的任务目录跳过并
+#   计 corruptSkipped；无 status.json 的目录不视为任务目录。已解析
+#   任务缺 events.jsonl/audit.json 分别计 missingEvents/missingAudit
+#   （文件存在但损坏不计 missing，相关指标按无数据处理）。
+# - 员工列表：cfg 员工全列（零数据也列）+ 历史出现但不在 cfg 的 id
+#   （inConfig=False，name=id，type/enabled 为 None）。排序：calls
+#   降序，其次 participations 降序，其次 id 升序。
+# - smallSample：calls+participations < 5，率与均值仅供参考。
+# 纯只读：不写任何文件，不修改 cfg 与现有函数行为；字段缺失/类型
+# 异常一律防御式跳过，不抛错。
+
+
+def _perf_employee_id(value):
+    """合法员工 id：非空字符串（去首尾空白）；其余类型视为无此人。"""
+    if isinstance(value, str):
+        value = value.strip()
+        if value:
+            return value
+    return None
+
+
+def _perf_attempt_key(value):
+    """attempt 关联键：字符串/整数 id 统一成字符串；其余视为无键。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _perf_duration_ms(value):
+    """合法时长毫秒：非负有限数（bool 不算数）；其余返回 None。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value or value in (float("inf"), float("-inf")):
+        return None
+    if value < 0:
+        return None
+    return float(value)
+
+
+def _perf_parse_iso(value):
+    """解析 ISO 时间为 aware datetime；无时区按 UTC；失败返回 None。"""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _perf_rate(numerator, denominator):
+    return numerator / denominator if denominator else None
+
+
+def _perf_avg(total, samples):
+    return total / samples if samples else None
+
+
+def _perf_new_employee(emp_id, name=None, emp_type=None, enabled=None,
+                       in_config=False):
+    """内部累加器（输出时再组装成前端形状，集合在此按任务去重）。"""
+    return {
+        "id": emp_id,
+        "name": name or emp_id,
+        "type": emp_type,
+        "enabled": enabled,
+        "inConfig": in_config,
+        "supCalls": 0, "supPass": 0, "supFail": 0, "supOther": 0,
+        "supTimeouts": 0, "supDurationTotal": 0.0, "supDurationSamples": 0,
+        "supRework": 0, "supReviewed": 0,
+        "execParticipations": 0, "execTasks": set(),
+        "execCompletedTasks": set(), "execTerminalTasks": set(),
+        "execRework": 0, "execReviewed": 0,
+        "revCalls": 0, "revFinished": 0, "revPass": 0,
+        "revNeedsRevision": 0, "revOtherVerdicts": 0, "revTimeouts": 0,
+        "revDurationTotal": 0.0, "revDurationSamples": 0,
+        "byRisk": {
+            bucket: {"tasks": set(), "completed": set(), "attempts": 0}
+            for bucket in ("low", "high", "unknown")
+        },
+    }
+
+
+def employee_performance(cfg, config_path=None):
+    """v3.3 绩效统计：扫描全部任务目录做只读聚合，口径见上方注释块。
+
+    返回 {"generatedAt", "totals", "employees", "notes"}；employees
+    含 cfg 全体员工与历史员工（inConfig=False），按 calls/participations
+    降序、id 升序排列。任务目录不存在或 cfg 异常时返回零数据形状，
+    不抛错、不写盘。
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    employees = {}
+
+    def ensure(emp_id):
+        acc = employees.get(emp_id)
+        if acc is None:
+            acc = _perf_new_employee(emp_id)
+            employees[emp_id] = acc
+        return acc
+
+    # cfg 员工全列（零数据也列）；id 重复时以先出现者为准（与
+    # get_employee 一致），无合法 id 的条目跳过。
+    raw_employees = cfg.get("employees")
+    if isinstance(raw_employees, list):
+        for entry in raw_employees:
+            if not isinstance(entry, dict):
+                continue
+            emp_id = _perf_employee_id(entry.get("id"))
+            if emp_id is None or emp_id in employees:
+                continue
+            name = entry.get("name")
+            emp_type = entry.get("type")
+            enabled = entry.get("enabled")
+            employees[emp_id] = _perf_new_employee(
+                emp_id,
+                name=name.strip() if isinstance(name, str)
+                and name.strip() else emp_id,
+                emp_type=emp_type if isinstance(emp_type, str)
+                and emp_type else None,
+                enabled=enabled if isinstance(enabled, bool) else None,
+                in_config=True,
+            )
+
+    totals = {
+        "tasks": 0, "terminalTasks": 0, "completed": 0, "failed": 0,
+        "blocked": 0, "interrupted": 0, "other": 0, "corruptSkipped": 0,
+        "missingEvents": 0, "missingAudit": 0,
+        "firstTaskAt": None, "lastTaskAt": None,
+    }
+    first_parsed = None
+    last_parsed = None
+
+    try:
+        root = tasks_root(cfg, config_path)
+    except (AttributeError, OSError, TypeError, ValueError):
+        root = None
+    entries = []
+    if root is not None:
+        try:
+            with os.scandir(root) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            entries.append(entry)
+                    except OSError:
+                        continue
+        except OSError:
+            entries = []
+    entries.sort(key=lambda e: e.name)
+
+    for entry in entries:
+        task_dir_path = Path(entry.path)
+        status_path = task_dir_path / "status.json"
+        if not status_path.is_file():
+            continue  # 无 status.json 的目录不视为任务目录
+        try:
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            totals["corruptSkipped"] += 1
+            continue
+        if not isinstance(status, dict):
+            totals["corruptSkipped"] += 1
+            continue
+        normalize_status_dict(status)
+        task_status = normalize_status(status.get("status"))
+        task_key = entry.name
+        totals["tasks"] += 1
+        if task_status in TERMINAL_TASK_STATUSES:
+            totals["terminalTasks"] += 1
+        if task_status in ("completed", "failed", "blocked",
+                           "interrupted"):
+            totals[task_status] += 1
+        else:
+            totals["other"] += 1
+        created_raw = status.get("createdAt")
+        created_parsed = _perf_parse_iso(created_raw)
+        if created_parsed is not None:
+            if first_parsed is None or created_parsed < first_parsed:
+                first_parsed = created_parsed
+                totals["firstTaskAt"] = created_raw
+            if last_parsed is None or created_parsed > last_parsed:
+                last_parsed = created_parsed
+                totals["lastTaskAt"] = created_raw
+
+        # 风险分档：audit 缺失计 missingAudit；损坏/非 dict/riskLevel
+        # 非 low/high 一律 unknown。
+        audit_path = task_dir_path / "audit.json"
+        risk_bucket = "unknown"
+        if not audit_path.is_file():
+            totals["missingAudit"] += 1
+        else:
+            try:
+                audit = json.loads(audit_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                audit = None
+            if isinstance(audit, dict):
+                level = audit.get("riskLevel")
+                if isinstance(level, str) \
+                        and level.strip().lower() in ("low", "high"):
+                    risk_bucket = level.strip().lower()
+
+        # 事件：缺失计 missingEvents；存在则全量读（read_events 跳过
+        # 坏行），非 dict 事件/非 dict data 防御式忽略。
+        if (task_dir_path / "events.jsonl").is_file():
+            events = read_events(task_dir_path, limit=None)
+        else:
+            totals["missingEvents"] += 1
+            events = []
+
+        participants = set()
+        executor_ids = set()
+
+        def mark_participant(emp_id):
+            if emp_id is not None:
+                ensure(emp_id)
+                participants.add(emp_id)
+
+        # attempt_finished 时长先按 attempt_id 收好，供 attempts 消费；
+        # 无 attempt_id 或 attempt 不在 status 里的孤儿事件时长单独
+        # 归到事件里的 supervisor，不与 attempt 重复采样。
+        event_durations = {}
+        orphan_durations = []
+        review_started = []
+        review_finished = []
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            data = event.get("data")
+            if not isinstance(data, dict):
+                data = {}
+            event_type = event.get("type")
+            if event_type == "attempt_finished":
+                sup_id = _perf_employee_id(data.get("supervisor"))
+                exec_id = _perf_employee_id(data.get("executor"))
+                mark_participant(sup_id)
+                mark_participant(exec_id)
+                if exec_id is not None:
+                    executor_ids.add(exec_id)
+                duration = _perf_duration_ms(data.get("durationMs"))
+                if duration is None:
+                    continue
+                attempt_key = _perf_attempt_key(
+                    event.get("attempt_id") or data.get("attemptId"))
+                if attempt_key is None:
+                    if sup_id is not None:
+                        orphan_durations.append((duration, sup_id))
+                elif attempt_key not in event_durations:
+                    event_durations[attempt_key] = (duration, sup_id)
+            elif event_type == "review_started":
+                reviewer_id = _perf_employee_id(data.get("reviewer"))
+                if reviewer_id is not None:
+                    mark_participant(reviewer_id)
+                    review_started.append(reviewer_id)
+            elif event_type == "review_finished":
+                reviewer_id = _perf_employee_id(data.get("reviewer"))
+                mark_participant(reviewer_id)
+                verdict = data.get("verdict")
+                review_finished.append({
+                    "reviewer": reviewer_id,
+                    "verdict": verdict.strip().upper()
+                    if isinstance(verdict, str) else None,
+                    "timedOut": data.get("timedOut") is True,
+                    "durationMs": _perf_duration_ms(
+                        data.get("durationMs")),
+                    "attemptKey": _perf_attempt_key(
+                        data.get("attemptId")
+                        or event.get("attempt_id")),
+                })
+
+        # attempts：supervisor 调用/成败/超时/时长与 executor 参与。
+        attempt_map = {}
+        attempts = status.get("attempts")
+        if not isinstance(attempts, list):
+            attempts = []
+        for attempt in attempts:
+            if not isinstance(attempt, dict):
+                continue
+            sup_id = _perf_employee_id(attempt.get("supervisor"))
+            exec_id = _perf_employee_id(attempt.get("executor"))
+            attempt_key = _perf_attempt_key(attempt.get("id"))
+            if attempt_key is not None \
+                    and attempt_key not in attempt_map:
+                attempt_map[attempt_key] = (sup_id, exec_id)
+            event_duration = None
+            event_sup_id = None
+            if attempt_key is not None \
+                    and attempt_key in event_durations:
+                event_duration, event_sup_id = event_durations.pop(
+                    attempt_key)
+            if sup_id is not None:
+                mark_participant(sup_id)
+                acc = ensure(sup_id)
+                acc["supCalls"] += 1
+                acc["byRisk"][risk_bucket]["attempts"] += 1
+                verdict = attempt.get("verdict")
+                verdict = verdict.strip().lower() \
+                    if isinstance(verdict, str) else None
+                if verdict == "pass":
+                    acc["supPass"] += 1
+                elif verdict == "fail":
+                    acc["supFail"] += 1
+                else:
+                    acc["supOther"] += 1
+                if attempt.get("timedOut") is True:
+                    acc["supTimeouts"] += 1
+                duration = event_duration
+                if duration is None:
+                    # 无可用事件时长时用起止时间兜底（仅 supervisor）。
+                    started = _perf_parse_iso(attempt.get("startedAt"))
+                    ended = _perf_parse_iso(attempt.get("endedAt"))
+                    if started is not None and ended is not None:
+                        diff_ms = (ended - started).total_seconds() * 1000
+                        if diff_ms >= 0:
+                            duration = diff_ms
+                if duration is not None:
+                    acc["supDurationTotal"] += duration
+                    acc["supDurationSamples"] += 1
+            elif event_duration is not None and event_sup_id is not None:
+                orphan_durations.append((event_duration, event_sup_id))
+            if exec_id is not None:
+                mark_participant(exec_id)
+                executor_ids.add(exec_id)
+                ensure(exec_id)["execParticipations"] += 1
+        # 孤儿 attempt_finished 时长（attempt 不在 status 里）。
+        orphan_durations.extend(event_durations.values())
+        for duration, sup_id in orphan_durations:
+            if sup_id is None:
+                continue
+            acc = ensure(sup_id)
+            acc["supDurationTotal"] += duration
+            acc["supDurationSamples"] += 1
+
+        # Reviewer：调用以 review_started 计，完成/结论/时长以
+        # review_finished 计；返工按 attempt_id 关联 supervisor/executor。
+        for reviewer_id in review_started:
+            ensure(reviewer_id)["revCalls"] += 1
+        finished_timeouts = {}
+        for finished in review_finished:
+            reviewer_id = finished["reviewer"]
+            if reviewer_id is not None:
+                acc = ensure(reviewer_id)
+                acc["revFinished"] += 1
+                if finished["verdict"] == "PASS":
+                    acc["revPass"] += 1
+                elif finished["verdict"] == "NEEDS_REVISION":
+                    acc["revNeedsRevision"] += 1
+                else:
+                    acc["revOtherVerdicts"] += 1
+                if finished["timedOut"]:
+                    finished_timeouts[reviewer_id] = \
+                        finished_timeouts.get(reviewer_id, 0) + 1
+                if finished["durationMs"] is not None:
+                    acc["revDurationTotal"] += finished["durationMs"]
+                    acc["revDurationSamples"] += 1
+            attempt_key = finished["attemptKey"]
+            if attempt_key is not None and attempt_key in attempt_map:
+                sup_id, exec_id = attempt_map[attempt_key]
+                needs_revision = finished["verdict"] == "NEEDS_REVISION"
+                if sup_id is not None:
+                    acc = ensure(sup_id)
+                    acc["supReviewed"] += 1
+                    if needs_revision:
+                        acc["supRework"] += 1
+                if exec_id is not None:
+                    acc = ensure(exec_id)
+                    acc["execReviewed"] += 1
+                    if needs_revision:
+                        acc["execRework"] += 1
+
+        # swaps：发现历史员工；reviewer 超时与 review_finished 取
+        # 较大者去重（见口径注释）。
+        swap_timeouts = {}
+        swaps = status.get("swaps")
+        if not isinstance(swaps, list):
+            swaps = []
+        for swap in swaps:
+            if not isinstance(swap, dict):
+                continue
+            from_id = _perf_employee_id(swap.get("from"))
+            to_id = _perf_employee_id(swap.get("to"))
+            if from_id is not None:
+                ensure(from_id)
+            if to_id is not None:
+                ensure(to_id)
+            role = swap.get("role")
+            reason = swap.get("reason")
+            if from_id is not None and isinstance(role, str) \
+                    and role.strip().lower() == "reviewer" \
+                    and isinstance(reason, str) and "超时" in reason:
+                swap_timeouts[from_id] = swap_timeouts.get(from_id, 0) + 1
+        for reviewer_id in set(finished_timeouts) | set(swap_timeouts):
+            ensure(reviewer_id)["revTimeouts"] += max(
+                finished_timeouts.get(reviewer_id, 0),
+                swap_timeouts.get(reviewer_id, 0),
+            )
+
+        # status 三个角色字段：实际开跑/试跑时写入，算参与证据
+        # （attempt/事件缺失时仍能归属任务），但不单独增加调用次数。
+        for field in ("supervisorEmployeeId", "executorEmployeeId",
+                      "reviewerEmployeeId"):
+            emp_id = _perf_employee_id(status.get(field))
+            if emp_id is None:
+                continue
+            mark_participant(emp_id)
+            if field == "executorEmployeeId":
+                executor_ids.add(emp_id)
+
+        # 按任务去重的参与/完成/终态归属。
+        for emp_id in participants:
+            bucket = ensure(emp_id)["byRisk"][risk_bucket]
+            bucket["tasks"].add(task_key)
+            if task_status == "completed":
+                bucket["completed"].add(task_key)
+        for emp_id in executor_ids:
+            acc = ensure(emp_id)
+            acc["execTasks"].add(task_key)
+            if task_status == "completed":
+                acc["execCompletedTasks"].add(task_key)
+            if task_status in TERMINAL_TASK_STATUSES:
+                acc["execTerminalTasks"].add(task_key)
+
+    out_employees = []
+    for acc in employees.values():
+        calls = acc["supCalls"] + acc["revCalls"]
+        participations = acc["execParticipations"]
+        duration_samples = (acc["supDurationSamples"]
+                            + acc["revDurationSamples"])
+        out_employees.append({
+            "id": acc["id"],
+            "name": acc["name"],
+            "type": acc["type"],
+            "enabled": acc["enabled"],
+            "inConfig": acc["inConfig"],
+            "calls": calls,
+            "timeouts": acc["supTimeouts"] + acc["revTimeouts"],
+            "avgDurationMs": _perf_avg(
+                acc["supDurationTotal"] + acc["revDurationTotal"],
+                duration_samples),
+            "durationSamples": duration_samples,
+            "smallSample": calls + participations < 5,
+            "supervisor": {
+                "calls": acc["supCalls"],
+                "pass": acc["supPass"],
+                "fail": acc["supFail"],
+                "other": acc["supOther"],
+                "timeouts": acc["supTimeouts"],
+                "successRate": _perf_rate(
+                    acc["supPass"], acc["supPass"] + acc["supFail"]),
+                "avgDurationMs": _perf_avg(
+                    acc["supDurationTotal"], acc["supDurationSamples"]),
+                "durationSamples": acc["supDurationSamples"],
+                "rework": acc["supRework"],
+                "reviewedAttempts": acc["supReviewed"],
+                "reworkRate": _perf_rate(
+                    acc["supRework"], acc["supReviewed"]),
+            },
+            "executor": {
+                "participations": participations,
+                "tasks": len(acc["execTasks"]),
+                "completedTasks": len(acc["execCompletedTasks"]),
+                "terminalTasks": len(acc["execTerminalTasks"]),
+                "taskSuccessRate": _perf_rate(
+                    len(acc["execCompletedTasks"]),
+                    len(acc["execTerminalTasks"])),
+                "rework": acc["execRework"],
+                "reviewedAttempts": acc["execReviewed"],
+                "reworkRate": _perf_rate(
+                    acc["execRework"], acc["execReviewed"]),
+            },
+            "reviewer": {
+                "calls": acc["revCalls"],
+                "finished": acc["revFinished"],
+                "pass": acc["revPass"],
+                "needsRevision": acc["revNeedsRevision"],
+                "otherVerdicts": acc["revOtherVerdicts"],
+                "timeouts": acc["revTimeouts"],
+                "reworkRate": _perf_rate(
+                    acc["revNeedsRevision"], acc["revFinished"]),
+                "avgDurationMs": _perf_avg(
+                    acc["revDurationTotal"], acc["revDurationSamples"]),
+                "durationSamples": acc["revDurationSamples"],
+            },
+            "byRisk": {
+                bucket: {
+                    "tasks": len(acc["byRisk"][bucket]["tasks"]),
+                    "completed": len(acc["byRisk"][bucket]["completed"]),
+                    "attempts": acc["byRisk"][bucket]["attempts"],
+                }
+                for bucket in ("low", "high", "unknown")
+            },
+        })
+    out_employees.sort(key=lambda e: (
+        -e["calls"], -e["executor"]["participations"], e["id"]))
+
+    return {
+        "generatedAt": _now_iso(),
+        "totals": totals,
+        "employees": out_employees,
+        "notes": [
+            "额度只报直接调用次数（监工 attempts + Reviewer "
+            "review_started），不估算 token/额度消耗；executor 由监工"
+            "调度，单列 participations，不计入 calls。",
+            "终态为 completed/failed/blocked/rejected/interrupted"
+            "（blocked/interrupted 表示本轮运行已结束、需人工处理或"
+            "重试）；executor 任务成功率分母为其参与的终态任务数。",
+            "返工率：监工/执行者以被 review_finished 覆盖的 attempt "
+            "次数为分母、NEEDS_REVISION 次数为分子；Reviewer 返工率"
+            "为 needsRevision/finished。分母为 0 时率为 null。",
+            "Reviewer 超时同任务同人取 review_finished timedOut 与 "
+            "swaps 超时换人记录两者较大者，避免同一超时双记；失败/"
+            "超时换人的 Reviewer 无 review_finished，靠 swaps 补记。",
+            "缺 events.jsonl 的任务 Reviewer 调用可能低估，缺/损坏 "
+            "audit.json 的任务风险归 unknown；损坏 status 的任务目录"
+            "已跳过并计入 corruptSkipped。",
+            "smallSample 表示 calls+participations<5，相关率与平均"
+            "时长样本太小，仅供参考。",
+        ],
+    }

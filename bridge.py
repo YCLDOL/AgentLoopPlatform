@@ -37,7 +37,7 @@ try:
 except Exception:  # noqa: BLE001
     onboarding = None
 
-VERSION = "v3.1"
+VERSION = "v3.3"
 QUOTA_TTL = 60  # 秒；过期才后台刷新，状态栏先显旧值
 
 _GLYPH = {"spinner": "◐", "question": "?", "check": "✓", "dot": "●"}
@@ -984,6 +984,20 @@ class Bridge:
                 states.append({"id": emp.get("id"), "state": "unknown",
                                "detail": str(exc)})
         return {"ok": True, "states": states}
+
+    # ---------- v3.3 绩效统计（只映射 engine，不算第二套口径） ----------
+    def employee_performance(self):
+        """历史任务绩效总览：engine.employee_performance 的结果原样
+        扁平返回（与 team_memory/employee_states 的 ok 包裹风格一致）。
+        只报调用次数，不估算 token；引擎缺失/读取失败如实报错。"""
+        try:
+            result = engine.employee_performance(
+                self._cfg_snapshot(), self._config_path)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+        if not isinstance(result, dict):
+            return {"ok": False, "error": "绩效统计数据格式不对"}
+        return {"ok": True, **result}
 
     def list_config_backups(self):
         return {"ok": True,
