@@ -55,6 +55,21 @@ EMPLOYEE_WRITABLE_FIELDS = frozenset({
     "envNames", "env", "timeouts", "account",
 })
 EMPLOYEE_TIMEOUT_KEYS = frozenset({"healthMs", "taskMs"})
+# v3.3.1: 配置里允许出现的员工字段全集（可写字段 + id + 系统维护的
+# ready / envMigrationPending）。整表校验（validate_config_dict）与
+# validate_employee 都按此白名单查，未知字段（含 apiKey/token 等
+# 密钥字段）一律拒绝，不再只靠原子接口的写入白名单。
+EMPLOYEE_STORED_FIELDS = EMPLOYEE_WRITABLE_FIELDS | {
+    "id", "ready", "envMigrationPending"}
+# 疑似密钥字段名（apiKeyEnv 是存变量名的合法字段，单独豁免）
+SECRET_FIELD_RE = re.compile(
+    r"(api[_-]?key|secret|token|password|passwd|credential)",
+    re.IGNORECASE)
+# 疑似密钥环境变量名：按 _ 分段命中才算（MONKEY/AUTHOR 不误伤）
+_SECRET_ENV_SEGMENTS = frozenset({
+    "KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PWD",
+    "CREDENTIAL", "CREDENTIALS", "AUTH", "SESSION", "COOKIE", "PRIVATE",
+})
 ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 EMPLOYEE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 CONFIG_BACKUP_KEEP = 10
@@ -502,8 +517,9 @@ def merge_config_defaults(cfg):
     cfg["roles"] = roles
     for _e in cfg.get("employees", []):
         if isinstance(_e, dict):
-            # v3.1: 旧 config 补 ready/envNames 默认（不迁移旧 env 的值，
-            # 迁移只发生在 add/update 写入时，见员工管理段说明）
+            # v3.1: 旧 config 补 ready/envNames 默认；旧 env 实际值的
+            # 迁移在 load_config / import / restore 时做（v3.3.1），
+            # 本函数只补默认值、不动 env
             _e.setdefault("envNames", [])
             if not isinstance(_e.get("ready"), dict):
                 _e["ready"] = {"status": "untested", "level": 0,
@@ -516,27 +532,173 @@ def merge_config_defaults(cfg):
 
 
 def load_config(config_path=None):
+    """加载配置；v3.3.1 起加载时顺带迁移员工旧 env 实际值。
+
+    旧 env（dict / "K=V" 行）里的值不再留在活配置里：变量名进
+    envNames，值从配置删除，待手动设置系统环境变量的条目记在
+    员工 envMigrationPending 标记里（只记变量名）。迁移事务化：
+    先自动备份原配置、原子写新配置、再写审计（只记变量名）；
+    写盘失败不挡加载，返回未迁移配置且 pending 清单仍可查
+    （pending_env_migrations / last_env_migration_report）。
+    无旧 env 时零写盘、零审计，重复加载不重复迁移。
+    """
     p = ensure_config(config_path)
     cfg = json.loads(p.read_text(encoding="utf-8"))
-    return merge_config_defaults(cfg)
+    cfg = merge_config_defaults(cfg)
+    return _apply_legacy_env_migration(cfg, p)
+
+
+def is_secret_field_name(key):
+    """字段名是否疑似存放密钥（apiKeyEnv 存的是变量名，豁免）。"""
+    return str(key) != "apiKeyEnv" and bool(
+        SECRET_FIELD_RE.search(str(key)))
+
+
+def _validate_mcp_servers(servers):
+    """mcpServers 整表校验（v3.3.1）：字段白名单+类型+密钥字段名。
+
+    env 字典值是 MCP 的既有设计（写进任务 mcp.json 供服务器进程
+    读取，标准 mcp.json 即如此），这里只查键名格式不查值；网页端
+    save_config 只许开关 enabled（见 bridge），新增/编辑走手工改
+    config.json 或 Qt 版，不经桥接层整表写入。
+    """
+    allowed = {"name", "command", "args", "env", "enabled", "notes"}
+    seen_names = set()
+    for server in servers or []:
+        if not isinstance(server, dict):
+            raise ValueError("mcpServers 条目必须是对象")
+        for key in server:
+            if is_secret_field_name(key):
+                raise ValueError(
+                    f"MCP 服务器字段 {key!r} 疑似存放密钥，配置里不许"
+                    "存密钥；请用 env 传变量或把值放系统环境变量")
+            if key not in allowed:
+                raise ValueError(
+                    f"MCP 服务器含未知字段 {key!r}"
+                    f"（只许 {'/'.join(sorted(allowed))}）")
+        for field in ("name", "command", "notes"):
+            if field in server and not isinstance(server[field], str):
+                raise ValueError(f"MCP 服务器 {field} 必须是字符串")
+        name = str(server.get("name") or "").strip()
+        if name:
+            if name in seen_names:
+                raise ValueError(f"MCP 服务器 name 重复: {name}")
+            seen_names.add(name)
+        if "enabled" in server \
+                and not isinstance(server["enabled"], bool):
+            raise ValueError("MCP 服务器 enabled 必须是布尔值")
+        args = server.get("args")
+        if args is not None and not isinstance(args, str) and not (
+                isinstance(args, (list, tuple))
+                and all(isinstance(a, str) for a in args)):
+            raise ValueError("MCP 服务器 args 必须是字符串或字符串列表")
+        env = server.get("env")
+        if env is not None and not isinstance(env, (dict, str)):
+            raise ValueError("MCP 服务器 env 必须是对象或 KEY=VALUE 文本")
+        if isinstance(env, dict):
+            for key, value in env.items():
+                if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", str(key)):
+                    raise ValueError(
+                        f"MCP 服务器 env 键 {key!r} 不是合法变量名")
+                if value is not None and not isinstance(
+                        value, (str, int, float, bool)):
+                    raise ValueError(
+                        f"MCP 服务器 env[{key}] 的值必须是标量")
+
+
+def _validate_connectors(connectors):
+    """connectors 整表校验（v3.3.1）：字段白名单+类型+密钥字段名。
+
+    连接器只做本地登记（checkCommand 健康检查），平台不保存账号
+    凭证；notes/checkCommand 里嵌疑似密钥值同样拒绝。网页端
+    save_config 不接受 connectors 整表（见 bridge）。
+    """
+    allowed = {"name", "type", "checkCommand", "enabled", "notes"}
+    for conn in connectors or []:
+        if not isinstance(conn, dict):
+            raise ValueError("connectors 条目必须是对象")
+        for key in conn:
+            if is_secret_field_name(key):
+                raise ValueError(
+                    f"连接器字段 {key!r} 疑似存放密钥，配置里不许存"
+                    "密钥；登录由各工具自己管理，Key 放系统环境变量")
+            if key not in allowed:
+                raise ValueError(
+                    f"连接器含未知字段 {key!r}"
+                    f"（只许 {'/'.join(sorted(allowed))}）")
+        for field in ("name", "checkCommand", "notes"):
+            if field in conn and not isinstance(conn[field], str):
+                raise ValueError(f"连接器 {field} 必须是字符串")
+        if conn.get("type") not in (None, "cli", "api"):
+            raise ValueError(
+                f"连接器 type 非法: {conn.get('type')!r}（仅 cli/api）")
+        if "enabled" in conn and not isinstance(conn["enabled"], bool):
+            raise ValueError("连接器 enabled 必须是布尔值")
+        for field in ("checkCommand", "notes"):
+            value = conn.get(field)
+            if isinstance(value, str) and _looks_like_secret(value):
+                raise ValueError(
+                    f"连接器 {field} 里疑似嵌了密钥，拒绝；密钥请放"
+                    "系统环境变量，不要写进配置")
 
 
 def validate_config_dict(data):
-    """导入配置前校验结构；不合法抛 ValueError 并说明原因。"""
+    """导入/恢复/整表保存前校验；不合法抛 ValueError 并说明原因。
+
+    v3.3.1 收紧（GPT v3.3 审查 P1）：员工走完整 validate_employee
+    （字段白名单、疑似密钥字段名、ID 格式、env 只存变量名），不再
+    只走弱校验 validate_employee_config；mcpServers/connectors 走
+    字段白名单校验；settings/browser/safety/roles 查密钥字段名与
+    疑似密钥值。旧 env 实际值由调用方先迁移（load/import/restore
+    均已接），未迁移的疑似密钥 env 值会在这里被拒绝。
+    """
     if not isinstance(data, dict):
         raise ValueError("配置文件不是 JSON 对象")
+    for key in data:
+        if is_secret_field_name(key):
+            raise ValueError(
+                f"配置顶层字段 {key!r} 疑似存放密钥，配置里不许存密钥")
     for key in ("settings", "browser", "safety", "roles"):
         if key in data and not isinstance(data[key], dict):
             raise ValueError(f"配置段 {key} 必须是对象")
     for key in ("employees", "mcpServers", "connectors"):
         if key in data and not isinstance(data[key], list):
             raise ValueError(f"配置段 {key} 必须是列表")
+    for section in ("settings", "browser", "safety"):
+        for key, value in (data.get(section) or {}).items():
+            if is_secret_field_name(key):
+                raise ValueError(
+                    f"配置段 {section} 字段 {key!r} 疑似存放密钥，"
+                    "配置里不许存密钥；请用环境变量名引用")
+            if isinstance(value, str) and _looks_like_secret(value):
+                raise ValueError(
+                    f"配置段 {section}.{key} 的值疑似密钥，拒绝写入；"
+                    "密钥请放系统环境变量")
+    for role_name, role_value in (data.get("roles") or {}).items():
+        if not isinstance(role_value, dict):
+            raise ValueError(f"工位 {role_name} 必须是对象")
+        for key in role_value:
+            if is_secret_field_name(key):
+                raise ValueError(
+                    f"工位 {role_name} 字段 {key!r} 疑似存放密钥，"
+                    "配置里不许存密钥")
+        fallback = role_value.get("fallback")
+        if fallback is not None and not (
+                isinstance(fallback, (list, tuple))
+                and all(isinstance(x, str) for x in fallback)):
+            raise ValueError(f"工位 {role_name} 的 fallback 必须是员工 id 列表")
     seen_ids = set()
     for emp in data.get("employees") or []:
-        validate_employee_config(emp)
+        problems = validate_employee(emp)
+        if problems:
+            emp_id = emp.get("id") if isinstance(emp, dict) else None
+            raise ValueError(
+                f"员工 {emp_id!r} 配置不合法: " + "；".join(problems))
         if emp.get("id") in seen_ids:
             raise ValueError(f"员工 id 重复: {emp.get('id')}")
         seen_ids.add(emp.get("id"))
+    _validate_mcp_servers(data.get("mcpServers"))
+    _validate_connectors(data.get("connectors"))
     merged = merge_config_defaults(data)
     for role_name in ("executor", "reviewer"):
         emp_id = (merged.get("roles", {}).get(role_name) or {}).get("employeeId")
@@ -548,15 +710,22 @@ def validate_config_dict(data):
 
 
 def export_config(cfg, dest):
+    """导出配置；员工旧 env 值先迁移剥离，导出文件不带实际值。"""
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
+    clean = copy.deepcopy(cfg)
+    _migrate_legacy_env_inplace(clean)
+    dest.write_text(json.dumps(clean, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8")
     return dest
 
 
 def import_config(src):
+    """导入配置：旧 env 先迁移（值不进新配置、留待迁移标记），
+    再走完整 validate_config_dict，密钥字段/未知字段整单拒绝。"""
     data = json.loads(Path(src).read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        _migrate_legacy_env_inplace(data)
     return validate_config_dict(data)
 
 
@@ -1259,19 +1428,25 @@ def build_child_env(extra=None):
 def _employee_declared_env(employee):
     """员工子进程要注入的环境变量（名->值），无则 {}。
 
-    v3.1 两种来源合并：旧 env（dict 或 "K=V" 行，兼容读取）打底；
-    新 envNames 只存变量名，值在运行时从平台进程环境按名解析
-    （配置里不落值），同名时 envNames 解析值优先。envNames 里
-    平台环境不存在的名字不注入（准入测试/状态分类会报缺失）。
+    envNames 只存变量名，值在运行时从平台进程环境按名解析（配置里
+    不落值）。旧 env（dict 或 "K=V" 行）v3.3.1 起在配置加载时迁移
+    掉；内存里仍残留旧 env 时（迁移写盘失败/未经 load 的构造），
+    只兼容注入非密钥条目——疑似密钥（变量名含 KEY/TOKEN/SECRET/
+    PASSWORD 等分段，或值形似密钥）一律不注入，须先设到系统环境
+    变量再经 envNames 解析，避免「只存变量名」对存量不成立。
+    同名时 envNames 解析值优先；envNames 里平台环境不存在的名字
+    不注入（准入测试/状态分类会报缺失）。
     """
     raw = (employee or {}).get("env")
-    env = {}
+    legacy = {}
     if isinstance(raw, dict):
-        env = {str(k): str(v) for k, v in raw.items() if v is not None}
+        legacy = {str(k): str(v) for k, v in raw.items() if v is not None}
     elif isinstance(raw, (list, tuple)):
-        env = parse_env_lines("\n".join(str(x) for x in raw))
+        legacy = parse_env_lines("\n".join(str(x) for x in raw))
     elif isinstance(raw, str) and raw.strip():
-        env = parse_env_lines(raw)
+        legacy = parse_env_lines(raw)
+    env = {k: v for k, v in legacy.items()
+           if not _env_entry_suspected_secret(k, v)}
     for name in (employee or {}).get("envNames") or []:
         if isinstance(name, str) and name in os.environ:
             env[name] = os.environ[name]
@@ -1911,11 +2086,13 @@ def employee_readiness(cfg, tasks_dir=None, run_health=True):
 # - 原子接口只改传入的 cfg dict（与 swap_role 一致），不自己落盘；
 #   桥接层在候选副本上调用、事务提交成功后再落审计。直接调用方
 #   可传 config_path=... 让接口顺带写 config-audit.jsonl。
-# - env 迁移：旧 env（dict / "K=V" 行）兼容读取（_employee_declared_env
-#   仍解析其值）；任何经 add/update 的写入一律转成 envNames 变量名
+# - env 迁移：任何经 add/update 的写入一律转成 envNames 变量名
 #   列表并删掉 env 字段——值从此只活在平台进程环境里，运行时按名
 #   解析。旧 dict 里的非密钥值会被丢弃并在 warnings 明示，疑似密钥
-#   值直接拒绝（不静默吞掉，避免用户以为密钥已保存）。
+#   值直接拒绝（不静默吞掉，避免用户以为密钥已保存）。存量旧 env
+#   在配置加载时迁移（v3.3.1，见下方旧 env 迁移段）：值不进新
+#   配置、留 envMigrationPending 待手动设置标记，疑似密钥条目
+#   在迁移完成前也不再注入子进程。
 # - ready 字段：{status, level, checkedAt, detail}，add 时为 untested，
 #   test_employee 后更新为最高通过层（installed/headless_ok/file_ok/
 #   full_task_ok 或 failed_l<N>）。employee_readiness 的实时分级不变，
@@ -1943,6 +2120,10 @@ def _looks_like_secret(value):
     return False
 
 
+# 桥接层等外部调用方的公开别名（判定口径与引擎内部一致）
+looks_like_secret = _looks_like_secret
+
+
 def _employee_env_problems(employee):
     """env/envNames/apiKeyEnv 的问题列表（空=合法）。只查名与疑似密钥。"""
     problems = []
@@ -1964,26 +2145,36 @@ def _employee_env_problems(employee):
                 seen.add(name)
     raw = emp.get("env")
     if isinstance(raw, dict):
+        # v3.3.1 迁移保留的非法名非密钥条目带 invalidName 标记，
+        # 不因此挡住整表校验/保存（等用户改名处理）；疑似密钥值
+        # 无论有无标记一律报问题。
+        retained_invalid = {
+            entry.get("name")
+            for entry in emp.get("envMigrationPending") or []
+            if isinstance(entry, dict) and entry.get("invalidName")}
         for key, value in raw.items():
-            if not ENV_NAME_RE.match(str(key)):
+            if not ENV_NAME_RE.match(str(key)) \
+                    and str(key) not in retained_invalid:
                 problems.append(f"env 键 {key!r} 不是合法变量名")
-            if value is not None and _looks_like_secret(value):
+            if value not in (None, "") and _env_entry_suspected_secret(
+                    str(key), value):
                 problems.append(
-                    f"env[{key}] 的值疑似密钥，拒绝写入配置；"
+                    f"env[{key}] 疑似密钥（变量名或值），拒绝写入配置；"
                     "请把值放进系统环境变量，配置里只留变量名（envNames）")
     elif isinstance(raw, (list, tuple)):
         for entry in raw:
             text = str(entry)
             if "=" in text:
                 key, _, value = text.partition("=")
-                if _looks_like_secret(value):
+                if value.strip() and _env_entry_suspected_secret(
+                        key.strip(), value.strip()):
                     problems.append(
-                        f"env 条目 {key.strip()} 的值疑似密钥，拒绝写入配置")
+                        f"env 条目 {key.strip()} 疑似密钥，拒绝写入配置")
     elif isinstance(raw, str) and raw.strip():
         for key, value in parse_env_lines(raw).items():
-            if _looks_like_secret(value):
+            if value and _env_entry_suspected_secret(key, value):
                 problems.append(
-                    f"env 条目 {key} 的值疑似密钥，拒绝写入配置")
+                    f"env 条目 {key} 疑似密钥，拒绝写入配置")
     key_env = emp.get("apiKeyEnv")
     if key_env:
         if not isinstance(key_env, str) or not ENV_NAME_RE.match(key_env):
@@ -2078,8 +2269,9 @@ def _normalize_env_write(source, warnings):
 def validate_employee(employee):
     """结构合法性检查，返回问题列表（空列表=合法）。不抛异常。
 
-    在 validate_employee_config（必填/占位/能力）之上补 v3.1 字段
-    检查：id 格式、enabled/timeouts 类型、env 只存变量名、expiryDate
+    在 validate_employee_config（必填/占位/能力）之上补字段检查：
+    字段白名单（EMPLOYEE_STORED_FIELDS，v3.3.1 起整表校验也走这里）、
+    id 格式、enabled/timeouts 类型、env 只存变量名、expiryDate
     格式、stdinFile 不许路径穿越、command/healthCheck/baseUrl 里
     不许嵌疑似密钥、密钥类字段名（apiKey/token 等）不许出现。
     """
@@ -2087,11 +2279,14 @@ def validate_employee(employee):
     if not isinstance(employee, dict):
         return ["员工配置必须是对象"]
     for key in employee:
-        if re.search(r"(api[_-]?key|secret|token|password|passwd|credential)",
-                     str(key), re.IGNORECASE) and key != "apiKeyEnv":
+        if is_secret_field_name(key):
             problems.append(
                 f"字段 {key!r} 疑似存放密钥，配置里不许存密钥；"
                 "请用 apiKeyEnv/envNames 只存环境变量名")
+        elif key not in EMPLOYEE_STORED_FIELDS:
+            problems.append(
+                f"字段 {key!r} 不在员工字段白名单内"
+                f"（只许 {'、'.join(sorted(EMPLOYEE_STORED_FIELDS))}）")
     emp_id = employee.get("id")
     if isinstance(emp_id, str) and emp_id.strip() \
             and not EMPLOYEE_ID_RE.match(emp_id.strip()):
@@ -2144,6 +2339,29 @@ def validate_employee(employee):
     ready = employee.get("ready")
     if ready is not None and not isinstance(ready, dict):
         problems.append("ready 必须是对象 {status, level, checkedAt, detail}")
+    pending = employee.get("envMigrationPending")
+    if pending is not None:
+        if not isinstance(pending, (list, tuple)):
+            problems.append(
+                "envMigrationPending 必须是待迁移变量名列表")
+        else:
+            for entry in pending:
+                if not isinstance(entry, dict) \
+                        or not isinstance(entry.get("name"), str) \
+                        or not entry.get("name"):
+                    problems.append(
+                        "envMigrationPending 条目必须是含变量名 name "
+                        "的对象（只记变量名，不记值）")
+                    break
+                extra = set(entry) - {"name", "suspectedSecret",
+                                      "invalidName"}
+                if extra:
+                    problems.append(
+                        "envMigrationPending 条目含未知键 "
+                        + "、".join(sorted(map(str, extra)))
+                        + "（只许 name/suspectedSecret/invalidName，"
+                        "不许带值）")
+                    break
     return problems
 
 
@@ -2261,15 +2479,34 @@ def update_employee(cfg, employee_id, patch, config_path=None):
             candidate[key] = copy.deepcopy(value)
     names = _normalize_env_write(patch, warnings)
     if names is not None:
+        if candidate.get("env"):
+            warnings.append(
+                "旧 env 残留条目已随本次保存删除（只保留 envNames "
+                "变量名）；如仍需这些变量，请把值设到系统环境变量")
         candidate["envNames"] = names
         candidate.pop("env", None)
+        _prune_env_migration_pending(candidate)
     elif "env" in candidate:
-        # 本次没碰 env 也顺带迁移旧形式：新写入只存变量名列表
-        migrated = _normalize_env_write(
-            {"env": candidate.get("env"),
-             "envNames": candidate.get("envNames") or []}, warnings)
-        candidate["envNames"] = migrated or []
-        candidate.pop("env", None)
+        # 本次没碰 env 也顺带迁移旧形式：新写入只存变量名列表。
+        # 例外：v3.3.1 迁移保留的非法名非密钥条目表示不了，
+        # 原样保留（带 invalidName 标记），不挡无关字段的更新。
+        entries = _legacy_env_entries(candidate) or []
+        if entries and all(
+                not ENV_NAME_RE.match(name)
+                and not _env_entry_suspected_secret(name, value)
+                for name, value in entries):
+            warnings.append(
+                "旧 env 含不合法变量名条目（"
+                + "、".join(name for name, _ in entries)
+                + "），暂保留原样；请改名后在员工设置里重设变量名，"
+                "值放系统环境变量")
+        else:
+            migrated = _normalize_env_write(
+                {"env": candidate.get("env"),
+                 "envNames": candidate.get("envNames") or []}, warnings)
+            candidate["envNames"] = migrated or []
+            candidate.pop("env", None)
+            _prune_env_migration_pending(candidate)
     problems = validate_employee(candidate)
     if problems:
         raise ValueError("员工配置不合法: " + "；".join(problems))
@@ -2401,8 +2638,10 @@ def _sanitize_audit_detail(value):
     if isinstance(value, dict):
         out = {}
         for key, item in value.items():
-            if re.search(r"(secret|token|password|passwd|credential)",
-                         str(key), re.IGNORECASE):
+            # suspectedSecret 是布尔分类标记（不含值），豁免脱敏丢弃
+            if key != "suspectedSecret" and re.search(
+                    r"(secret|token|password|passwd|credential)",
+                    str(key), re.IGNORECASE):
                 continue
             if key == "account":
                 out[key] = mask_account(item)
@@ -2507,10 +2746,11 @@ def list_config_backups(config_path=None):
 def restore_config_backup(config_path=None, backup=None):
     """一键恢复上一版（或指定备份）配置。
 
-    恢复本身事务化：先校验备份内容，再备份当前版（恢复可撤销），
-    原子写回，最后写审计。backup 只接受备份目录内的文件名或
-    list_config_backups 返回的路径，防路径穿越。返回
-    {ok, cfg, restoredFrom, previousBackup}。
+    恢复本身事务化：先迁移备份里的员工旧 env 实际值（值不回活
+    配置、留待迁移标记，v3.3.1），再完整校验，再备份当前版
+    （恢复可撤销），原子写回，最后写审计。backup 只接受备份目录
+    内的文件名或 list_config_backups 返回的路径，防路径穿越。
+    返回 {ok, cfg, restoredFrom, previousBackup, envMigration}。
     """
     p = Path(config_path) if config_path else default_config_path()
     backup_dir = config_backup_dir(p)
@@ -2532,15 +2772,369 @@ def restore_config_backup(config_path=None, backup=None):
             raise ValueError("没有可恢复的配置备份")
         source = Path(backups[0]["path"])
     data = json.loads(source.read_text(encoding="utf-8"))
+    migration = _migrate_legacy_env_inplace(data) \
+        if isinstance(data, dict) else {"migrated": [], "pending": []}
     cfg = validate_config_dict(data)
     previous_backup = _backup_config_file(p)
     save_config(cfg, p, backup=False)
     append_config_audit(p, "restore_config_backup", {
         "restoredFrom": source.name,
-        "previousBackup": previous_backup.name if previous_backup else None})
+        "previousBackup": previous_backup.name if previous_backup else None,
+        "envMigrated": migration.get("migrated") or [],
+        "envMigrationPending": migration.get("pending") or []})
     return {"ok": True, "cfg": cfg, "restoredFrom": str(source),
             "previousBackup": (str(previous_backup)
-                               if previous_backup else None)}
+                               if previous_backup else None),
+            "envMigration": migration}
+
+
+# ---------- v3.3.1: 员工旧 env 实际值迁移 ----------
+#
+# 背景（GPT v3.3 审查 P2）：v3.1 只保证新写入只存变量名，存量旧
+# env 字典的实际值仍留在 config 并被注入子进程，「只存变量名」
+# 对存量不成立。本段在配置加载（load_config）/导入/恢复时迁移：
+#
+# - 非密钥值：变量名进 envNames，值从活配置删除。取舍明说：
+#   envNames 语义是运行时从系统环境变量按名取值，值本身不保留，
+#   所以迁移后、用户把值设进系统环境变量之前，该变量不会注入
+#   子进程（行为变化）。为此留 envMigrationPending 标记+审计+
+#   报告警告提示用户补设，不静默丢；原值只留在迁移前自动备份里。
+# - 疑似密钥（变量名分段含 KEY/TOKEN/SECRET/PASSWORD 等，或值
+#   形似密钥）：同样不写入新配置、不再注入子进程，标记
+#   suspectedSecret 待用户手动迁到系统环境变量。选「删值+标记+
+#   备份兜底」而非「保留旧 env」或「阻断加载」：保留则密钥继续
+#   落盘+注入且整表校验会挡住一切保存；阻断则平台不可用。备份
+#   是唯一含原值的地方（迁移前自动备份，保留最近
+#   CONFIG_BACKUP_KEEP 份），用户从备份取回值设进系统环境变量后
+#   应删除该备份——报告/警告里明示。数据不丢，但有备份轮转淘汰
+#   的时限风险，须尽快手动迁移。
+# - 变量名不合法（envNames 只许 ^[A-Z_][A-Z0-9_]*$）的非密钥
+#   条目无法表示为 envNames：原样保留在 env 并标记 invalidName，
+#   等用户改名后经员工接口重设；疑似密钥的非法名条目仍删值。
+# - 标记清除：下次加载时该变量已在平台进程环境里（用户已设系统
+#   环境变量并重启），自动清标记并审计；用户在员工表单里删掉
+#   对应 envNames 也清标记（update_employee）。重复加载无变化时
+#   零写盘、零备份、零审计（幂等）。
+# - 审计 config-audit.jsonl 只记员工 id+变量名+疑似标记，不记值。
+
+_LAST_ENV_MIGRATION_REPORT = {"changed": False, "migrated": [],
+                              "pending": [], "cleared": [],
+                              "warnings": []}
+
+
+def last_env_migration_report():
+    """最近一次 load_config 旧 env 迁移报告（不含任何值）。"""
+    return copy.deepcopy(_LAST_ENV_MIGRATION_REPORT)
+
+
+def _env_name_suspected_secret(name):
+    segments = str(name or "").upper().split("_")
+    return any(seg in _SECRET_ENV_SEGMENTS for seg in segments)
+
+
+def _env_entry_suspected_secret(name, value):
+    if _env_name_suspected_secret(name):
+        return True
+    return value not in (None, "") and _looks_like_secret(value)
+
+
+def _legacy_env_entries(employee):
+    """旧 env 条目 [(name, value)]，value=None 表示只有名字。
+
+    覆盖 dict / "K=V" 行列表 / 多行文本三种旧形式；非字符串标量
+    值转字符串，非标量值按有值处理（迁移时只留名）。解析不了的
+    env 形态返回 None（调用方跳过该员工，不乱动）。
+    """
+    raw = (employee or {}).get("env")
+    if raw is None:
+        return []
+    if isinstance(raw, dict):
+        return [(str(k), None if v is None else str(v))
+                for k, v in raw.items()]
+    if isinstance(raw, (list, tuple)):
+        entries = []
+        for item in raw:
+            text = str(item).strip()
+            if not text or text.startswith("#"):
+                continue
+            if "=" in text:
+                key, _, value = text.partition("=")
+                entries.append((key.strip(), value.strip()))
+            else:
+                entries.append((text, None))
+        return entries
+    if isinstance(raw, str):
+        return list(parse_env_lines(raw).items())
+    return None
+
+
+def scan_legacy_env(cfg):
+    """待迁移清单：员工 id+变量名+分类，不含值。"""
+    out = []
+    for emp in (cfg or {}).get("employees") or []:
+        if not isinstance(emp, dict) or "env" not in emp:
+            continue
+        entries = _legacy_env_entries(emp)
+        if entries is None:
+            out.append({"employeeId": emp.get("id"), "name": None,
+                        "suspectedSecret": False, "hasValue": True,
+                        "validName": False, "unparseable": True})
+            continue
+        for name, value in entries:
+            out.append({
+                "employeeId": emp.get("id"), "name": name,
+                "suspectedSecret": _env_entry_suspected_secret(
+                    name, value),
+                "hasValue": value not in (None, ""),
+                "validName": bool(ENV_NAME_RE.match(name)),
+            })
+    return out
+
+
+def pending_env_migrations(cfg):
+    """待手动迁移清单（员工 id+变量名，不含值）。
+
+    来源：员工 envMigrationPending 标记（已迁移删值、等用户把值
+    设进系统环境变量）+ 尚未迁移的旧 env 条目（迁移写盘失败或
+    未经 load 的配置），去重合并。
+    """
+    out = []
+    seen = set()
+    for emp in (cfg or {}).get("employees") or []:
+        if not isinstance(emp, dict):
+            continue
+        for entry in emp.get("envMigrationPending") or []:
+            if not isinstance(entry, dict) \
+                    or not isinstance(entry.get("name"), str):
+                continue
+            item = {"employeeId": emp.get("id"),
+                    "name": entry["name"],
+                    "suspectedSecret": bool(
+                        entry.get("suspectedSecret"))}
+            if entry.get("invalidName"):
+                item["invalidName"] = True
+            key = (item["employeeId"], item["name"])
+            if key not in seen:
+                seen.add(key)
+                out.append(item)
+    for item in scan_legacy_env(cfg):
+        if item.get("unparseable"):
+            out.append({"employeeId": item["employeeId"], "name": None,
+                        "suspectedSecret": False, "unparseable": True})
+            continue
+        if not item.get("hasValue") or not item.get("name"):
+            continue
+        key = (item["employeeId"], item["name"])
+        if key in seen:
+            continue
+        seen.add(key)
+        entry = {"employeeId": item["employeeId"],
+                 "name": item["name"],
+                 "suspectedSecret": item["suspectedSecret"]}
+        if not item["validName"]:
+            entry["invalidName"] = True
+        out.append(entry)
+    return out
+
+
+def _normalize_pending_markers(employee):
+    """envMigrationPending 规整成 {name: marker}（丢畸形/重复）。"""
+    markers = {}
+    for entry in employee.get("envMigrationPending") or []:
+        if not isinstance(entry, dict) \
+                or not isinstance(entry.get("name"), str) \
+                or not entry["name"]:
+            continue
+        marker = {"name": entry["name"],
+                  "suspectedSecret": bool(entry.get("suspectedSecret"))}
+        if entry.get("invalidName"):
+            marker["invalidName"] = True
+        if marker["name"] in markers:
+            markers[marker["name"]]["suspectedSecret"] = bool(
+                markers[marker["name"]]["suspectedSecret"]
+                or marker["suspectedSecret"])
+            if marker.get("invalidName"):
+                markers[marker["name"]]["invalidName"] = True
+        else:
+            markers[marker["name"]] = marker
+    return markers
+
+
+def _migrate_legacy_env_inplace(cfg):
+    """原地迁移 cfg 里员工旧 env 实际值，返回报告（不含值）。
+
+    纯变换、不落盘：load 的事务化落盘在 _apply_legacy_env_migration，
+    import/restore/export 直接用本函数。envNames 形态畸形或 env
+    形态解析不了的员工跳过并记入 skipped，不乱动其配置。
+    """
+    report = {"changed": False, "migrated": [], "cleared": [],
+              "retainedInvalid": [], "skipped": [], "pending": [],
+              "warnings": []}
+    if not isinstance(cfg, dict):
+        return report
+    for emp in cfg.get("employees") or []:
+        if not isinstance(emp, dict):
+            continue
+        before = copy.deepcopy(emp)
+        markers = _normalize_pending_markers(emp)
+        # 用户已把值设进系统环境变量（平台进程环境可见）：清标记
+        for name in list(markers):
+            if not markers[name].get("invalidName") \
+                    and name in os.environ:
+                del markers[name]
+                report["cleared"].append(
+                    {"employeeId": emp.get("id"), "name": name})
+        entries = _legacy_env_entries(emp) if "env" in emp else []
+        env_names = emp.get("envNames")
+        names_ok = env_names is None or (
+            isinstance(env_names, (list, tuple))
+            and all(isinstance(n, str) and ENV_NAME_RE.match(n)
+                    for n in env_names))
+        if entries is None or not names_ok:
+            if "env" in emp:
+                report["skipped"].append(emp.get("id"))
+            # 跳过迁移的员工只保留规整后的标记，其余原样
+            if markers:
+                emp["envMigrationPending"] = list(markers.values())
+            else:
+                emp.pop("envMigrationPending", None)
+            if emp != before:
+                report["changed"] = True
+            continue
+        names = list(dict.fromkeys(env_names or []))
+        retained = {}
+        for name, value in entries:
+            has_value = value not in (None, "")
+            suspected = _env_entry_suspected_secret(name, value)
+            valid = bool(ENV_NAME_RE.match(name))
+            if valid:
+                if name not in names:
+                    names.append(name)
+                if has_value:
+                    marker = markers.setdefault(
+                        name, {"name": name,
+                               "suspectedSecret": suspected})
+                    marker["suspectedSecret"] = bool(
+                        marker["suspectedSecret"] or suspected)
+                report["migrated"].append({
+                    "employeeId": emp.get("id"), "name": name,
+                    "suspectedSecret": suspected})
+            elif suspected and has_value:
+                # 非法名+疑似密钥：值照样删，不留在配置里
+                markers[name] = {"name": name,
+                                 "suspectedSecret": True,
+                                 "invalidName": True}
+                report["migrated"].append({
+                    "employeeId": emp.get("id"), "name": name,
+                    "suspectedSecret": True, "invalidName": True})
+            elif has_value:
+                # 非法名+非密钥：envNames 表示不了，原样保留待改名
+                retained[name] = value
+                markers[name] = {"name": name,
+                                 "suspectedSecret": False,
+                                 "invalidName": True}
+                report["retainedInvalid"].append({
+                    "employeeId": emp.get("id"), "name": name})
+            else:
+                markers[name] = {"name": name,
+                                 "suspectedSecret": suspected,
+                                 "invalidName": True}
+                report["migrated"].append({
+                    "employeeId": emp.get("id"), "name": name,
+                    "suspectedSecret": suspected,
+                    "invalidName": True})
+        if entries or "env" in emp:
+            emp["envNames"] = names
+            if retained:
+                emp["env"] = retained
+            else:
+                emp.pop("env", None)
+        if markers:
+            emp["envMigrationPending"] = list(markers.values())
+        else:
+            emp.pop("envMigrationPending", None)
+        if emp != before:
+            report["changed"] = True
+    report["pending"] = pending_env_migrations(cfg)
+    for emp_id in report["skipped"]:
+        report["warnings"].append(
+            f"员工 {emp_id} 的旧 env/envNames 形态异常，未能自动"
+            "迁移，原样保留；请手工检查 config.json 该员工的 env "
+            "字段，把值改设到系统环境变量、配置里只留变量名")
+    for item in report["pending"]:
+        if item.get("unparseable"):
+            continue  # 已在 skipped 警告里说明
+        if item.get("invalidName"):
+            report["warnings"].append(
+                f"员工 {item['employeeId']} 的旧 env 变量名 "
+                f"{item['name']} 不合法（只许大写字母/数字/下划线），"
+                "未能迁为 envNames；请改名后在员工设置里重设变量名，"
+                "值放系统环境变量")
+        elif item["suspectedSecret"]:
+            report["warnings"].append(
+                f"员工 {item['employeeId']} 的旧 env 变量 "
+                f"{item['name']} 疑似密钥，值已从配置删除且不再注入"
+                "子进程；请尽快把值设到系统环境变量（原值只在迁移前"
+                "自动备份里，设好后删除该备份），再重启平台")
+        else:
+            report["warnings"].append(
+                f"员工 {item['employeeId']} 的旧 env 变量 "
+                f"{item['name']} 已迁为变量名，值不再保留在配置里；"
+                "请把值设到系统环境变量再重启平台，否则该变量不会"
+                "注入子进程（原值只在迁移前自动备份里）")
+    return report
+
+
+def _apply_legacy_env_migration(cfg, config_path):
+    """load_config 的迁移落盘：候选副本变换→备份→原子写→审计。
+
+    无变化零写盘（幂等）；写盘失败返回原配置并在报告记 error
+    （不挡加载，pending 清单仍可查）；审计失败不回滚已迁移配置
+    （回滚会把值写回），报告记 auditError。
+    """
+    global _LAST_ENV_MIGRATION_REPORT
+    candidate = copy.deepcopy(cfg)
+    report = _migrate_legacy_env_inplace(candidate)
+    if not report["changed"]:
+        _LAST_ENV_MIGRATION_REPORT = report
+        return cfg
+    p = Path(config_path)
+    try:
+        backup = _backup_config_file(p)
+        save_config(candidate, p, backup=False)
+    except Exception as exc:  # noqa: BLE001 - 加载不因迁移失败而砖
+        report["error"] = f"旧 env 迁移写盘失败，配置保持原样：{exc}"
+        report["pending"] = pending_env_migrations(cfg)
+        _LAST_ENV_MIGRATION_REPORT = report
+        return cfg
+    report["backup"] = backup.name if backup else None
+    try:
+        append_config_audit(p, "migrate_legacy_env", {
+            "migrated": report["migrated"],
+            "cleared": report["cleared"],
+            "retainedInvalid": report["retainedInvalid"],
+            "pending": report["pending"],
+            "backup": report["backup"]})
+    except Exception as exc:  # noqa: BLE001
+        report["auditError"] = f"迁移审计写入失败：{exc}"
+    _LAST_ENV_MIGRATION_REPORT = report
+    return candidate
+
+
+def _prune_env_migration_pending(employee):
+    """员工 envNames 被显式改写后，清掉已不在 envNames 的待迁移
+    标记（用户主动放弃该变量）；非法名标记与 envNames 无关，保留。"""
+    markers = _normalize_pending_markers(employee)
+    if not markers:
+        employee.pop("envMigrationPending", None)
+        return
+    names = set(employee.get("envNames") or [])
+    kept = [m for name, m in markers.items()
+            if m.get("invalidName") or name in names]
+    if kept:
+        employee["envMigrationPending"] = kept
+    else:
+        employee.pop("envMigrationPending", None)
 
 
 # ---------- 登录/额度状态辅助 ----------
@@ -2775,8 +3369,10 @@ def test_employee(employee, level=3, confirm_quota=False, timeout_ms=None):
                             shutil.which(expanded))
                     else:
                         found = bool(shutil.which(exe))
+                    declared_env = _employee_declared_env(emp)
                     missing_env = [n for n in employee_env_names(emp)
-                                   if n not in os.environ]
+                                   if n not in os.environ
+                                   and n not in declared_env]
                     detail = (f"命令 {exe} "
                               f"{'存在' if found else '不存在（不在 PATH 中）'}")
                     if missing_env:

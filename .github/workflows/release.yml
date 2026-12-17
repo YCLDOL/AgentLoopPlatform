@@ -70,6 +70,8 @@ jobs:
           python -u test_employee_v31.py >> test_output.log 2>&1
           if errorlevel 1 exit /b 1
           python -u test_performance_v33.py >> test_output.log 2>&1
+          if errorlevel 1 exit /b 1
+          python -u test_v331.py >> test_output.log 2>&1
           set EXITCODE=%ERRORLEVEL%
           type test_output.log
           exit /b %EXITCODE%

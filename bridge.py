@@ -37,11 +37,119 @@ try:
 except Exception:  # noqa: BLE001
     onboarding = None
 
-VERSION = "v3.3"
+VERSION = "v3.3.1"
 QUOTA_TTL = 60  # 秒；过期才后台刷新，状态栏先显旧值
 
 _GLYPH = {"spinner": "◐", "question": "?", "check": "✓", "dot": "●"}
 _LEGACY_THEME = {"porcelain": "macos_light"}
+
+# v3.3.1 save_config 收紧（GPT v3.3 审查 P1）：桥接层只接受设置类
+# 段的白名单键。employees/connectors/roles 整表一律拒绝（员工走
+# add/update/delete/enable/disable 原子接口，工位走 swap_role/
+# update_fallback_queue，连接器走手工改 config.json 或 Qt 版）；
+# mcpServers 只许开关既有服务器的 enabled（网页端唯一用法），
+# 新增/编辑/删除不经桥接层。现有网页 UI 实查：save_config 只传
+# settings（主题/通用设置/侧栏宽）与 mcpServers（开关），故收紧
+# 不影响现有保存路径，无需改 index.html 传参。
+# 规格：键 -> ("bool",) / ("int", 下限, 上限) /
+#       ("enum", {可选值}) / ("str", 是否须非空)
+_SAVE_CONFIG_SPECS = {
+    "settings": {
+        "theme": ("enum", {"macos_dark", "macos_light"}),
+        "approvalGate": ("bool",),
+        "glassEffect": ("bool",),
+        "quotaPanelCollapsed": ("bool",),
+        "onboardingSampleDone": ("bool",),
+        "maxRounds": ("int", 1, 99),
+        "reviewMaxRounds": ("int", 0, 99),
+        "sidebarWidth": ("int", 200, 480),
+        "healthTimeoutMs": ("int", 1000, 3600000),
+        "taskTimeoutMs": ("int", 1000, 86400000),
+        "maxPromptChars": ("int", 1000, 10000000),
+        "tasksDir": ("str", True),
+    },
+    "browser": {
+        "choice": ("enum", {"system", "chrome", "edge", "custom"}),
+        "executablePath": ("str", False),
+        "headless": ("bool",),
+        "userDataDir": ("str", False),
+    },
+    "safety": {
+        "forbidDelete": ("bool",),
+        "confirmBeforeRun": ("bool",),
+    },
+}
+_SAVE_CONFIG_REJECTED = {
+    "employees": "员工不许整表保存：增删改启停请走员工原子接口"
+                 "（add_employee/update_employee/delete_employee/"
+                 "enable_employee/disable_employee）",
+    "connectors": "连接器不许整表保存：请手工改 config.json 的 "
+                  "connectors 或用 Qt 版编辑",
+    "roles": "工位不许整表保存：换人请走 swap_role，替补队列请走 "
+             "update_fallback_queue",
+}
+
+
+def _validate_save_config_section(section, value):
+    """settings/browser/safety 白名单校验，返回错误字符串或 None。"""
+    if not isinstance(value, dict):
+        return f"配置段 {section} 必须是对象"
+    spec = _SAVE_CONFIG_SPECS[section]
+    for key, item in value.items():
+        if engine.is_secret_field_name(key):
+            return (f"{section}.{key} 疑似存放密钥，配置里不许存密钥；"
+                    "请用环境变量名引用")
+        if key not in spec:
+            return (f"{section} 含不允许保存的键 {key!r}"
+                    f"（只许 {'、'.join(sorted(spec))}）")
+        kind = spec[key][0]
+        if kind == "bool" and not isinstance(item, bool):
+            return f"{section}.{key} 必须是布尔值"
+        if kind == "int" and (isinstance(item, bool)
+                              or not isinstance(item, int)
+                              or not spec[key][1] <= item <= spec[key][2]):
+            return (f"{section}.{key} 必须是 "
+                    f"{spec[key][1]}..{spec[key][2]} 的整数")
+        if kind == "enum" and item not in spec[key][1]:
+            return (f"{section}.{key} 只许 "
+                    f"{'/'.join(sorted(spec[key][1]))}")
+        if kind == "str" and (not isinstance(item, str)
+                              or (spec[key][1] and not item.strip())
+                              or len(item) > 1000):
+            return f"{section}.{key} 必须是字符串"
+        if isinstance(item, str) and engine.looks_like_secret(item):
+            return (f"{section}.{key} 的值疑似密钥，拒绝保存；"
+                    "密钥请放系统环境变量")
+    return None
+
+
+def _validate_mcp_toggle(current, proposed):
+    """mcpServers 只许开关：与当前配置同序同内容，仅 enabled 可变。
+
+    这样网页端开关照常工作，但经桥接层新增服务器、改 command/
+    args/env、塞 apiKey 等字段一律拒绝（与当前不一致即拒），
+    不引入新内容。返回错误字符串或 None。
+    """
+    if not isinstance(proposed, list):
+        return "mcpServers 必须是列表"
+    current = current or []
+    if len(proposed) != len(current):
+        return ("MCP 服务器不许经 save_config 增删：新增/删除请手工"
+                "改 config.json 的 mcpServers 或用 Qt 版编辑，"
+                "网页端只许开关启用状态")
+    for old, new in zip(current, proposed):
+        if not isinstance(new, dict):
+            return "mcpServers 条目必须是对象"
+        if "enabled" in new and not isinstance(new["enabled"], bool):
+            return "MCP 服务器 enabled 必须是布尔值"
+        old_rest = {k: v for k, v in (old or {}).items()
+                    if k != "enabled"}
+        new_rest = {k: v for k, v in new.items() if k != "enabled"}
+        if new_rest != old_rest:
+            return ("MCP 服务器不许经 save_config 编辑：command/args/"
+                    "env 等字段变更请手工改 config.json 或用 Qt 版，"
+                    "网页端只许开关启用状态")
+    return None
 
 
 def _parse_iso(s):
@@ -83,6 +191,49 @@ def _elapsed_text(status):
 
 _JOB_HANDLE = None  # Job 句柄必须常驻：关掉它会立刻触发 KILL_ON_JOB_CLOSE
 
+# v3.3.1 切片3：进程清理保护状态可查（此前失败只留 stderr、fail-open，
+# 用户无从知道保护没生效）。三态：enabled 已启用 / unavailable 不可用
+# （Windows 上未启用或启用失败）/ not_applicable 非 Windows 不适用。
+# 状态只反映本进程实际结果，不阻断使用；前端状态栏+设置「关于」展示，
+# unavailable 时明显提示。detail 只含失败原因，不含任何密钥/路径敏感值。
+_JOB_STATE = {"attempted": False, "detail": ""}
+_JOB_LOCK = threading.Lock()
+_JOB_LABELS = {"enabled": "已启用", "unavailable": "不可用",
+               "not_applicable": "非 Windows 不适用"}
+
+
+def _set_job_state(attempted, detail):
+    with _JOB_LOCK:
+        _JOB_STATE["attempted"] = bool(attempted)
+        _JOB_STATE["detail"] = str(detail or "")
+
+
+def process_cleanup_status():
+    """进程清理保护三态：{status, label, detail}，供 get_state 带出。
+
+    Windows 上尚未调用 set_kill_on_close_job 时保护同样没生效，
+    按 unavailable 报（detail 说明未启用），不假装已启用。
+    """
+    if os.name != "nt":
+        return {"status": "not_applicable",
+                "label": _JOB_LABELS["not_applicable"],
+                "detail": "当前系统非 Windows，Job Object 进程清理"
+                          "保护不适用"}
+    if _JOB_HANDLE is not None:
+        return {"status": "enabled", "label": _JOB_LABELS["enabled"],
+                "detail": "平台退出时系统会终止员工进程树，不留孤儿进程"}
+    with _JOB_LOCK:
+        attempted = _JOB_STATE["attempted"]
+        detail = _JOB_STATE["detail"]
+    if not attempted:
+        detail = "尚未启用（启动入口未成功建立 Job Object），平台退出后" \
+                 "员工进程可能残留，需手动检查"
+    elif not detail:
+        detail = "Job Object 建立失败，平台退出后员工进程可能残留，" \
+                 "需手动检查"
+    return {"status": "unavailable",
+            "label": _JOB_LABELS["unavailable"], "detail": detail}
+
 
 def set_kill_on_close_job():
     """Windows：把当前进程加入设了 KILL_ON_JOB_CLOSE 的 Job Object。
@@ -91,13 +242,16 @@ def set_kill_on_close_job():
     员工子进程由 engine 以普通 subprocess.Popen 派生（无
     CREATE_BREAKAWAY_FROM_JOB），默认继承本进程的 Job，因此平台退出时
     员工进程树会被系统一并杀掉，不留孤儿。正常运行期间 Job 不做任何事。
-    非 Windows / 任何一步失败：静默返回 False 并 log，不挡启动。
+    非 Windows / 任何一步失败：返回 False 并 log，不挡启动（fail-open），
+    但结果记入 process_cleanup_status()，前端可见，不再只留 stderr。
     注意：句柄存模块全局永不关闭——提前关句柄等于提前触发杀进程。
     """
     global _JOB_HANDLE
     if _JOB_HANDLE is not None:
+        _set_job_state(True, "")
         return True
     if os.name != "nt":
+        _set_job_state(True, "")
         return False
     try:
         import ctypes
@@ -161,10 +315,13 @@ def set_kill_on_close_job():
             raise OSError(err, "AssignProcessToJobObject 失败"
                           "（可能已在不允许嵌套的 Job 里）")
         _JOB_HANDLE = job  # 常驻不关，进程退出时系统回收并杀掉 Job 内进程树
+        _set_job_state(True, "")
         return True
     except Exception as exc:  # noqa: BLE001 - 兜底机制失败不挡平台运行
         print(f"[bridge] Job Object kill-on-close 未生效：{exc}",
               file=sys.stderr)
+        _set_job_state(True, f"Job Object 建立失败（{exc}），平台退出后"
+                             "员工进程可能残留，需手动检查")
         return False
 
 
@@ -405,6 +562,12 @@ class Bridge:
                           for e in cfg.get("employees", [])],
             "roles": {r: self._role_employee(cfg, r)
                       for r in ("planner", "supervisor", "executor", "reviewer")},
+            # 旧 env 待手动迁移清单（只含变量名），前端可提示用户
+            # 把值设到系统环境变量；无待迁移时为空列表
+            "envMigrationPending": engine.pending_env_migrations(cfg),
+            # v3.3.1 切片3：进程清理保护三态（已启用/不可用/
+            # 非 Windows 不适用），状态栏与设置「关于」展示
+            "processCleanup": process_cleanup_status(),
             "running": sorted(self._running),
         }
 
@@ -1322,22 +1485,57 @@ class Bridge:
     def load_config(self):
         return self._cfg_snapshot()
 
+    def env_migration_pending(self):
+        """旧 env 待手动迁移清单（员工 id+变量名，不含值）。
+
+        配置加载时已把旧 env 值迁出活配置；清单里的变量须由用户
+        把值设到系统环境变量后重启平台，标记会自动清除。
+        """
+        cfg = self._cfg_snapshot()
+        return {"ok": True,
+                "pending": engine.pending_env_migrations(cfg),
+                "report": engine.last_env_migration_report()}
+
     def save_config(self, patch):
-        """合并保存设置面板的修改（settings/roles/employees/mcpServers 等）。"""
+        """合并保存设置面板的修改（v3.3.1 收紧，见模块头规格）。
+
+        只接受 settings/browser/safety 白名单键与 mcpServers 开关；
+        employees/connectors/roles 整表与未知顶层键一律拒绝并说明
+        应走的接口，不再 merged[key]=value 整表替换绕过员工原子
+        接口的完整校验。拒绝时内存/磁盘均不变。
+        """
         if not isinstance(patch, dict):
             return {"ok": False, "error": "配置格式不对"}
         with self._lock:
+            for key in patch:
+                if key in _SAVE_CONFIG_REJECTED:
+                    return {"ok": False,
+                            "error": _SAVE_CONFIG_REJECTED[key]}
+                if key not in _SAVE_CONFIG_SPECS \
+                        and key != "mcpServers":
+                    return {"ok": False,
+                            "error": f"不允许保存的配置段 {key!r}"
+                                     "（只许 settings/browser/safety/"
+                                     "mcpServers 开关）"}
+            for section in _SAVE_CONFIG_SPECS:
+                if section in patch:
+                    error = _validate_save_config_section(
+                        section, patch[section])
+                    if error:
+                        return {"ok": False, "error": error}
+            if "mcpServers" in patch:
+                error = _validate_mcp_toggle(
+                    self.cfg.get("mcpServers"), patch["mcpServers"])
+                if error:
+                    return {"ok": False, "error": error}
             merged = copy.deepcopy(self.cfg)
-            for key, value in patch.items():
-                if key in ("settings", "browser", "safety") \
-                        and isinstance(value, dict):
-                    merged.setdefault(key, {}).update(value)
-                elif key == "roles" and isinstance(value, dict):
-                    for role, rv in value.items():
-                        if isinstance(rv, dict):
-                            merged.setdefault("roles", {}).setdefault(role, {}).update(rv)
-                elif key in ("employees", "mcpServers", "connectors"):
-                    merged[key] = value
+            for section in _SAVE_CONFIG_SPECS:
+                if section in patch:
+                    merged.setdefault(section, {}).update(
+                        copy.deepcopy(patch[section]))
+            if "mcpServers" in patch:
+                merged["mcpServers"] = copy.deepcopy(
+                    patch["mcpServers"])
             try:
                 validated = engine.validate_config_dict(merged)
             except Exception as exc:

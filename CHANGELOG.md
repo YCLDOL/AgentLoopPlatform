@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.3.1
+### 安全收紧（GPT v3.3 审查整改）
+- **整表写入收紧**：桥接层 `save_config` 拒绝 employees/connectors/roles 整表与未知段，settings/browser/safety 走白名单校验，mcpServers 只许开关既有服务器的 enabled；员工增删改走原子接口、工位走换人/替补队列接口，正常设置保存与 MCP 开关不受影响
+- **整表校验完整化**：配置导入/恢复走完整 `validate_config_dict`——员工字段白名单、ID 格式、密钥类字段名拒绝，mcpServers/connectors 字段白名单+类型校验
+- **旧 env 实际值迁移**：存量员工旧 `env`（dict 或 `K=V` 行）在配置加载时自动迁移——非密钥与疑似密钥都只留变量名进 `envNames`、值删出活配置、留 `envMigrationPending` 待迁移标记，事务化保存+自动备份+审计（只记变量名、不记值），重复加载幂等；用户把值设进系统环境变量后标记自动清除，前端状态栏/设置页提示待迁移清单
+- **进程清理保护可见**：Job Object kill-on-close 三态（已启用/不可用/非 Windows 不适用）经 `get_state.processCleanup` 带出，状态栏与设置页展示，失败不再只留 stderr 静默 fail-open
+- **前端事件委托**：index.html 移除全部内联 handler 属性与 `.onclick` 赋值，动态数据只走 data-* + addEventListener 事件委托
+- 测试八组全过：test_engine 196 + test_memory_v29 76 + test_memory_v30 53 + test_onboarding_v30 41 + test_bridge_v301 25 + test_employee_v31 62 + test_performance_v33 29 + test_v331 100（其中 2 项为非 Windows 专属，Windows 上 98），共 582 项（Windows 580），CI 一并跑
+
 ## v3.3
 ### 员工绩效统计
 - **绩效聚合**：引擎新增只读 `employee_performance`，扫描历史任务的 `status.json` / `events.jsonl` / `audit.json` 聚合每位员工绩效，不新造埋点、不写盘；损坏任务跳过并计数，缺失记录如实提示

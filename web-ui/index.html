@@ -65,6 +65,9 @@ body.dragging .splitter::after{left:2px;width:3px;border-radius:2px;background:v
 .attn:hover{box-shadow:var(--shadow)}
 .attn b{color:var(--amber-text)}.attn span{color:var(--muted)}
 .attn.calm{background:var(--card2);border-color:var(--line)}.attn.calm b{color:var(--green-text)}
+.attn+.attn{margin-top:8px}
+.statusbar .cleanup-bad{background:var(--amber-soft);border:1px solid var(--amber-line);color:var(--amber-text);border-radius:var(--r-pill);padding:2px 10px;font-weight:700}
+.secret-tag{display:inline-block;background:rgba(255,59,48,.12);color:var(--red-text);font-size:12px;font-weight:700;border-radius:var(--r-pill);padding:1px 8px;margin-left:6px;white-space:nowrap}
 /* 主区 */
 .main{flex:1;display:flex;flex-direction:column;min-width:0;overflow-x:hidden}
 .ask{padding:24px 40px 4px;flex:none}
@@ -326,12 +329,12 @@ button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent-tex
 </style></head><body>
 <div class="titlebar">
  <span class="dot" style="background:#FF5F57"></span><span class="dot" style="background:#FEBC2E"></span><span class="dot" style="background:#28C840"></span>
- <b>AgentLoopPlatform</b><span class="ver">v3.3</span>
+ <b>AgentLoopPlatform</b><span class="ver">v3.3.1</span>
  <span class="sp"></span>
- <button class="tbtn" onclick="openPanel('employees')">员工</button>
- <button class="tbtn" onclick="openPanel('quota')">额度</button>
- <button class="tbtn" onclick="openPanel('settings')">设置</button>
- <button class="tbtn" id="themeBtn" onclick="toggleTheme()">深色</button>
+ <button class="tbtn" data-action="open-panel" data-kind="employees">员工</button>
+ <button class="tbtn" data-action="open-panel" data-kind="quota">额度</button>
+ <button class="tbtn" data-action="open-panel" data-kind="settings">设置</button>
+ <button class="tbtn" id="themeBtn" data-action="toggle-theme">深色</button>
 </div>
 <div class="body">
  <aside class="side" id="side"></aside>
@@ -342,8 +345,8 @@ button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent-tex
    <p>一句话说清目标，监工拆活、执行干活、审查验收，你只在关键处拍板。</p>
    <div class="input">
     <input id="askInput" placeholder="比如：把 E:\实验报告 里的 7 份文档转成 PDF 并按章节打包…">
-    <span class="chip" onclick="document.getElementById('adv').classList.toggle('open')">高级配置</span>
-    <button class="go" onclick="quickCreate()">派活</button>
+    <span class="chip" data-action="toggle-adv">高级配置</span>
+    <button class="go" data-action="quick-create">派活</button>
    </div>
    <div class="adv" id="adv"><div class="row">
     <label>监工 <span class="dd" data-name="supervisor" data-options="Antigravity|备用员工"></span></label>
@@ -355,9 +358,9 @@ button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent-tex
    <div class="suggest" id="suggest"></div>
   </div>
   <div class="viewbar">
-   <button class="tab on" data-v="flow" onclick="setView('flow')">对话</button>
-   <button class="tab" data-v="stations" onclick="setView('stations')">工位</button>
-   <button class="tab" data-v="devlog" onclick="setView('devlog')">开发者日志</button>
+   <button class="tab on" data-v="flow" data-action="set-view">对话</button>
+   <button class="tab" data-v="stations" data-action="set-view">工位</button>
+   <button class="tab" data-v="devlog" data-action="set-view">开发者日志</button>
   </div>
   <div class="track" id="track"></div>
   <div class="flow" id="flow"></div>
@@ -366,14 +369,14 @@ button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent-tex
   <div class="say" id="say">
    <div class="input">
     <input id="sayInput" placeholder="给监工留言…（下一轮执行前送达）">
-    <button class="go" onclick="sendSay()">发送</button>
+    <button class="go" data-action="send-say">发送</button>
    </div>
   </div>
  </main>
 </div>
 <div class="ctxmenu" id="ctxmenu"></div>
-<div class="panel" id="panel" onclick="if(event.target===this)closePanel()"><div class="box" id="panelBox"></div></div>
-<div class="dlg" id="dlg" onclick="if(event.target===this)dlgCancel()"><div class="box" id="dlgBox"></div></div>
+<div class="panel" id="panel"><div class="box" id="panelBox"></div></div>
+<div class="dlg" id="dlg"><div class="box" id="dlgBox"></div></div>
 <div class="statusbar" id="statusbar"></div>
 <div class="toast" id="toast"></div>
 <script>
@@ -385,13 +388,17 @@ button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent-tex
    前端不暴露内部状态名（status 仅作逻辑判断）。
    ============================================================ */
 const MOCK_STATE = {
-  version: "v3.3",
+  version: "v3.3.1",
   attention: { total: 6, need: 2 },
   quota: {
     supervisor: { label: "监工额度", pct: 4, reset: "周四 00:11 恢复" },
     executor:   { label: "执行额度", pct: 62, reset: "" }
   },
   heartbeat: "心跳正常 · 2 秒前",
+  processCleanup: { status:"enabled", label:"已启用",
+    detail:"平台退出时系统会终止员工进程树，不留孤儿进程" },
+  envMigrationPending: [
+    { employeeId:"backup-cli", name:"BACKUP_CLI_TOKEN", suspectedSecret:true } ],
   tasks: [
     { id:"t1", name:"实验报告转 PDF", status:"blocked", group:"need",
       friendly:{label:"需要处理",glyph:"?",tone:"amber"},
@@ -799,15 +806,18 @@ function renderSide(state){
     h += `<h4>${label}</h4>`;
     for(const t of ts){
       const glyph = t.friendly.tone==="blue" ? "" : esc(t.friendly.glyph);
-      h += `<div class="task ${t.id===curTask?"on":""}" onclick="selectTask('${t.id}')" oncontextmenu="taskMenu(event,'${t.id}')">
-        <div class="t"><span class="g ${GLYPH_CLS[t.friendly.tone]}">${glyph}</span>${esc(t.name)}
-        ${t.badge?`<span class="badge">${t.badge}</span>`:""}</div>
+      h += `<div class="task ${t.id===curTask?"on":""}" data-task-id="${esc(t.id)}">
+        <div class="t"><span class="g ${GLYPH_CLS[t.friendly.tone] || "grey"}">${glyph}</span>${esc(t.name)}
+        ${t.badge?`<span class="badge">${esc(t.badge)}</span>`:""}</div>
         <div class="m">${esc(t.meta)}</div></div>`;
     }
   }
+  const envPending = envMigrationList(state);
+  if(envPending.length)
+    h += `<div class="attn" data-action="open-env-migration"><b>${envPending.length} 个环境变量待手动迁移</b><br><span>点开看哪些员工要把值设到系统环境变量</span></div>`;
   const need = state.attention.need;
   h += need
-    ? `<div class="attn" onclick="jumpNeed()"><b>${need} 个任务需要你</b><br><span>处理完团队就能继续干活</span></div>`
+    ? `<div class="attn" data-action="jump-need"><b>${esc(need)} 个任务需要你</b><br><span>处理完团队就能继续干活</span></div>`
     : `<div class="attn calm"><b>没有需要你处理的事</b><br><span>团队在正常干活</span></div>`;
   $("side").innerHTML = h;
 }
@@ -827,9 +837,9 @@ const AV = { me:["我","#1D1D1F"], supervisor:["监","#7D5BA6"], executor:["执"
 function renderFlow(task){
   let h = "";
   for(const m of task.messages){
-    const [ch,color] = AV[m.from];
+    const [ch,color] = AV[m.from] || ["?","#8E8E93"];
     const files = (m.files||[]).map(f=>
-      `<span class="file" data-path="${esc(f.path||"")}" onclick="openFile(this)">${esc(f.name)}${f.verified?' <span class="v">已验证</span>':''}</span>`).join("");
+      `<span class="file" data-action="open-file" data-path="${esc(f.path||"")}">${esc(f.name)}${f.verified?' <span class="v">已验证</span>':''}</span>`).join("");
     h += `<div class="msg ${m.from==="me"?"me":""}">
       <div class="av" style="background:${color}">${ch}</div>
       <div><div class="who">${esc(m.who)} · ${esc(m.time)}</div>
@@ -841,7 +851,7 @@ function renderFlow(task){
       <h3><span class="g amber" style="width:20px;height:20px;font-size:12px">?</span>${esc(d.title)}</h3>
       <p>${esc(d.reason)}</p>
       <div class="opts">${d.actions.map(a=>
-        `<button class="${a.rec?"rec":""} ${a.danger?"danger":""}" onclick="decide(this,'${a.id}','${esc(a.label)}')">${esc(a.label)}</button>`).join("")}
+        `<button class="${a.rec?"rec":""} ${a.danger?"danger":""}" data-action="decide" data-decision-id="${esc(a.id)}" data-label="${esc(a.label)}">${esc(a.label)}</button>`).join("")}
       </div></div>`;
   }
   if(task.memorySnapshot){
@@ -864,7 +874,7 @@ const ST_PILL = {done:["green","已完成"],now:["blue","工作中"],wait:["ambe
 const ST_COLOR = {planner:"#0071E3",supervisor:"#7D5BA6",executor:"#248A3D",reviewer:"#0A84FF"};
 function renderStations(task){
   $("stations").innerHTML = STATIONS.map(([key,label])=>{
-    const s = task.stations[key], [cls,txt] = ST_PILL[s.state];
+    const s = task.stations[key], [cls,txt] = ST_PILL[s.state] || ST_PILL.todo;
     return `<div class="st"><div class="bar-top" style="background:${ST_COLOR[key]}"></div>
       <h3>${label}<span class="pill ${cls}">${txt}</span></h3>
       <div class="emp">${esc(s.emp)}</div><p>${esc(s.desc)}</p></div>`;
@@ -874,17 +884,27 @@ function renderDevlog(task){
   $("devlog").innerHTML = "<pre>" + task.events.map(([t,ev,d])=>
     `${esc(t)}  <span class="ev">${esc(ev)}</span>  ${esc(d)}`).join("\n") + "</pre>";
 }
+const CLEANUP_LABELS = {enabled:"已启用", unavailable:"不可用",
+  not_applicable:"非 Windows 不适用"};
+function cleanupLabel(pc){
+  return CLEANUP_LABELS[pc && pc.status] || "未知";
+}
 function renderStatus(state){
   const q = state.quota;
   const bar = (item)=>{
     if(item.pct === null || item.pct === undefined)
       return `<span title="${esc(item.reset||"")}">${esc(item.label)} —</span>`;
-    const color = item.pct<15 ? "var(--amber)" : "var(--green)";
-    return `<span title="${esc(item.reset||"")}">${esc(item.label)}<span class="bar"><i style="width:${item.pct}%;background:${color}"></i></span> ${item.pct}%</span>`;
+    const pct = Math.max(0, Math.min(100, Number(item.pct) || 0));
+    const color = pct<15 ? "var(--amber)" : "var(--green)";
+    return `<span title="${esc(item.reset||"")}">${esc(item.label)}<span class="bar"><i style="width:${pct}%;background:${color}"></i></span> ${pct}%</span>`;
   };
+  const pc = state.processCleanup || {};
+  const cleanup = pc.status === "unavailable"
+    ? `<span class="cleanup-bad" title="${esc(pc.detail||"")}">进程清理保护：不可用</span>`
+    : `<span title="${esc(pc.detail||"")}">进程清理保护：${cleanupLabel(pc)}</span>`;
   $("statusbar").innerHTML = bar(q.supervisor) + bar(q.executor) +
-    `<span>${esc(state.heartbeat)}</span>
-     <span style="margin-left:auto">${state.attention.total} 个任务 · ${state.attention.need} 个需要你 · ${esc(state.version)}</span>`;
+    `<span>${esc(state.heartbeat)}</span>` + cleanup +
+    `<span style="margin-left:auto">${esc(state.attention.total)} 个任务 · ${esc(state.attention.need)} 个需要你 · ${esc(state.version)}</span>`;
 }
 async function refresh(){
   const state = await api.get_state();
@@ -936,20 +956,69 @@ function taskMenu(ev, id){
   const t = findTask(id);
   const menu = $("ctxmenu");
   const running = t && (t.status === "running" || t.status === "reviewing");
+  const act = (kind, label, danger) =>
+    `<button${danger ? ' class="danger"' : ""} data-action="task-action" data-kind="${kind}" data-task-id="${esc(id)}">${label}</button>`;
   menu.innerHTML = `
-    ${running
-      ? `<button class="danger" onclick="taskAction('stop','${id}')">停止</button>`
-      : `<button onclick="taskAction('run','${id}')">运行/重试</button>`}
-    <button onclick="taskAction('pin','${id}')">${t && t.pinned ? "取消置顶" : "置顶"}</button>
-    <button onclick="taskAction('rename','${id}')">重命名</button>
-    <button onclick="taskAction('archive','${id}')">${t && t.archived ? "取消归档" : "归档"}</button>
-    <button class="danger" onclick="taskAction('delete','${id}')">删除</button>`;
+    ${running ? act("stop", "停止", true) : act("run", "运行/重试")}
+    ${act("pin", t && t.pinned ? "取消置顶" : "置顶")}
+    ${act("rename", "重命名")}
+    ${act("archive", t && t.archived ? "取消归档" : "归档")}
+    ${act("delete", "删除", true)}`;
   menu.classList.add("open");
   const w = menu.offsetWidth, h = menu.offsetHeight;
   menu.style.left = Math.min(ev.clientX, innerWidth - w - 8) + "px";
   menu.style.top = Math.min(ev.clientY, innerHeight - h - 8) + "px";
 }
 function closeCtxMenu(){ $("ctxmenu").classList.remove("open"); }
+/* v3.3.1 切片4：全部点击/变更走 addEventListener + dataset 事件委托，
+   动态数据（任务/员工/记忆 id、决策 label、文件名等）只进 data-* 属性
+   （esc 转义、dataset 读回原值），不再拼进内联 handler 字符串。
+   静态按钮同样 data-action 委托，全文件无内联 handler 属性。 */
+function onActionClick(ev){
+  const el = ev.target.closest && ev.target.closest("[data-action]");
+  if(!el) return;
+  const a = el.dataset.action;
+  if(a === "open-panel") openPanel(el.dataset.kind);
+  else if(a === "toggle-theme") toggleTheme();
+  else if(a === "toggle-adv") $("adv").classList.toggle("open");
+  else if(a === "quick-create") quickCreate();
+  else if(a === "send-say") sendSay();
+  else if(a === "set-view") setView(el.dataset.v);
+  else if(a === "jump-need") jumpNeed();
+  else if(a === "open-env-migration") openPanel("employees");
+  else if(a === "open-file") openFile(el);
+  else if(a === "decide") decide(el, el.dataset.decisionId, el.dataset.label);
+  else if(a === "task-action") taskAction(el.dataset.kind, el.dataset.taskId);
+  else if(a === "suggest"){
+    $("askInput").value = el.dataset.text || "";
+    $("askInput").focus();
+  }
+  else if(a === "close-panel") closePanel();
+  else if(a === "set-category") setCategory(el.dataset.cat);
+  else if(a === "save-settings") saveSettings();
+  else if(a === "mem-review") memReview(el.dataset.id, el.dataset.review);
+  else if(a === "mem-undo") memUndo(el.dataset.id);
+  else if(a === "run-sample") runSample(el.dataset.mode);
+  else if(a === "data-action") dataAction(el.dataset.kind);
+}
+document.addEventListener("click", onActionClick);
+document.addEventListener("change", ev=>{
+  const el = ev.target.closest && ev.target.closest('[data-action="toggle-mcp"]');
+  if(el) toggleMcp(parseInt(el.dataset.idx), el.checked);
+});
+/* 左栏任务：点击选中、右键菜单，id 只走 dataset */
+$("side").addEventListener("click", ev=>{
+  if(!ev.target.closest || ev.target.closest("[data-action]")) return;
+  const t = ev.target.closest(".task[data-task-id]");
+  if(t) selectTask(t.dataset.taskId);
+});
+$("side").addEventListener("contextmenu", ev=>{
+  const t = ev.target.closest && ev.target.closest(".task[data-task-id]");
+  if(t) taskMenu(ev, t.dataset.taskId);
+});
+/* 面板/弹窗点遮罩关闭（原内联 handler 改监听） */
+$("panel").addEventListener("click", ev=>{ if(ev.target === $("panel")) closePanel(); });
+$("dlg").addEventListener("click", ev=>{ if(ev.target === $("dlg")) dlgCancel(); });
 document.addEventListener("click", closeCtxMenu);
 document.addEventListener("contextmenu", e=>{ if(!e.target.closest(".task")) closeCtxMenu(); });
 document.addEventListener("keydown", e=>{ if(e.key==="Escape"){ if($("dlg").classList.contains("open")) dlgCancel(); closeCtxMenu(); closeDropdowns(null); } });
@@ -973,14 +1042,15 @@ function askDialog({title, body, input, okLabel, danger}){
     const inp = $("dlgInput");
     if(inp){ inp.focus(); inp.select();
       inp.addEventListener("keydown", e=>{ if(e.key==="Enter") $("dlgOk").click(); }); }
-    $("dlgCancel").onclick = dlgCancel;
-    $("dlgOk").onclick = ()=>{ const v = inp ? inp.value.trim() : true;
-      $("dlg").classList.remove("open"); dlgResolve = null; resolve(v); };
+    $("dlgCancel").addEventListener("click", dlgCancel);
+    $("dlgOk").addEventListener("click", ()=>{ const v = inp ? inp.value.trim() : true;
+      $("dlg").classList.remove("open"); dlgResolve = null; resolve(v); });
   });
 }
 async function refreshSettingsInPlace(){
   if(!$("panel").classList.contains("open") || !setCache) return;
   const [cfg, stats, state] = [await api.load_config(), await api.data_stats(), await api.get_state()];
+  if(!state.archived_tasks) state.archived_tasks = (state.tasks || []).filter(t=>t.archived);
   if(!$("panel").classList.contains("open")) return;
   setCache.cfg = cfg; setCache.stats = stats; setCache.state = state;
   const n = (state.archived_tasks||[]).length;
@@ -1116,7 +1186,7 @@ function toggleTheme(){
   if(IS_REAL()) api.save_config({settings:{theme: dark ? "macos_dark" : "macos_light"}});
 }
 $("suggest").innerHTML = ["整理下载文件夹","写一份课程总结","检查这段代码"]
-  .map(s=>`<span onclick="document.getElementById('askInput').value='${s}';document.getElementById('askInput').focus()">${s}</span>`).join("");
+  .map(s=>`<span data-action="suggest" data-text="${esc(s)}">${esc(s)}</span>`).join("");
 /* 自定义圆角下拉：同一时间只开一个，点外/Esc 关闭，方向键+回车可操作 */
 function closeDropdowns(except){
   document.querySelectorAll(".dd.open").forEach(d=>{ if(d!==except) d.classList.remove("open"); });
@@ -1214,10 +1284,10 @@ async function openPanel(kind){
   $("panel").classList.add("open");
   box.innerHTML = `<div class="set-head"><div><h2>设置</h2>
       <div class="sub2">保存后立即生效，写回 config.json</div></div>
-      <button class="set-close" onclick="closePanel()" title="关闭">✕</button></div>
+      <button class="set-close" data-action="close-panel" title="关闭">✕</button></div>
     <div class="set-wrap">
       <nav class="set-nav"><div class="cap">设置</div>
-        ${SET_CATS.map(c=>`<button class="set-item" data-cat="${c.id}" onclick="setCategory('${c.id}')">
+        ${SET_CATS.map(c=>`<button class="set-item" data-cat="${esc(c.id)}" data-action="set-category">
           <svg viewBox="0 0 24 24">${c.icon}</svg>${c.name}
           ${c.id==="archived" ? '<span class="cnt" id="archCnt" style="display:none"></span>' : ""}
         </button>`).join("")}
@@ -1225,6 +1295,7 @@ async function openPanel(kind){
       <div class="set-main" id="setMain"><div class="sub2">读取中…</div></div>
     </div>`;
   const [cfg, stats, state] = [await api.load_config(), await api.data_stats(), await api.get_state()];
+  if(!state.archived_tasks) state.archived_tasks = (state.tasks || []).filter(t=>t.archived);
   setCache = {cfg, stats, state};
   const n = (state.archived_tasks||[]).length;
   const cnt = $("archCnt");
@@ -1255,23 +1326,66 @@ function renderSetCat(keepScroll){
 function restoreSetScroll(main, keepScroll){
   if(main && keepScroll) main.scrollTop = keepScroll;
 }
+/* v3.3.1 切片3：旧 env 待迁移提示 + 进程清理保护状态行。
+   清单只含员工 id/变量名/疑似密钥标记（后端不带值）；无待迁移不显示。 */
+function envMigrationList(state){
+  const list = state && state.envMigrationPending;
+  return Array.isArray(list) ? list : [];
+}
+function envEmpName(id){
+  const e = empById(id);
+  if(e) return e.name || id;
+  const s = ((lastState && lastState.employees) || []).find(x=>x.id===id);
+  return (s && (s.name || id)) || id || "未知员工";
+}
+function envMigrationHtml(state){
+  const list = envMigrationList(state);
+  if(!list.length) return "";
+  const items = list.map(m=>{
+    if(m.unparseable || !m.name)
+      return `<li><b>${esc(envEmpName(m.employeeId))}</b>（${esc(m.employeeId || "")}）：旧 env 无法解析，请手工检查该员工配置，把值改设到系统环境变量</li>`;
+    return `<li><b>${esc(envEmpName(m.employeeId))}</b>（${esc(m.employeeId || "")}）：变量 <span class="mono">${esc(m.name)}</span>`
+      + (m.suspectedSecret ? '<span class="secret-tag">疑似密钥</span>' : "")
+      + (m.invalidName ? '<span class="secret-tag">变量名不合法</span>' : "")
+      + "</li>";
+  }).join("");
+  return `<div class="warn-box"><b>有 ${list.length} 个旧环境变量待手动迁移</b>
+    <div>旧版把值存在 config.json 里，现已只保留变量名、值已移出活配置。请把下面每个变量的值设到<b>系统环境变量</b>后重启平台，标记会自动清除；标「疑似密钥」的尤其不要再写回配置文件。</div>
+    <ul>${items}</ul>
+    <div style="margin-top:6px">迁移完成后请<b>删除旧的配置备份</b>（config-backups 目录里的旧文件可能还含旧值），避免密钥留在磁盘上。</div></div>`;
+}
+function renderEnvMigrationBox(){
+  const el = $("envMigrationBox");
+  if(el) el.innerHTML = envMigrationHtml(setCache && setCache.state);
+}
+function cleanupRowHtml(state){
+  const pc = (state && state.processCleanup) || {};
+  const bad = pc.status === "unavailable";
+  return `<div class="row2"><span class="grow">进程清理保护：<b${bad ? ' style="color:var(--red-text)"' : ""}>${cleanupLabel(pc)}</b>`
+    + (bad ? '<span class="secret-tag">需留意</span>' : "")
+    + `<br><span class="dim">${esc(pc.detail || "平台退出时终止员工进程树的状态")}`
+    + (bad ? "。不影响正常使用，但退出平台后请检查是否有员工进程残留。" : "")
+    + "</span></span></div>";
+}
 function renderSetGeneral(main){
   const st = setCache.cfg.settings || {};
   const v = setPending || {theme: document.documentElement.dataset.theme === "dark" ? "macos_dark" : "macos_light",
     approvalGate: st.approvalGate !== false, maxRounds: st.maxRounds || 2,
     reviewMaxRounds: st.reviewMaxRounds ?? 2};
   main.innerHTML = `<h3>通用</h3><div class="sub2">外观与派活规则</div>
+    ${envMigrationHtml(setCache.state)}
     <div class="row2"><span class="grow">主题</span>
       <span class="dd" data-name="setTheme"></span></div>
     <div class="row2"><span class="grow">高风险审批闸门<br><span class="dim">删除/发布/付款等先等你批准</span></span>
       <input type="checkbox" id="setGate" ${v.approvalGate?"checked":""}></div>
     <div class="row2"><span class="grow">最大返工轮次</span>
-      <input type="number" id="setRounds" min="1" max="9" value="${v.maxRounds}" style="width:70px"></div>
+      <input type="number" id="setRounds" min="1" max="9" value="${esc(v.maxRounds)}" style="width:70px"></div>
     <div class="row2" style="border:none"><span class="grow">审查返工上限</span>
-      <input type="number" id="setReviewRounds" min="0" max="9" value="${v.reviewMaxRounds}" style="width:70px"></div>
+      <input type="number" id="setReviewRounds" min="0" max="9" value="${esc(v.reviewMaxRounds)}" style="width:70px"></div>
+    ${cleanupRowHtml(setCache.state)}
     <div class="acts">
-      <button class="chip" onclick="closePanel()">取消</button>
-      <button class="go" onclick="saveSettings()">保存</button>
+      <button class="chip" data-action="close-panel">取消</button>
+      <button class="go" data-action="save-settings">保存</button>
     </div>`;
   initDropdown(main.querySelector('[data-name="setTheme"]'),
     [{v:"macos_light",label:"浅色"},{v:"macos_dark",label:"深色"}], v.theme);
@@ -1698,10 +1812,10 @@ function openEmpForm(mode, id){
   initDropdown(typeDd, [{v:"cli",label:"CLI"},{v:"api",label:"API"},{v:"manual",label:"Manual"}],
     v.type || "cli", toggleTypes);
   toggleTypes(v.type || "cli");
-  $("f-cancel").onclick = dlgCancel;
-  $("f-validate").onclick = ()=>validateEmpForm(true);
-  $("f-save").onclick = saveEmpForm;
-  $("f-test").onclick = ()=>{ if(formCtx && formCtx.id) openAdmission(formCtx.id, 3); };
+  $("f-cancel").addEventListener("click", dlgCancel);
+  $("f-validate").addEventListener("click", ()=>validateEmpForm(true));
+  $("f-save").addEventListener("click", saveEmpForm);
+  $("f-test").addEventListener("click", ()=>{ if(formCtx && formCtx.id) openAdmission(formCtx.id, 3); });
   const nameInp = $("f-name");
   if(nameInp) nameInp.focus();
 }
@@ -1830,8 +1944,8 @@ function openAdmission(id, level, confirmed){
     v=>{ admissionCtx.level = parseInt(v);
          admissionCtx.confirmed = false;
          $("admRows").innerHTML = admissionRows(lastAdmission[id], false, admissionCtx.level); });
-  $("adm-close").onclick = dlgCancel;
-  $("adm-start").onclick = ()=>startAdmission();
+  $("adm-close").addEventListener("click", dlgCancel);
+  $("adm-start").addEventListener("click", ()=>startAdmission());
 }
 async function startAdmission(){
   if(!admissionCtx || admissionCtx.running) return;
@@ -1881,6 +1995,7 @@ function onAdmissionResult(result){
 async function renderSetEmployees(main, keepScroll){
   if($("empList") && $("quotaList") && $("roleList")){
     /* 原地刷新：结构已在，只更新各列表，不重建容器、不塌缩高度、保留滚动 */
+    renderEnvMigrationBox();
     renderEmpList(); renderRoleList(); renderBackupList();
     if(lastQuotaHtml !== null) $("quotaList").innerHTML = lastQuotaHtml;
     restoreSetScroll(main, keepScroll);
@@ -1888,6 +2003,7 @@ async function renderSetEmployees(main, keepScroll){
   }
   main.innerHTML = `<h3>员工与额度</h3>
     <div class="sub2">员工增删改、岗位更换、替补队列、登录状态与配置备份都在这里，保存后立即生效。健康与就绪检查后台刷新，结果推送更新。</div>
+    <div id="envMigrationBox"></div>
     <div class="sec-head" style="margin-top:4px"><h4>员工</h4><span class="sp"></span>
       <button class="mini" id="empRecheck">重新检测</button>
       <button class="mini primary" id="empAdd">＋ 添加员工</button></div>
@@ -1903,20 +2019,21 @@ async function renderSetEmployees(main, keepScroll){
       <button class="mini" id="backupRestorePrev">恢复上一版</button></div>
     <div class="sub2">每次保存配置会自动备份上一版；恢复前会先备份当前版，恢复本身可再恢复回来。</div>
     <div id="backupList"><div class="sub2">读取中…</div></div>`;
-  $("empAdd").onclick = ()=>openEmpForm("add");
-  $("empRecheck").onclick = async ev=>{
-    ev.currentTarget.disabled = true;
+  $("empAdd").addEventListener("click", ()=>openEmpForm("add"));
+  $("empRecheck").addEventListener("click", async ev=>{
+    const btn = ev.currentTarget; /* currentTarget 跨 await 会变 null，先存引用 */
+    btn.disabled = true;
     toast("重新检测中…");
     await fetchEmpExtras();
-    ev.currentTarget.disabled = false;
+    btn.disabled = false;
     toast("检测已刷新");
-  };
-  $("backupRestorePrev").onclick = ()=>backupRestore(null);
-  $("empList").onclick = ev=>{
+  });
+  $("backupRestorePrev").addEventListener("click", ()=>backupRestore(null));
+  $("empList").addEventListener("click", ev=>{
     const btn = ev.target.closest("[data-act]");
     if(btn) empAction(btn.dataset.act, btn.dataset.id, btn);
-  };
-  $("roleList").onclick = ev=>{
+  });
+  $("roleList").addEventListener("click", ev=>{
     const btn = ev.target.closest("[data-fb]");
     if(!btn || btn.disabled) return;
     const role = btn.dataset.role;
@@ -1931,11 +2048,12 @@ async function renderSetEmployees(main, keepScroll){
     else if(btn.dataset.fb === "up") [queue[idx-1], queue[idx]] = [queue[idx], queue[idx-1]];
     else if(btn.dataset.fb === "down") [queue[idx+1], queue[idx]] = [queue[idx], queue[idx+1]];
     fallbackOp(role, queue);
-  };
-  $("backupList").onclick = ev=>{
+  });
+  $("backupList").addEventListener("click", ev=>{
     const btn = ev.target.closest("[data-backup]");
     if(btn) backupRestore(btn.dataset.backup);
-  };
+  });
+  renderEnvMigrationBox();
   renderEmpList(); renderRoleList(); renderBackupList();
   restoreSetScroll(main, keepScroll);
   await fetchEmpExtras();
@@ -2158,10 +2276,10 @@ async function renderSetMemory(main, keepScroll){
   }
   const project = mem.project || [], task = mem.task || [], counts = mem.counts || {};
   const cntBits = [];
-  if(counts.project !== undefined) cntBits.push(`项目记忆 ${counts.project}`);
-  if(counts.task !== undefined) cntBits.push(`任务经验 ${counts.task}`);
-  if(counts.candidate !== undefined) cntBits.push(`待审核 ${counts.candidate}`);
-  if(counts.deprecated) cntBits.push(`已弃用 ${counts.deprecated}`);
+  if(counts.project !== undefined) cntBits.push(`项目记忆 ${esc(counts.project)}`);
+  if(counts.task !== undefined) cntBits.push(`任务经验 ${esc(counts.task)}`);
+  if(counts.candidate !== undefined) cntBits.push(`待审核 ${esc(counts.candidate)}`);
+  if(counts.deprecated) cntBits.push(`已弃用 ${esc(counts.deprecated)}`);
   let h = cntBits.length
     ? `<div class="mem-meta" style="margin:0 0 6px">${cntBits.map(c=>`<span class="ready-chip">${esc(c)}</span>`).join("")}</div>` : "";
   const candidates = task.filter(t=>t.status === "candidate");
@@ -2175,8 +2293,8 @@ async function renderSetMemory(main, keepScroll){
       ${t.goal ? `<br><span class="mem-text dim">目标：${esc(t.goal)}</span>` : ""}
       <span class="mem-meta">${memStatusPill(t)}${memConfidence(t.confidence) ? `<span class="dim">${memConfidence(t.confidence)}</span>` : ""}</span>
       ${memSourceLine(t)}${conf}
-      <span class="mem-meta"><button class="chip" onclick="memReview('${esc(t.id)}','approve')">确认入库</button>
-      <button class="chip" onclick="memReview('${esc(t.id)}','reject')">拒绝</button></span>
+      <span class="mem-meta"><button class="chip" data-action="mem-review" data-id="${esc(t.id)}" data-review="approve">确认入库</button>
+      <button class="chip" data-action="mem-review" data-id="${esc(t.id)}" data-review="reject">拒绝</button></span>
     </span></div>`;
   }).join("") : '<div class="empty-box">没有待审核的候选记忆</div>';
   h += `<div class="mem-sec">项目记忆</div>`;
@@ -2184,7 +2302,7 @@ async function renderSetMemory(main, keepScroll){
       <span class="mem-text">${esc(m.text || m.title || "")}</span>
       <span class="mem-meta">${m.category ? `<span class="ready-chip">${esc(m.category)}</span>` : ""}
       ${memStatusPill(m)}${memConfidence(m.confidence) ? `<span class="dim">${memConfidence(m.confidence)}</span>` : ""}
-      ${m.reviewedBy ? `<button class="chip" onclick="memUndo('${esc(m.id)}')">撤销审核</button>` : ""}</span>
+      ${m.reviewedBy ? `<button class="chip" data-action="mem-undo" data-id="${esc(m.id)}">撤销审核</button>` : ""}</span>
       ${memSourceLine(m)}
     </span></div>`).join("")
     : '<div class="empty-box">还没有项目记忆</div>';
@@ -2192,7 +2310,7 @@ async function renderSetMemory(main, keepScroll){
     h += `<div class="mem-sec">任务经验（已处理）</div>` + rest.map(t=>
       `<div class="row2"><span class="grow"><b>${esc(t.title || "未命名任务")}</b>
         <span class="mem-meta">${memStatusPill(t)}
-        ${t.reviewedBy ? `<button class="chip" onclick="memUndo('${esc(t.id)}')">撤销审核</button>` : ""}</span>
+        ${t.reviewedBy ? `<button class="chip" data-action="mem-undo" data-id="${esc(t.id)}">撤销审核</button>` : ""}</span>
         ${memSourceLine(t)}</span></div>`).join("");
   }
   $("memBody").innerHTML = h;
@@ -2210,7 +2328,7 @@ async function renderSetOnboarding(main, keepScroll){
   }
   const ov = ob.overall || {};
   const icon = {done:"✓", todo:"○", blocked:"—"};
-  let h = `<div class="mem-meta" style="margin:0 0 6px"><span class="ready-chip ${ov.complete ? "ok" : ""}">进度 ${ov.doneCount ?? 0}/${ov.totalCount ?? 5} · ${ov.percent ?? 0}%</span>
+  let h = `<div class="mem-meta" style="margin:0 0 6px"><span class="ready-chip ${ov.complete ? "ok" : ""}">进度 ${esc(ov.doneCount ?? 0)}/${esc(ov.totalCount ?? 5)} · ${esc(ov.percent ?? 0)}%</span>
     ${ob.pending ? '<span class="dim">就绪检测刷新中…</span>' : ""}</div>`;
   h += (ob.steps || []).map(st=>`<div class="row2"><span class="grow">
     <b>${icon[st.state] || "○"} ${esc(st.title)}</b><br>
@@ -2220,10 +2338,10 @@ async function renderSetOnboarding(main, keepScroll){
   h += `<div class="mem-sec">示例任务</div>
     <div class="row2"><span class="grow"><b>Mock 演示</b><br>
       <span class="dim">假员工跑通派活→执行→审查全闭环，不调用真实 CLI、不消耗额度。</span></span>
-      <button class="go" onclick="runSample('mock')">一键跑通</button></div>
+      <button class="go" data-action="run-sample" data-mode="mock">一键跑通</button></div>
     <div class="row2"><span class="grow"><b>真实模式</b><br>
       <span class="dim">用当前员工配置创建示例任务，会消耗 agy/CodeBuddy 额度；只创建不自动运行，确认后再右键运行。</span></span>
-      <button class="chip" onclick="runSample('real')">创建真实示例</button></div>`;
+      <button class="chip" data-action="run-sample" data-mode="real">创建真实示例</button></div>`;
   h += `<div class="mem-sec">安装与登录指引（只展示，不代装）</div>`;
   h += (ob.guides || []).map(g=>`<div class="row2"><span class="grow"><b>${esc(g.name || g.employeeId)}</b>
     ${(g.install || []).map(x=>`<br><span class="dim">安装：${esc(x)}</span>`).join("")}
@@ -2253,7 +2371,7 @@ function renderSetMcp(main){
         <span class="grow"><b>${esc(s.name||"未命名")}</b><br>
         <span class="dim">${esc(s.command||"")} ${esc(Array.isArray(s.args)?s.args.join(" "):(s.args||""))}</span></span>
         <span class="dim">${s.enabled===false?"已停用":"已启用"}</span>
-        <input type="checkbox" ${s.enabled===false?"":"checked"} onchange="toggleMcp(${i},this.checked)">
+        <input type="checkbox" ${s.enabled===false?"":"checked"} data-action="toggle-mcp" data-idx="${i}">
       </div>`).join("")
       : '<div class="empty-box">还没有 MCP 服务器<br><span class="dim">在 config.json 的 mcpServers 里添加（name / command / args），重启后在这里开关。</span></div>'}`;
 }
@@ -2273,9 +2391,9 @@ function renderSetArchived(main){
     ${archived.length ? archived.map(t=>`<div class="arch-row">
         <span class="grow"><span class="nm">${esc(t.name)}</span><br>
           <span class="dim">${esc(t.meta||"")}</span></span>
-        <button class="icon-btn danger" title="删除" onclick="taskAction('delete','${t.id}')">
+        <button class="icon-btn danger" title="删除" data-action="task-action" data-kind="delete" data-task-id="${esc(t.id)}">
           <svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13a1.5 1.5 0 0 0 1.5 1.5h7A1.5 1.5 0 0 0 17 20l1-13M10 11v6M14 11v6"/></svg></button>
-        <button class="icon-btn" title="恢复" onclick="taskAction('archive','${t.id}')">
+        <button class="icon-btn" title="恢复" data-action="task-action" data-kind="archive" data-task-id="${esc(t.id)}">
           <svg viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 2 6M4 16v-6h6"/></svg></button>
       </div>`).join("")
       : '<div class="empty-box">没有已归档任务</div>'}`;
@@ -2284,19 +2402,20 @@ function renderSetData(main){
   const stats = setCache.stats;
   main.innerHTML = `<h3>数据</h3><div class="sub2">任务文件与导出</div>
     <div class="row2"><span class="grow">任务数据<br>
-      <span class="dim">${stats.total} 个任务（归档 ${stats.archived}）· ${stats.sizeMB} MB · ${esc(stats.tasksDir)}</span></span></div>
+      <span class="dim">${esc(stats.total)} 个任务（归档 ${esc(stats.archived)}）· ${esc(stats.sizeMB)} MB · ${esc(stats.tasksDir)}</span></span></div>
     <div class="acts" style="justify-content:flex-start">
-      <button class="chip" onclick="dataAction('export')">导出全部任务 zip</button>
-      <button class="chip" onclick="dataAction('clear')">清空已归档</button>
+      <button class="chip" data-action="data-action" data-kind="export">导出全部任务 zip</button>
+      <button class="chip" data-action="data-action" data-kind="clear">清空已归档</button>
     </div>`;
 }
 function renderSetAbout(main){
-  const ver = (setCache.state && setCache.state.version) || "v3.3";
+  const ver = (setCache.state && setCache.state.version) || "v3.3.1";
   main.innerHTML = `<h3>关于</h3><div class="sub2">AgentLoopPlatform ${esc(ver)}</div>
     <div class="row2"><span class="grow">以验收契约为核心、由真实 CLI 员工组成的自动化任务交付平台<br>
       <span class="dim">你当老板定目标，监工拆活派活，执行干活，审查按验收标准把关。</span></span></div>
-    <div class="row2" style="border:none"><span class="grow">前端<br>
-      <span class="dim">pywebview + 系统 WebView2 网页渲染；Qt 版保留为回退。</span></span></div>`;
+    <div class="row2"><span class="grow">前端<br>
+      <span class="dim">pywebview + 系统 WebView2 网页渲染；Qt 版保留为回退。</span></span></div>
+    ${cleanupRowHtml(setCache.state)}`;
 }
 async function saveSettings(){
   capturePending();
