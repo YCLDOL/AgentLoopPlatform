@@ -2326,10 +2326,31 @@ def main():
                     engine._task_key(d24)) is not None:
                 break
             time.sleep(0.1)
-        stop_res = engine.stop_task(cfg24, t24["id"], path24)
-        th24.join(timeout=30)
+        # CI runner 上 PowerShell 启动慢，stop 杀进程后状态/事件/
+        # 线程退出可能慢于本地：给足确认窗口并轮询等齐（有上限，
+        # 超时仍按原断言失败，不放宽内容）。
+        stop_res = engine.stop_task(cfg24, t24["id"], path24,
+                                    wait_seconds=30)
+        deadline24 = time.time() + 60
+        while time.time() < deadline24:
+            st24 = json.loads((d24 / "status.json").read_text(
+                encoding="utf-8"))
+            ev24 = [e.get("type") for e in engine.read_events(d24)]
+            if (st24["status"] == "interrupted"
+                    and "task_stopped" in ev24
+                    and not th24.is_alive()):
+                break
+            time.sleep(0.2)
         st24 = json.loads((d24 / "status.json").read_text(encoding="utf-8"))
         ev24 = [e.get("type") for e in engine.read_events(d24)]
+        if not (stop_res["ok"] is True
+                and st24["status"] == "interrupted"
+                and "task_stopped" in ev24
+                and not th24.is_alive()
+                and run24.get("status") == "interrupted"):
+            print(f"  [diag] stop_res={stop_res} status={st24['status']} "
+                  f"thread_alive={th24.is_alive()} "
+                  f"run_status={run24.get('status')} events={ev24}")
         check("停止运行中任务：进程终止、状态 interrupted、task_stopped 事件、线程退出",
               stop_res["ok"] is True
               and st24["status"] == "interrupted"

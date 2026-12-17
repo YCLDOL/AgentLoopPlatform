@@ -1517,11 +1517,21 @@ def spawn_with_timeout(command, cwd=None, timeout_ms=None, env=None, on_output=N
             proc.wait(timeout=10)
         except Exception:
             pass
+    # 两个 reader 共用一个 2 秒上限（顺序各等 2 秒最坏拖 4 秒，
+    # stop_task 的状态确认窗口会被吃掉大半）。
+    _join_deadline = time.monotonic() + 2
     for t in threads:
-        t.join(timeout=2)
+        t.join(timeout=max(0.0, _join_deadline - time.monotonic()))
     # 显式关管道句柄：子进程被杀后若孙进程仍持有 stdout/stderr，
-    # 不关会让任务目录/文件句柄在 Windows 上延迟释放（WinError 32）
-    for stream in (proc.stdout, proc.stderr):
+    # 不关会让任务目录/文件句柄在 Windows 上延迟释放（WinError 32）。
+    # 但 reader 线程还堵在 readline 上时 close() 会等它的锁，
+    # 直到孙进程退出才返回——stop 杀掉 PowerShell 后、python 孙
+    # 进程在 taskkill 枚举之后才拉起时就会这样挂住 run_task，
+    # 状态迟迟落不到 interrupted（CI 时序失败根因）。reader 是
+    # daemon 线程，孙进程退出后自然 EOF 收尾，这里只关已读完的。
+    for t, stream in zip(threads, (proc.stdout, proc.stderr)):
+        if t.is_alive():
+            continue
         try:
             if stream:
                 stream.close()
