@@ -304,7 +304,10 @@ def mark_sample_done(cfg):
 # 双引号、$、反引号与花括号（花括号会被 engine 的命令占位符校验
 # 误判），dict 一律用 dict(...) 构造。监工从任务配置快照里读出
 # 执行员工的 -c 代码并以子进程派活，执行员工产出 hello.txt，
-# 审查员工按 engine 的证据规则写 review.json。监工须捕获执行子进程
+# 审查员工按 engine 的证据规则写 review.json：briefHash/
+# acceptanceHash 取 status.json 里建任务时冻结的值（不重算当前
+# brief.md/acceptance.md 哈希，与真实 Reviewer 的证据绑定一致）。
+# 监工须捕获执行子进程
 # 输出再在 PASS 之后打印：engine 只认监工 stdout 首行为 verdict。
 _MOCK_EXECUTOR_CODE = (
     "from pathlib import Path; "
@@ -355,21 +358,21 @@ _MOCK_REVIEWER_CODE = (
     "import hashlib, json; "
     "from pathlib import Path; "
     "from datetime import datetime, timezone; "
-    "att = json.loads(Path('status.json').read_text(encoding='utf-8'))"
-    ".get('attemptId') or 'attempt_001'; "
+    "st = json.loads(Path('status.json').read_text(encoding='utf-8')); "
+    "att = st.get('attemptId') or 'attempt_001'; "
     "hello = Path('hello.txt'); "
     "assert hello.is_file() and 'Hello, AgentLoopPlatform' in "
     "hello.read_text(encoding='utf-8'); "
-    "acc = hashlib.sha256(Path('acceptance.md')"
-    ".read_text(encoding='utf-8', errors='replace')"
-    ".encode('utf-8')).hexdigest(); "
+    "brief = st.get('briefHash'); "
+    "acc = st.get('acceptanceHash'); "
     "arts = dict(); "
     "arts['hello.txt'] = hashlib.sha256(hello.read_bytes()).hexdigest(); "
     "now = datetime.now(timezone.utc).isoformat()"
     ".replace('+00:00', 'Z'); "
     "Path('review.json').write_text(json.dumps(dict(schema=1, "
-    "attemptId=att, verdict='PASS', findings=[], acceptanceHash=acc, "
-    "artifactHashes=arts, reviewedAt=now)), encoding='utf-8'); "
+    "attemptId=att, verdict='PASS', findings=[], briefHash=brief, "
+    "acceptanceHash=acc, artifactHashes=arts, reviewedAt=now)), "
+    "encoding='utf-8'); "
     "print('PASS'); "
     "print('mock reviewer verified hello.txt')"
 )

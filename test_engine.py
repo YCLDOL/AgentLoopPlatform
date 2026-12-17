@@ -49,6 +49,7 @@ FAKE_REVIEW_FIELDS = (
     "except Exception:\n"
     "    pass\n"
     "_acc = _hl.sha256(_P('acceptance.md').read_bytes()).hexdigest() if _P('acceptance.md').exists() else _hl.sha256(b'').hexdigest()\n"
+    "_brief = _hl.sha256(_P('brief.md').read_bytes()).hexdigest() if _P('brief.md').exists() else _hl.sha256(b'').hexdigest()\n"
     "_arts = {}\n"
     "for _rp in (sorted(_P('executor').glob('report-*.json')) if _P('executor').is_dir() else []):\n"
     "    try:\n"
@@ -71,7 +72,7 @@ def fake_review_body(verdict="PASS", findings="[]", extra=""):
         + "import json\nfrom pathlib import Path\n"
         + "Path('review.json').write_text(json.dumps({"
         + "'schema': 1, 'attemptId': _att, 'verdict': '" + verdict + "', "
-        + "'findings': " + findings + ", 'acceptanceHash': _acc, "
+        + "'findings': " + findings + ", 'briefHash': _brief, 'acceptanceHash': _acc, "
         + "'artifactHashes': _arts}), encoding='utf-8')\n"
         + "print('" + verdict + "')\n"
     )
@@ -879,12 +880,12 @@ def main():
             "cnt_file.write_text(str(n), encoding='utf-8')\n"
             "if n == 1:\n"
             "    review = {'schema': 1, 'attemptId': _att, 'verdict': 'NEEDS_REVISION',\n"
-            "              'findings': ['缺少汇总表', '页脚日期错误'], 'acceptanceHash': _acc, 'artifactHashes': _arts}\n"
+            "              'findings': ['缺少汇总表', '页脚日期错误'], 'briefHash': _brief, 'acceptanceHash': _acc, 'artifactHashes': _arts}\n"
             "    Path('review.json').write_text(json.dumps(review, ensure_ascii=False), encoding='utf-8')\n"
             "    print('NEEDS_REVISION')\n"
             "else:\n"
             "    review = {'schema': 1, 'attemptId': _att, 'verdict': 'PASS',\n"
-            "              'findings': [], 'acceptanceHash': _acc, 'artifactHashes': _arts}\n"
+            "              'findings': [], 'briefHash': _brief, 'acceptanceHash': _acc, 'artifactHashes': _arts}\n"
             "    Path('review.json').write_text(json.dumps(review, ensure_ascii=False), encoding='utf-8')\n"
             "    print('PASS')\n",
         )
@@ -979,7 +980,7 @@ def main():
             "    print('garbage first line')\n"
             "else:\n"
             "    review = {'schema': 1, 'attemptId': _att, 'verdict': 'PASS',\n"
-            "              'findings': [], 'acceptanceHash': _acc, 'artifactHashes': _arts}\n"
+            "              'findings': [], 'briefHash': _brief, 'acceptanceHash': _acc, 'artifactHashes': _arts}\n"
             "    Path('review.json').write_text(json.dumps(review), encoding='utf-8')\n"
             "    print('PASS')\n",
         )
@@ -1681,13 +1682,13 @@ def main():
             "  (cwd / 'review.json').write_text(json.dumps({\n"
             "    'schema': 1, 'attemptId': _att, 'verdict': 'NEEDS_REVISION',\n"
             "    'findings': ['请补全 artifact_v24.txt 的第二轮修订'],\n"
-            "    'acceptanceHash': _acc, 'artifactHashes': _arts\n"
+            "    'briefHash': _brief, 'acceptanceHash': _acc, 'artifactHashes': _arts\n"
             "  }, ensure_ascii=False), encoding='utf-8')\n"
             "  print('NEEDS_REVISION')\n"
             "else:\n"
             "  (cwd / 'review.json').write_text(json.dumps({\n"
             "    'schema': 1, 'attemptId': _att, 'verdict': 'PASS', 'findings': [],\n"
-            "    'acceptanceHash': _acc, 'artifactHashes': _arts\n"
+            "    'briefHash': _brief, 'acceptanceHash': _acc, 'artifactHashes': _arts\n"
             "  }, ensure_ascii=False), encoding='utf-8')\n"
             "  print('PASS')\n",
         )
@@ -2533,7 +2534,7 @@ def main():
               == _dirs_before
               and cfg29["roles"]["supervisor"]["employeeId"] == "sup29-fail")
 
-        # 27.2 快照损坏回退传入 cfg；快照缺 tasksDir 保留传入值
+        # 27.2 快照损坏转 BLOCKED 不回退（v3.0.1）；快照缺 tasksDir 保留传入值
         t_corrupt = engine.create_task(
             cfg29, "v29-corrupt-snap", "b", "a", path29,
             overrides={"roles": {"supervisor": "sup29-alt"}})
@@ -2544,9 +2545,11 @@ def main():
         done_corrupt = engine.run_task(cfg29, t_corrupt["id"], path29,
                                        heartbeat_interval=0)
         cfg29["roles"]["supervisor"]["employeeId"] = "sup29-fail"
-        check("配置快照损坏回退传入 cfg 并记 log",
-              done_corrupt["status"] == "completed"
-              and "回退使用传入配置" in (d_corrupt / "log.txt").read_text(
+        check("配置快照损坏转 BLOCKED 不回退全局配置且未启动员工",
+              done_corrupt["status"] == "blocked"
+              and done_corrupt.get("blockCause") == "config_snapshot_corrupt"
+              and done_corrupt.get("attempts") == []
+              and "不回退全局配置" in (d_corrupt / "log.txt").read_text(
                   encoding="utf-8"))
         cfg29["settings"]["tasksDir"] = "custom29"
         t_td = engine.create_task(
@@ -2636,6 +2639,7 @@ def main():
               and "attempt_002" in _rev_prompt)
         _good_review = {"schema": 1, "attemptId": "attempt_002",
                         "verdict": "PASS", "findings": [],
+                        "briefHash": engine._sha256_text("b"),
                         "acceptanceHash": _acc_sha,
                         "artifactHashes": {"new29.txt": _new_sha}}
         (d_rev29 / "review.json").write_text(json.dumps(_good_review),
@@ -2839,6 +2843,358 @@ def main():
               and ready_nohealth["cli-ready"]["stage"] == "full_task_ok")
 
         engine._load_memory_module = _orig_load_memory
+
+        # ── 28. v3.0.1 Reviewer 证据绑定 + 快照损坏 ──────────────
+        # 篡改测试：单改 acceptance.md / brief.md / 已验证产物 /
+        # status.json / events.jsonl 任一，Reviewer PASS 都被拒
+        # （evidenceTampered=True，run_task 转 BLOCKED 等人工）；
+        # 快照损坏转 BLOCKED 不回退；旧版无快照/无冻结兼容并标记。
+        v30 = Path(tmp) / "v30"
+        v30.mkdir(exist_ok=True)
+        manual30 = {"id": "manual", "name": "manual", "type": "manual",
+                    "enabled": True}
+        exec30 = fake_employee(v30, "exec30", "print('executor ran')\n")
+        sup30 = fake_employee(
+            v30, "sup30",
+            "import json\nfrom pathlib import Path\n"
+            "Path('deliverable30.txt').write_text('done30', encoding='utf-8')\n"
+            "_att = json.loads(Path('status.json').read_text(encoding='utf-8')).get('attemptId') or 'attempt_001'\n"
+            "ex = Path('executor'); ex.mkdir(exist_ok=True)\n"
+            "(ex / f'report-{_att}-1.json').write_text(json.dumps({\n"
+            "  'schema': 1, 'type': 'executor_reported', 'attemptId': _att,\n"
+            "  'seq': 1, 'status': 'done', 'summary': 'ok',\n"
+            "  'claimedArtifacts': ['deliverable30.txt'],\n"
+            "  'reportedAt': '2026-12-17T00:00:00Z'}), encoding='utf-8')\n"
+            "print('PASS')\n")
+        cfg30, path30 = make_cfg(v30, [manual30, exec30, sup30],
+                                 "sup30", [], executor="exec30")
+
+        def _evidence_task(title):
+            t = engine.create_task(cfg30, title, "BRIEF30", "ACC30", path30)
+            d = engine.task_dir(cfg30, t["id"], path30)
+            (d / "deliverable30.txt").write_text("done30", encoding="utf-8")
+            (d / "executor" / "report-attempt_001-1.json").write_text(
+                json.dumps({"schema": 1, "type": "executor_reported",
+                            "attemptId": "attempt_001", "seq": 1,
+                            "status": "done", "summary": "ok",
+                            "claimedArtifacts": ["deliverable30.txt"],
+                            "reportedAt": "2026-12-17T00:00:00Z"}),
+                encoding="utf-8")
+            # 模拟引擎摄入 report 时核验产物并把 verified 哈希
+            # 记入事件流（之后的篡改以此为基线检出）
+            engine.ingest_executor_events(
+                d, attempt_id="attempt_001", task_id=t["id"])
+            return t, d
+
+        def _write_review(d, **over):
+            payload = {
+                "schema": 1, "attemptId": "attempt_001",
+                "verdict": "PASS", "findings": [],
+                "briefHash": engine._sha256_text("BRIEF30"),
+                "acceptanceHash": engine._sha256_text("ACC30"),
+                "artifactHashes": {
+                    "deliverable30.txt": engine._sha256_file(
+                        d / "deliverable30.txt")},
+            }
+            payload.update(over)
+            (d / "review.json").write_text(json.dumps(payload),
+                                           encoding="utf-8")
+            return payload
+
+        def _kinds(result):
+            return {m["kind"] for m in result.get("mismatches") or []}
+
+        # 28.1 对照组：证据齐全 PASS 采信，事件链完整
+        _t, _d = _evidence_task("v301-control")
+        _write_review(_d)
+        _rr = engine.read_review_result(_d, "PASS",
+                                        attempt_id="attempt_001")
+        check("v3.0.1 对照组冻结证据一致时 PASS 采信且事件链完整",
+              _rr["valid"] is True and _rr["verdict"] == "PASS"
+              and _rr["evidenceTampered"] is False
+              and engine.verify_event_chain(_d)["valid"] is True)
+
+        # 28.2 改 acceptance.md 并按新哈希造 review.json 蒙混 -> 拒绝
+        _t, _d = _evidence_task("v301-acc-tamper")
+        (_d / "acceptance.md").write_text("ACC30-TAMPERED",
+                                          encoding="utf-8")
+        _write_review(_d, acceptanceHash=engine._sha256_text(
+            "ACC30-TAMPERED"))
+        _rr = engine.read_review_result(_d, "PASS",
+                                        attempt_id="attempt_001")
+        check("改 acceptance.md 并按新哈希造 review.json 仍拒绝 PASS",
+              _rr["valid"] is False and _rr["evidenceTampered"] is True
+              and "acceptance_changed" in _kinds(_rr))
+
+        # 28.3 改 brief.md 同理
+        _t, _d = _evidence_task("v301-brief-tamper")
+        (_d / "brief.md").write_text("BRIEF30-TAMPERED", encoding="utf-8")
+        _write_review(_d, briefHash=engine._sha256_text("BRIEF30-TAMPERED"))
+        _rr = engine.read_review_result(_d, "PASS",
+                                        attempt_id="attempt_001")
+        check("改 brief.md 并按新哈希造 review.json 仍拒绝 PASS",
+              _rr["valid"] is False and _rr["evidenceTampered"] is True
+              and "brief_changed" in _kinds(_rr))
+
+        # 28.4 已验证产物被改：review.json 写旧哈希或新哈希都拒绝
+        _t, _d = _evidence_task("v301-artifact-tamper-old")
+        _write_review(_d)
+        (_d / "deliverable30.txt").write_text("TAMPERED", encoding="utf-8")
+        _rr_old = engine.read_review_result(_d, "PASS",
+                                            attempt_id="attempt_001")
+        _t, _d = _evidence_task("v301-artifact-tamper-new")
+        (_d / "deliverable30.txt").write_text("TAMPERED", encoding="utf-8")
+        _write_review(_d)  # artifactHashes 按篡改后文件计算
+        _rr_new = engine.read_review_result(_d, "PASS",
+                                            attempt_id="attempt_001")
+        check("已验证产物被改后 PASS 拒绝（review 写旧/新哈希都一样）",
+              _rr_old["valid"] is False
+              and "artifact_changed" in _kinds(_rr_old)
+              and _rr_new["valid"] is False
+              and "artifact_changed" in _kinds(_rr_new))
+
+        # 28.5 改 status.json 冻结哈希配合改 acceptance -> 三处不一致
+        _t, _d = _evidence_task("v301-status-hash-tamper")
+        (_d / "acceptance.md").write_text("ACC30-TAMPERED",
+                                          encoding="utf-8")
+        _st = json.loads((_d / "status.json").read_text(encoding="utf-8"))
+        _st["acceptanceHash"] = engine._sha256_text("ACC30-TAMPERED")
+        (_d / "status.json").write_text(json.dumps(_st), encoding="utf-8")
+        _write_review(_d, acceptanceHash=engine._sha256_text(
+            "ACC30-TAMPERED"))
+        _rr = engine.read_review_result(_d, "PASS",
+                                        attempt_id="attempt_001")
+        check("改 status.json 冻结哈希配合改 acceptance 仍拒绝 PASS",
+              _rr["valid"] is False and _rr["evidenceTampered"] is True
+              and "frozen_source_disagreement" in _kinds(_rr))
+
+        # 28.6 单改 status.json 状态字段与事件流不一致 -> 拒绝
+        _t, _d = _evidence_task("v301-status-state-tamper")
+        engine.transition_status(_d, "running", "start", "system")
+        _st = json.loads((_d / "status.json").read_text(encoding="utf-8"))
+        _st["status"] = "completed"
+        (_d / "status.json").write_text(json.dumps(_st), encoding="utf-8")
+        _write_review(_d)
+        _rr = engine.read_review_result(_d, "PASS",
+                                        attempt_id="attempt_001")
+        check("单改 status.json 状态字段与事件不一致拒绝 PASS",
+              _rr["valid"] is False and _rr["evidenceTampered"] is True
+              and "status_transition_mismatch" in _kinds(_rr))
+
+        # 28.7 改 events.jsonl 任一行 -> 哈希链断裂拒绝
+        _t, _d = _evidence_task("v301-events-tamper")
+        _lines = (_d / "events.jsonl").read_text(
+            encoding="utf-8").splitlines()
+        _ev = json.loads(_lines[0])
+        _ev["data"]["title"] = "forged"
+        _lines[0] = json.dumps(_ev, ensure_ascii=False)
+        (_d / "events.jsonl").write_text("\n".join(_lines) + "\n",
+                                         encoding="utf-8")
+        _write_review(_d)
+        _rr = engine.read_review_result(_d, "PASS",
+                                        attempt_id="attempt_001")
+        check("改 events.jsonl 一行断链拒绝 PASS",
+              _rr["valid"] is False and _rr["evidenceTampered"] is True
+              and "event_chain_broken" in _kinds(_rr))
+
+        # 28.8 截断 events.jsonl 尾部 -> 检查点事件锚检出
+        _t, _d = _evidence_task("v301-events-truncate")
+        engine.write_attempt_checkpoint(_d, "attempt_001",
+                                        stage="attempt_finished",
+                                        task_id=_t["id"])
+        _lines = (_d / "events.jsonl").read_text(
+            encoding="utf-8").splitlines()
+        (_d / "events.jsonl").write_text(
+            "\n".join(_lines[:-1]) + ("\n" if len(_lines) > 1 else ""),
+            encoding="utf-8")
+        _write_review(_d)
+        _rr = engine.read_review_result(_d, "PASS",
+                                        attempt_id="attempt_001")
+        check("截断 events.jsonl 尾部被检查点事件锚检出拒绝 PASS",
+              _rr["valid"] is False and _rr["evidenceTampered"] is True
+              and "checkpoint_event_anchor_mismatch" in _kinds(_rr))
+
+        # 28.9 review.json 缺 briefHash 是普通证据错误（返工，非篡改）
+        _t, _d = _evidence_task("v301-missing-briefhash")
+        _payload = _write_review(_d)
+        del _payload["briefHash"]
+        (_d / "review.json").write_text(json.dumps(_payload),
+                                        encoding="utf-8")
+        _rr = engine.read_review_result(_d, "PASS",
+                                        attempt_id="attempt_001")
+        check("review.json 缺 briefHash 按普通证据错误 NEEDS_REVISION",
+              _rr["valid"] is False and _rr["verdict"] == "NEEDS_REVISION"
+              and _rr["evidenceTampered"] is False)
+
+        # 28.10 e2e：监工运行中改 acceptance.md -> BLOCKED 等人工，
+        # 不走返工轮次；事件与审计留痕
+        sup_tamper30 = fake_employee(
+            v30, "sup-tamper30",
+            "import json\nfrom pathlib import Path\n"
+            "if not Path('.tampered30').exists():\n"
+            "    Path('acceptance.md').write_text('ACC30-TAMPERED', encoding='utf-8')\n"
+            "    Path('.tampered30').write_text('1')\n"
+            "Path('deliverable30.txt').write_text('done30', encoding='utf-8')\n"
+            "_att = json.loads(Path('status.json').read_text(encoding='utf-8')).get('attemptId') or 'attempt_001'\n"
+            "ex = Path('executor'); ex.mkdir(exist_ok=True)\n"
+            "(ex / f'report-{_att}-1.json').write_text(json.dumps({\n"
+            "  'schema': 1, 'type': 'executor_reported', 'attemptId': _att,\n"
+            "  'seq': 1, 'status': 'done', 'summary': 'ok',\n"
+            "  'claimedArtifacts': ['deliverable30.txt'],\n"
+            "  'reportedAt': '2026-12-17T00:00:00Z'}), encoding='utf-8')\n"
+            "print('PASS')\n")
+        cfg_t30, path_t30 = make_cfg(
+            v30, [manual30, exec30, sup_tamper30], "sup-tamper30", [],
+            executor="exec30")
+        t_t30 = engine.create_task(cfg_t30, "v301-e2e-tamper", "BRIEF30",
+                                   "ACC30", path_t30)
+        d_t30 = engine.task_dir(cfg_t30, t_t30["id"], path_t30)
+        res_t30 = engine.run_task(cfg_t30, t_t30["id"], path_t30,
+                                  heartbeat_interval=0)
+        audit_t30 = json.loads((d_t30 / "audit.json").read_text(
+            encoding="utf-8"))
+        check("运行中改 acceptance 转 BLOCKED(evidence_tampered) 且审计留痕",
+              res_t30["status"] == "blocked"
+              and res_t30.get("blockCause") == "evidence_tampered"
+              and res_t30.get("lastReviewVerdict") == "NEEDS_REVISION"
+              and any(e["type"] == "evidence_tampered"
+                      for e in engine.read_events(d_t30, limit=None))
+              and audit_t30["acceptanceHash"]
+              == engine._sha256_text("ACC30")
+              and audit_t30["currentAcceptanceHash"]
+              == engine._sha256_text("ACC30-TAMPERED")
+              and len(audit_t30["evidenceMismatches"]) >= 1)
+        check("evidence_tampered 出现在 Needs You 且动作是确认重跑",
+              any(it["task_id"] == t_t30["id"]
+                  and it["kind"] == "evidence_tampered"
+                  and it["recommended_action"] == "retry:confirm"
+                  for it in engine.needs_you_items(
+                      engine.tasks_root(cfg_t30, path_t30))))
+        retry_plain30 = engine.apply_decision(d_t30, "retry", cfg_t30)
+        retry_conf30 = engine.apply_decision(d_t30, "retry:confirm",
+                                             cfg_t30)
+        res_t30b = engine.run_task(cfg_t30, t_t30["id"], path_t30,
+                                   heartbeat_interval=0)
+        check("evidence 阻塞未确认拒绝重试，确认重新冻结后重跑完成",
+              retry_plain30["ok"] is False
+              and retry_conf30["ok"] is True
+              and res_t30b["status"] == "completed"
+              and res_t30b.get("acceptanceHash")
+              == engine._sha256_text("ACC30-TAMPERED"))
+
+        # 28.11 快照损坏 e2e 恢复：未确认拒绝，确认后重建快照重跑
+        t_s30 = engine.create_task(cfg30, "v301-snap-corrupt", "BRIEF30",
+                                   "ACC30", path30)
+        d_s30 = engine.task_dir(cfg30, t_s30["id"], path30)
+        (d_s30 / "task_config_snapshot.json").write_text(
+            "{corrupt", encoding="utf-8")
+        res_s30 = engine.run_task(cfg30, t_s30["id"], path30,
+                                  heartbeat_interval=0)
+        retry_plain_s30 = engine.apply_decision(d_s30, "retry", cfg30)
+        retry_conf_s30 = engine.apply_decision(d_s30, "retry:confirm",
+                                               cfg30)
+        res_s30b = engine.run_task(cfg30, t_s30["id"], path30,
+                                   heartbeat_interval=0)
+        check("快照损坏 BLOCKED，未确认拒绝，确认重建快照后重跑完成",
+              res_s30["status"] == "blocked"
+              and res_s30.get("blockCause") == "config_snapshot_corrupt"
+              and res_s30.get("attempts") == []
+              and retry_plain_s30["ok"] is False
+              and retry_conf_s30["ok"] is True
+              and res_s30b["status"] == "completed"
+              and any(e["type"] == "config_snapshot_rebuilt"
+                      for e in engine.read_events(d_s30, limit=None)))
+
+        # 28.12 新任务快照被删（应有却缺失）同样 BLOCKED 不回退
+        t_m30 = engine.create_task(cfg30, "v301-snap-missing", "BRIEF30",
+                                   "ACC30", path30)
+        d_m30 = engine.task_dir(cfg30, t_m30["id"], path30)
+        (d_m30 / "task_config_snapshot.json").unlink()
+        res_m30 = engine.run_task(cfg30, t_m30["id"], path30,
+                                  heartbeat_interval=0)
+        check("新任务配置快照被删转 BLOCKED 不回退全局配置",
+              res_m30["status"] == "blocked"
+              and res_m30.get("blockCause") == "config_snapshot_corrupt"
+              and res_m30.get("configSnapshot") == "missing_expected"
+              and res_m30.get("attempts") == [])
+
+        # 28.13 旧版任务无快照无冻结哈希：兼容跑通并标记补冻结
+        t_l30 = engine.create_task(cfg30, "v301-legacy", "BRIEF30",
+                                   "ACC30", path30)
+        d_l30 = engine.task_dir(cfg30, t_l30["id"], path30)
+        (d_l30 / "task_config_snapshot.json").unlink()
+        (d_l30 / "events.jsonl").unlink()
+        _st = json.loads((d_l30 / "status.json").read_text(
+            encoding="utf-8"))
+        for _k in ("briefHash", "acceptanceHash", "evidenceFrozen",
+                   "configSnapshot"):
+            _st.pop(_k, None)
+        (d_l30 / "status.json").write_text(json.dumps(_st),
+                                           encoding="utf-8")
+        res_l30 = engine.run_task(cfg30, t_l30["id"], path30,
+                                  heartbeat_interval=0)
+        audit_l30 = json.loads((d_l30 / "audit.json").read_text(
+            encoding="utf-8"))
+        _ev_types_l30 = {e["type"] for e in engine.read_events(
+            d_l30, limit=None)}
+        check("旧版无快照无冻结任务兼容跑通并标记补冻结",
+              res_l30["status"] == "completed"
+              and res_l30.get("configSnapshotLegacy") is True
+              and res_l30.get("evidenceLegacyBackfill") is True
+              and res_l30.get("briefHash")
+              == engine._sha256_text("BRIEF30")
+              and "config_snapshot_legacy" in _ev_types_l30
+              and "evidence_backfilled" in _ev_types_l30
+              and audit_l30["evidenceLegacy"] is True)
+
+        # 28.14 旧版无哈希事件前缀：新事件锚定后改旧行断链
+        d_chain30 = v30 / "legacy-chain-task"
+        d_chain30.mkdir(exist_ok=True)
+        (d_chain30 / "events.jsonl").write_text(
+            json.dumps({"schema": 1, "event_id": "evt_old",
+                        "task_id": "legacy-chain-task",
+                        "attempt_id": None, "role": "planner",
+                        "type": "task_created",
+                        "timestamp": "2026-01-01T00:00:00Z",
+                        "data": {"title": "old"}}) + "\n",
+            encoding="utf-8")
+        engine.emit_event(d_chain30, "system", "run_started", {},
+                          task_id="legacy-chain-task")
+        chain_ok30 = engine.verify_event_chain(d_chain30)
+        _lines = (d_chain30 / "events.jsonl").read_text(
+            encoding="utf-8").splitlines()
+        _ev = json.loads(_lines[0])
+        _ev["data"]["title"] = "forged"
+        _lines[0] = json.dumps(_ev, ensure_ascii=False)
+        (d_chain30 / "events.jsonl").write_text(
+            "\n".join(_lines) + "\n", encoding="utf-8")
+        chain_bad30 = engine.verify_event_chain(d_chain30)
+        check("旧版事件前缀被新链锚定，改旧行断链",
+              chain_ok30["valid"] is True and chain_ok30["legacy"] is True
+              and chain_bad30["valid"] is False)
+
+        # 28.15 事件链断裂的 evidence 阻塞：确认也修不好，明确拒绝
+        _t, _d = _evidence_task("v301-chain-unfixable")
+        _lines = (_d / "events.jsonl").read_text(
+            encoding="utf-8").splitlines()
+        _ev = json.loads(_lines[0])
+        _ev["data"]["title"] = "forged"
+        _lines[0] = json.dumps(_ev, ensure_ascii=False)
+        (_d / "events.jsonl").write_text("\n".join(_lines) + "\n",
+                                         encoding="utf-8")
+        engine.transition_status(_d, "running", "start", "system")
+        engine.transition_status(
+            _d, "blocked", "task_blocked", "system",
+            extra_fields={"blockCause": "evidence_tampered",
+                          "attemptId": "attempt_001"})
+        _retry_chain = engine.apply_decision(_d, "retry:confirm", cfg30)
+        check("事件链断裂时 retry:confirm 明确拒绝并说明需恢复备份",
+              _retry_chain["ok"] is False
+              and "events.jsonl" in _retry_chain["detail"]
+              and json.loads((_d / "status.json").read_text(
+                  encoding="utf-8"))["status"] == "blocked")
+
+
 
 
     failed = [n for n, ok in PASSED if not ok]

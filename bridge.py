@@ -1,4 +1,4 @@
-"""v3.0 网页前端桥接层（pywebview js_api）。
+"""v3.0.1 网页前端桥接层（pywebview js_api）。
 
 纪律：
 - 只映射 engine 现有函数，不写第二套业务逻辑；状态判断/验真都在 engine。
@@ -10,6 +10,9 @@
   落盘失败不静默：明确报错且不自动续跑，等人工确认。
 - create_task 的员工/权限选择是任务级快照（overrides 传 engine），
   不改全局 cfg、不落盘；全局角色只在设置里改。
+- 配置保存事务化（v3.0.1）：改 cfg 的路径一律先在候选副本上校验/变更，
+  写盘成功才替换内存 self.cfg；写盘失败保留旧内存配置并明确报错，
+  不出现内存新、磁盘旧的不一致。
 - 团队记忆（memory 模块）/员工就绪（engine.employee_readiness）为 v2.9
   后端契约，缺失时 getattr 降级返回空结果+error，不让桥接层崩。
 """
@@ -34,7 +37,7 @@ try:
 except Exception:  # noqa: BLE001
     onboarding = None
 
-VERSION = "v3.0"
+VERSION = "v3.0.1"
 QUOTA_TTL = 60  # 秒；过期才后台刷新，状态栏先显旧值
 
 _GLYPH = {"spinner": "◐", "question": "?", "check": "✓", "dot": "●"}
@@ -293,8 +296,14 @@ class Bridge:
         with self._lock:
             return copy.deepcopy(self.cfg)
 
-    def _save_cfg_locked(self):
-        engine.save_config(self.cfg, self._config_path)
+    def _commit_cfg_locked(self, candidate):
+        """事务化提交候选配置：先写盘，成功才替换内存（调用方持锁）。
+
+        engine.save_config 已是同目录临时文件+fsync+os.replace 原子写；
+        写盘抛错时 self.cfg 原样保留，异常上抛由调用方明确报错。
+        """
+        engine.save_config(candidate, self._config_path)
+        self.cfg = candidate
 
     def _employee_name(self, cfg, emp_id, fallback="—"):
         emp = engine.get_employee(cfg, emp_id) if emp_id else None
@@ -710,18 +719,20 @@ class Bridge:
             return {"ok": False, "error": str(exc)}
         save_error = None
         with self._lock:
-            result = engine.apply_decision(d, action_id, self.cfg)
+            # 候选副本传 engine：switch_employee 等动作对 cfg 的改动先落在
+            # 候选上，决策成功且写盘成功才提交内存；决策失败/写盘失败都
+            # 丢弃候选，内存 cfg 与磁盘保持一致的旧值
+            candidate = copy.deepcopy(self.cfg)
+            result = engine.apply_decision(d, action_id, candidate)
             if result.get("ok"):
-                # switch_employee 等动作可能改 cfg，落盘保存；
-                # 保存失败不静默：状态已切换但配置没落盘，必须人工确认
                 try:
-                    self._save_cfg_locked()
+                    self._commit_cfg_locked(candidate)
                 except Exception as exc:
                     save_error = exc
         if save_error is not None:
             err = (f"配置保存失败：{save_error}。任务状态已切换，"
-                   "但配置没有落盘，请人工确认后再继续；"
-                   "为安全起见没有自动续跑。")
+                   "但配置没有落盘（内存配置已保持旧值，未与磁盘脱节），"
+                   "请人工确认后再继续；为安全起见没有自动续跑。")
             self._push({"type": "config_save_failed", "task_id": task_id,
                         "action": str(action_id), "error": err})
             return {"ok": False, "error": err, "detail": err,
@@ -824,11 +835,19 @@ class Bridge:
 
     def swap_role(self, role, employee_id):
         with self._lock:
+            # engine.swap_role 原地改 cfg：先改候选副本，写盘成功才提交，
+            # 校验失败/写盘失败都不动内存旧配置
+            candidate = copy.deepcopy(self.cfg)
             try:
-                info = engine.swap_role(self.cfg, role, employee_id)
-                self._save_cfg_locked()
+                info = engine.swap_role(candidate, role, employee_id)
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
+            try:
+                self._commit_cfg_locked(candidate)
+            except Exception as exc:
+                return {"ok": False,
+                        "error": f"配置保存失败：{exc}。换人未生效，"
+                                 "内存与磁盘配置均保持原样。"}
         return {"ok": True, "info": info}
 
     def _quota_view(self, cfg):
@@ -993,12 +1012,14 @@ class Bridge:
             if result.get("ok"):
                 with self._lock:
                     try:
-                        self.cfg["settings"] = onboarding.mark_sample_done(
-                            self.cfg)
-                        self._save_cfg_locked()
+                        candidate = copy.deepcopy(self.cfg)
+                        candidate["settings"] = onboarding.mark_sample_done(
+                            candidate)
+                        self._commit_cfg_locked(candidate)
                     except Exception as exc:
                         result = {**result, "ok": False,
-                                  "error": f"示例已跑通但标记保存失败：{exc}"}
+                                  "error": f"示例已跑通但标记保存失败：{exc}"
+                                           "（内存配置保持原样）"}
             self._push({"type": "sample_done", "result": result})
             self._push({"type": "tasks_changed"})
 
@@ -1156,8 +1177,12 @@ class Bridge:
                 validated = engine.validate_config_dict(merged)
             except Exception as exc:
                 return {"ok": False, "error": f"配置校验没通过：{exc}"}
-            self.cfg = validated
-            self._save_cfg_locked()
+            try:
+                self._commit_cfg_locked(validated)
+            except Exception as exc:
+                return {"ok": False,
+                        "error": f"配置保存失败：{exc}。"
+                                 "内存与磁盘配置均保持原样。"}
         self._push({"type": "config"})
         return {"ok": True}
 

@@ -97,11 +97,15 @@ TRANSITIONS = {
         "running": "start",
         "waiting_approval": "approval_requested",
         "rejected": "approval_rejected",
+        # v3.0.1: 配置快照损坏等开跑前完整性问题直接 blocked 等人工，
+        # 不回退全局配置、不假装已启动。
+        "blocked": "task_blocked",
     },
     "waiting_approval": {
         "running": "approval_granted",
         "rejected": "approval_rejected",
         "idle": "reset",
+        "blocked": "task_blocked",
     },
     "running": {
         "reviewing": "review_started",
@@ -129,22 +133,27 @@ TRANSITIONS = {
     "paused": {
         "running": "resume",
         "idle": "reset",
+        "blocked": "task_blocked",
     },
     "interrupted": {
         "running": "retry",
         "idle": "reset",
+        "blocked": "task_blocked",
     },
     "completed": {
         "running": "retry",
         "idle": "reset",
+        "blocked": "task_blocked",
     },
     "failed": {
         "running": "retry",
         "idle": "reset",
+        "blocked": "task_blocked",
     },
     "rejected": {
         "running": "retry",
         "idle": "reset",
+        "blocked": "task_blocked",
     },
 }
 
@@ -535,8 +544,127 @@ def atomic_write_text(destination, content):
             pass
 
 
+# v3.0.1 事件哈希链：每条新事件带 prev_hash/event_hash，改/删/重排
+# 任一已链事件都会断链，在 Reviewer 证据校验时被检出。旧版无哈希
+# 事件只允许作为链首前缀，首条新事件以旧前缀的规范化哈希为锚，
+# 之后再改旧前缀同样断链。注意：任务目录内无密钥，掌握全部文件
+# 写权限且重算整链者仍可伪造——本链防单文件篡改与误改，不冒充
+# 带外锚定的防伪。
+_EVENT_LOCK = threading.Lock()
+_EVENT_GENESIS_HASH = "0" * 64
+
+
+def _event_canonical(event):
+    core = {k: v for k, v in event.items()
+            if k not in ("prev_hash", "event_hash")}
+    return json.dumps(core, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"))
+
+
+def _event_hash(prev_hash, event):
+    return hashlib.sha256(
+        f"{prev_hash}\n{_event_canonical(event)}".encode("utf-8")
+    ).hexdigest()
+
+
+def _legacy_events_anchor(events):
+    return hashlib.sha256(json.dumps(
+        events, ensure_ascii=False, sort_keys=True,
+        separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _read_event_lines(task_dir_path):
+    path = Path(task_dir_path, "events.jsonl")
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if not text:
+        return []
+    lines = text.splitlines()
+    # 文件以换行结尾时 splitlines 不产生尾部空行；中间空行保留，
+    # 由链校验判为损坏。
+    return lines
+
+
+def verify_event_chain(task_dir_path):
+    """严格校验 events.jsonl 哈希链。
+
+    返回 {valid, legacy, count, errors, lastHash}：legacy=True 表示
+    存在无哈希的旧版前缀事件（兼容，不判损坏）；已链段内任一改动、
+    删除、重排、坏 JSON、空行或链后出现无哈希事件都判 invalid。
+    文件不存在时 valid=True、count=0（是否缺失算篡改由调用方按
+    任务年代标记判定）。
+    """
+    lines = _read_event_lines(task_dir_path)
+    if lines is None:
+        return {"valid": True, "legacy": False, "count": 0,
+                "errors": [], "lastHash": None, "missing": True}
+    errors = []
+    legacy_events = []
+    prev_hash = None
+    last_hash = None
+    chained_started = False
+    for idx, line in enumerate(lines):
+        if not line.strip():
+            errors.append(f"events.jsonl 第 {idx + 1} 行为空行")
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            errors.append(f"events.jsonl 第 {idx + 1} 行不是合法 JSON")
+            continue
+        if not isinstance(ev, dict):
+            errors.append(f"events.jsonl 第 {idx + 1} 行不是对象")
+            continue
+        ev_hash = ev.get("event_hash")
+        if not ev_hash:
+            if chained_started:
+                errors.append(
+                    f"events.jsonl 第 {idx + 1} 行在哈希链后缺少 event_hash")
+            else:
+                legacy_events.append(ev)
+            continue
+        if not chained_started:
+            chained_started = True
+            expected_prev = (_legacy_events_anchor(legacy_events)
+                             if legacy_events else _EVENT_GENESIS_HASH)
+        else:
+            expected_prev = prev_hash
+        if ev.get("prev_hash") != expected_prev:
+            errors.append(
+                f"events.jsonl 第 {idx + 1} 行 prev_hash 与前序事件不一致")
+        if _event_hash(ev.get("prev_hash") or "", ev) != ev_hash:
+            errors.append(
+                f"events.jsonl 第 {idx + 1} 行 event_hash 与内容不一致")
+        prev_hash = ev_hash
+        last_hash = ev_hash
+    return {"valid": not errors, "legacy": bool(legacy_events),
+            "count": len(lines), "errors": errors,
+            "lastHash": last_hash, "missing": False}
+
+
+def _event_chain_head(task_dir_path):
+    """返回 (事件行数, 末条已链事件哈希或 None)，供检查点锚定。"""
+    lines = _read_event_lines(task_dir_path)
+    if not lines:
+        return 0, None
+    for line in reversed(lines):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and ev.get("event_hash"):
+            return len(lines), ev["event_hash"]
+    return len(lines), None
+
+
 def emit_event(task_dir_path, role, event_type, data=None, attempt_id=None, task_id=None):
-    """结构化事件流 events.jsonl：只记录发生过什么，权威状态仍在 status.json。"""
+    """结构化事件流 events.jsonl：只记录发生过什么，权威状态仍在 status.json。
+
+    v3.0.1 起每条事件入哈希链（prev_hash/event_hash），见
+    verify_event_chain。
+    """
     event = {
         "schema": 1,
         "event_id": f"evt_{uuid.uuid4().hex[:12]}",
@@ -547,11 +675,37 @@ def emit_event(task_dir_path, role, event_type, data=None, attempt_id=None, task
         "timestamp": _now_iso(),
         "data": data or {},
     }
-    try:
-        with open(Path(task_dir_path, "events.jsonl"), "a", encoding="utf-8") as f:
-            f.write(json.dumps(event, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+    with _EVENT_LOCK:
+        lines = _read_event_lines(task_dir_path) or []
+        prev_hash = _EVENT_GENESIS_HASH
+        if lines:
+            legacy_events = []
+            last_hash = None
+            for line in lines:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    ev = None
+                if isinstance(ev, dict) and ev.get("event_hash"):
+                    last_hash = ev["event_hash"]
+                elif isinstance(ev, dict) and last_hash is None:
+                    legacy_events.append(ev)
+            if last_hash:
+                prev_hash = last_hash
+            elif legacy_events:
+                prev_hash = _legacy_events_anchor(legacy_events)
+            else:
+                # 既有内容全损坏：以原文哈希为锚继续链，校验时仍会
+                # 因坏行判 invalid，不掩盖损坏。
+                prev_hash = hashlib.sha256(
+                    "\n".join(lines).encode("utf-8")).hexdigest()
+        event["prev_hash"] = prev_hash
+        event["event_hash"] = _event_hash(prev_hash, event)
+        try:
+            with open(Path(task_dir_path, "events.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
     return event
 
 
@@ -779,45 +933,134 @@ def _apply_config_overrides(cfg, overrides):
     return snapshot_cfg
 
 
-def _write_task_config_snapshot(task_dir_path, snapshot_cfg):
+def _write_task_config_snapshot(task_dir_path, snapshot_cfg, evidence=None):
+    payload = {"schema": 1, "createdAt": _now_iso(),
+               "config": snapshot_cfg}
+    if evidence:
+        # v3.0.1: 快照内再存一份建任务冻结的 brief/acceptance 哈希，
+        # 与 status.json、task_created 事件三处交叉核对，单改一处
+        # 即在 Reviewer 证据校验时检出。
+        payload["evidence"] = {
+            "briefHash": evidence.get("briefHash"),
+            "acceptanceHash": evidence.get("acceptanceHash"),
+        }
     atomic_write_text(
         Path(task_dir_path) / "task_config_snapshot.json",
-        json.dumps({"schema": 1, "createdAt": _now_iso(),
-                    "config": snapshot_cfg},
-                   ensure_ascii=False, indent=2) + "\n",
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
     )
 
 
-def _load_task_config_snapshot(task_dir_path, fallback_cfg, log=None):
-    """读 task_config_snapshot.json 的 config；缺失返回 None，
-    损坏回退 fallback_cfg 并记 log。快照缺 tasksDir 时保留传入值。"""
+def _snapshot_file_state(task_dir_path):
+    """只判读快照文件本身：返回 (state, data, error)。
+
+    state: present（可解析且结构完整）/ missing / corrupt。
+    结构完整要求 config 含 employees 列表与 roles 对象——否则
+    merge_config_defaults 会拿默认员工顶上，等同静默换人，按损坏
+    处理。evidence 若存在必须是含字符串哈希的对象。
+    """
     snap_path = Path(task_dir_path) / "task_config_snapshot.json"
     if not snap_path.is_file():
-        return None
+        return "missing", None, None
     try:
         data = json.loads(snap_path.read_text(encoding="utf-8"))
-        snap_cfg = data.get("config") if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            raise ValueError("快照根节点必须是对象")
+        if data.get("schema") not in (1, None):
+            raise ValueError(f"快照 schema 不支持: {data.get('schema')!r}")
+        snap_cfg = data.get("config")
         if not isinstance(snap_cfg, dict) or not snap_cfg:
             raise ValueError("快照缺少 config 对象")
-        snap_cfg = merge_config_defaults(snap_cfg)
-        # merge 会给缺失的 tasksDir 填默认值；以原始快照是否写了为准，
-        # 没写就保留传入 cfg 的 tasksDir（任务目录就是按它定位的）。
-        raw_tasks_dir = ((data.get("config") or {}).get("settings") or {}
-                         ).get("tasksDir")
-        if not raw_tasks_dir:
-            passed = ((fallback_cfg or {}).get("settings") or {}
-                      ).get("tasksDir")
-            if passed:
-                snap_cfg.setdefault("settings", {})["tasksDir"] = passed
-        if log:
-            log("[config] 使用任务配置快照 task_config_snapshot.json"
-                f"（tasksDir={snap_cfg['settings'].get('tasksDir')}）")
-        return snap_cfg
+        if not isinstance(snap_cfg.get("employees"), list) \
+                or not snap_cfg["employees"]:
+            raise ValueError("快照 config 缺少 employees 列表")
+        if not isinstance(snap_cfg.get("roles"), dict):
+            raise ValueError("快照 config 缺少 roles 对象")
+        evidence = data.get("evidence")
+        if evidence is not None:
+            if not isinstance(evidence, dict) or any(
+                    evidence.get(k) is not None
+                    and not isinstance(evidence.get(k), str)
+                    for k in ("briefHash", "acceptanceHash")):
+                raise ValueError("快照 evidence 结构损坏")
+        return "present", data, None
     except Exception as exc:
+        return "corrupt", None, str(exc)
+
+
+def _load_task_config_snapshot_state(task_dir_path, fallback_cfg, log=None,
+                                     expected=False):
+    """读任务配置快照，返回 (cfg, state, error)。
+
+    state: present（用快照）/ legacy_missing（旧版任务无快照，
+    cfg=None，调用方用传入全局配置并标记）/ corrupt /
+    missing_expected（建任务时有快照却被删）。v3.0.1 起损坏或
+    应有却缺失绝不回退全局配置——旧任务重试悄悄换员工正是要
+    防的——调用方应转 BLOCKED 等人工。快照缺 tasksDir 时保留
+    传入值。
+    """
+    state, data, error = _snapshot_file_state(task_dir_path)
+    if state == "missing":
+        if expected:
+            if log:
+                log("[config] task_config_snapshot.json 应存在却缺失，"
+                    "不回退全局配置，任务转 BLOCKED 等人工")
+            return None, "missing_expected", "配置快照缺失"
+        return None, "legacy_missing", None
+    if state == "corrupt":
         if log:
-            log(f"[config] task_config_snapshot.json 损坏（{exc}），"
-                "回退使用传入配置")
-        return fallback_cfg
+            log(f"[config] task_config_snapshot.json 损坏（{error}），"
+                "不回退全局配置，任务转 BLOCKED 等人工")
+        return None, "corrupt", error
+    snap_cfg = merge_config_defaults(data["config"])
+    # merge 会给缺失的 tasksDir 填默认值；以原始快照是否写了为准，
+    # 没写就保留传入 cfg 的 tasksDir（任务目录就是按它定位的）。
+    raw_tasks_dir = ((data.get("config") or {}).get("settings") or {}
+                     ).get("tasksDir")
+    if not raw_tasks_dir:
+        passed = ((fallback_cfg or {}).get("settings") or {}
+                  ).get("tasksDir")
+        if passed:
+            snap_cfg.setdefault("settings", {})["tasksDir"] = passed
+    if log:
+        log("[config] 使用任务配置快照 task_config_snapshot.json"
+            f"（tasksDir={snap_cfg['settings'].get('tasksDir')}）")
+    return snap_cfg, "present", None
+
+
+def _load_task_config_snapshot(task_dir_path, fallback_cfg, log=None):
+    """兼容旧调用：快照可用返回其 config，缺失/损坏返回 None。
+
+    v3.0.1 起损坏不再回退 fallback_cfg；需要区分旧版无快照与
+    损坏的调用方用 _load_task_config_snapshot_state。
+    """
+    cfg, _state, _error = _load_task_config_snapshot_state(
+        task_dir_path, fallback_cfg, log=log)
+    return cfg
+
+
+def _sync_snapshot_evidence(task_dir_path, brief_hash, acceptance_hash,
+                            only_if_absent=False):
+    """把冻结哈希同步进快照 evidence 段；快照缺失/损坏返回 False。"""
+    snap_path = Path(task_dir_path) / "task_config_snapshot.json"
+    if not snap_path.is_file():
+        return False
+    try:
+        data = json.loads(snap_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) \
+                or not isinstance(data.get("config"), dict):
+            return False
+        if only_if_absent and isinstance(data.get("evidence"), dict) \
+                and data["evidence"].get("briefHash") \
+                and data["evidence"].get("acceptanceHash"):
+            return True
+        data["evidence"] = {"briefHash": brief_hash,
+                            "acceptanceHash": acceptance_hash}
+        atomic_write_text(
+            snap_path,
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        return True
+    except Exception:
+        return False
 
 
 def _update_task_config_snapshot(task_dir_path, mutator):
@@ -1929,8 +2172,14 @@ def create_task(cfg, title, brief, acceptance, config_path=None,
     status = {
         "id": task_id, "title": title or task_id, "status": "idle",
         "createdAt": _now_iso(), "updatedAt": _now_iso(),
+        # v3.0.1: brief/acceptance 哈希建任务即冻结，且在
+        # status / 配置快照 evidence / task_created 事件三处
+        # 各存一份交叉核对；evidenceFrozen/configSnapshot 标记
+        # 用于区分新任务（缺失即篡改/损坏）与旧版任务（兼容）。
         "briefHash": _sha256_text(brief or ""),
         "acceptanceHash": _sha256_text(acceptance or ""),
+        "evidenceFrozen": True,
+        "configSnapshot": "present",
         "supervisorEmployeeId": None, "executorEmployeeId": None,
         "reviewerEmployeeId": None, "reviewRounds": 0, "lastReviewVerdict": None,
         "attempts": [], "swaps": [], "report": "",
@@ -1941,8 +2190,15 @@ def create_task(cfg, title, brief, acceptance, config_path=None,
                                encoding="utf-8")
     # v2.9: 冻结本任务的配置快照（后续 run_task 以快照为准，
     # 全局配置改动不影响已建任务）+ 团队记忆快照（失败降级）。
-    _write_task_config_snapshot(d, snapshot_cfg)
-    emit_event(d, "planner", "task_created", {"title": status["title"]}, task_id=task_id)
+    _write_task_config_snapshot(
+        d, snapshot_cfg,
+        evidence={"briefHash": status["briefHash"],
+                  "acceptanceHash": status["acceptanceHash"]})
+    emit_event(d, "planner", "task_created",
+               {"title": status["title"],
+                "briefHash": status["briefHash"],
+                "acceptanceHash": status["acceptanceHash"]},
+               task_id=task_id)
     _freeze_memory_snapshot(d, config_path, brief or "", acceptance or "")
     return status
 
@@ -3365,7 +3621,12 @@ def build_reviewer_prompt(task_dir_path, attempt_id=None, cfg=None):
         acceptance_text = ""
 
     reports = _collect_verified_artifacts(d, attempt_id=att_id)
-    acceptance_hash = _sha256_text(acceptance_text)
+    # v3.0.1: 证据绑定用建任务冻结哈希，不是当前文件哈希——
+    # acceptance.md 被改后按新哈希写 review.json 也蒙混不过。
+    # 旧版任务无冻结值时退回当前哈希（legacy，审计会标记）。
+    evidence = _verify_frozen_evidence(d, attempt_id=att_id)
+    brief_hash = evidence["expectedBriefHash"]
+    acceptance_hash = evidence["expectedAcceptanceHash"]
     artifact_hashes = {}
     for rep in reports:
         for item in rep.get("verifiedArtifacts") or []:
@@ -3398,6 +3659,7 @@ def build_reviewer_prompt(task_dir_path, attempt_id=None, cfg=None):
         "attemptId": att_id,
         "verdict": "PASS",
         "findings": [],
+        "briefHash": brief_hash,
         "acceptanceHash": acceptance_hash,
         "artifactHashes": artifact_hashes,
         "reviewedAt": "2026-01-01T00:00:00Z",
@@ -3415,11 +3677,16 @@ def build_reviewer_prompt(task_dir_path, attempt_id=None, cfg=None):
         '   Allowed verdict values: "PASS", "NEEDS_REVISION", or "FAIL".',
         "   Put every specific issue or missing requirement as a clear string in findings (empty list [] if PASS).",
         f"   Evidence binding (mandatory): attemptId MUST be exactly \"{att_id}\", "
-        f"acceptanceHash MUST be exactly \"{acceptance_hash}\", and artifactHashes MUST "
+        f"briefHash MUST be exactly \"{brief_hash}\" and acceptanceHash MUST be "
+        f"exactly \"{acceptance_hash}\" (both frozen when the task was created; "
+        "do NOT recompute them from the current files), and artifactHashes MUST "
         f"cover every verified artifact of this attempt with its sha256: "
         f"{json.dumps(artifact_hashes, ensure_ascii=False)}. "
-        "A review.json whose attemptId/acceptanceHash/artifactHashes do not match "
-        "these current values is rejected and stdout is NOT used as a fallback.",
+        "A review.json whose attemptId/briefHash/acceptanceHash/artifactHashes "
+        "do not match these frozen values is rejected and stdout is NOT used "
+        "as a fallback. If brief.md/acceptance.md no longer match the frozen "
+        "hashes, say so in findings; a PASS will be rejected and the task "
+        "blocked for the boss.",
         '5. Your stdout first non-empty line MUST be the exact same verdict word: "PASS", "NEEDS_REVISION", or "FAIL".',
         "",
         f"Current attemptId: {att_id}",
@@ -3467,16 +3734,46 @@ def parse_review_verdict(output):
 
 
 def read_review_result(task_dir_path, stdout, attempt_id=None):
-    """读取并强制校验 review.json 的证据绑定（v2.9 收紧）。
+    """读取并强制校验 review.json 的证据绑定（v2.9 收紧，v3.0.1 冻结绑定）。
 
-    review.json 必须含与当前一致的 attemptId、acceptanceHash
-    （当前 acceptance.md 哈希）与 artifactHashes（覆盖当前 attempt
-    全部 verified 产物且 sha256 一致）。缺失/坏 JSON/任一不匹配
-    一律不采信：valid=False、verdict=NEEDS_REVISION，且不回退
-    解析 stdout（防绕过独立审查证据）。
+    review.json 必须含与建任务冻结值一致的 briefHash/acceptanceHash
+    （不是当前文件哈希：acceptance.md 被改后按新哈希造 review.json
+    也拒绝）、当前 attemptId 与 artifactHashes（覆盖当前 attempt
+    全部 verified 产物且 sha256 一致）。同时核对冻结证据完整性
+    （三处记录一致、brief/acceptance 当前文件未被改、事件哈希链、
+    status 与事件对应、已验证产物当前哈希未变）。
+
+    两类失败分开标记：
+    - 普通证据错误（review.json 缺失/坏 JSON/字段不匹配）：valid=False、
+      verdict=NEEDS_REVISION、evidenceTampered=False，走返工重审；
+    - 证据完整性不一致（mismatches 非空）：evidenceTampered=True，
+      调用方应转 BLOCKED 等人工，不采信任何 verdict（含 PASS/FAIL）。
+    两类都不回退解析 stdout。旧版任务无冻结值时以当前哈希为期望
+    （legacy=True），其余校验照常。
     """
     d = Path(task_dir_path)
     review_path = d / "review.json"
+
+    evidence = _verify_frozen_evidence(d, attempt_id=attempt_id)
+    mismatches = list(evidence["mismatches"])
+    # 已验证产物当前哈希：与 verified 记录不一致说明核验后被改，
+    # 无论 review.json 写的是新哈希还是旧哈希都拒绝。
+    expected_hashes = _collect_verified_artifact_hashes(
+        d, attempt_id=attempt_id) if attempt_id else {}
+    for rel_path, expected_sha in sorted(expected_hashes.items()):
+        target = Path(rel_path)
+        if not target.is_absolute():
+            target = d / rel_path
+        try:
+            actual_sha = _sha256_file(target) if target.is_file() else None
+        except OSError:
+            actual_sha = None
+        if actual_sha != expected_sha:
+            mismatches.append({
+                "kind": "artifact_changed", "path": rel_path,
+                "expected": expected_sha, "actual": actual_sha,
+                "detail": f"已验证产物 {rel_path} 当前哈希与核验记录不一致",
+            })
 
     def _invalid(error):
         return {
@@ -3485,13 +3782,21 @@ def read_review_result(task_dir_path, stdout, attempt_id=None):
             "verdict": "NEEDS_REVISION",
             "findings": [
                 f"Reviewer 证据校验失败（{error}），不采信 review.json "
-                "且不回退 stdout，请按当前 attemptId/acceptanceHash/"
+                "且不回退 stdout，请按冻结 briefHash/acceptanceHash/"
                 "artifactHashes 重新核验并重写 review.json。"],
             "attemptId": attempt_id,
+            "briefHash": evidence["expectedBriefHash"],
+            "acceptanceHash": evidence["expectedAcceptanceHash"],
+            "evidenceTampered": bool(mismatches),
+            "mismatches": mismatches,
+            "legacy": evidence["legacy"],
             "reviewedAt": _now_iso(),
             "error": error,
         }
 
+    if mismatches:
+        detail = "; ".join(m.get("detail") or m["kind"] for m in mismatches)
+        return _invalid(f"证据完整性不一致，拒绝采信 Reviewer 结论: {detail}")
     if not review_path.is_file():
         return _invalid("review.json 不存在")
     try:
@@ -3518,16 +3823,20 @@ def read_review_result(task_dir_path, stdout, attempt_id=None):
             f"review.json attemptId={payload_attempt!r} 与当前 "
             f"attemptId={attempt_id!r} 不一致")
 
-    _, acceptance_text = _read_task_brief_acceptance(d)
-    expected_acceptance_hash = _sha256_text(acceptance_text)
-    if payload.get("acceptanceHash") != expected_acceptance_hash:
+    if payload.get("briefHash") != evidence["expectedBriefHash"]:
         return _invalid(
-            "review.json acceptanceHash 与当前 acceptance.md 哈希不一致"
-            f"（期望 {expected_acceptance_hash}，实际 "
+            "review.json briefHash 与建任务冻结值不一致"
+            f"（期望 {evidence['expectedBriefHash']}，实际 "
+            f"{payload.get('briefHash')!r}）")
+    if payload.get("acceptanceHash") != evidence["expectedAcceptanceHash"]:
+        return _invalid(
+            "review.json acceptanceHash 与建任务冻结值不一致"
+            f"（期望 {evidence['expectedAcceptanceHash']}，实际 "
             f"{payload.get('acceptanceHash')!r}）")
 
-    expected_hashes = _collect_verified_artifact_hashes(
-        d, attempt_id=expected_attempt)
+    if not attempt_id:
+        expected_hashes = _collect_verified_artifact_hashes(
+            d, attempt_id=expected_attempt)
     claimed_hashes = payload.get("artifactHashes")
     if not isinstance(claimed_hashes, dict):
         return _invalid("review.json artifactHashes 必须是对象")
@@ -3544,8 +3853,12 @@ def read_review_result(task_dir_path, stdout, attempt_id=None):
         "verdict": payload["verdict"],
         "findings": [str(x) for x in (payload.get("findings") or [])],
         "attemptId": payload_attempt,
-        "acceptanceHash": expected_acceptance_hash,
+        "briefHash": evidence["expectedBriefHash"],
+        "acceptanceHash": evidence["expectedAcceptanceHash"],
         "artifactHashes": dict(claimed_hashes),
+        "evidenceTampered": False,
+        "mismatches": [],
+        "legacy": evidence["legacy"],
         "reviewedAt": payload.get("reviewedAt") or _now_iso(),
         "error": None,
     }
@@ -3661,6 +3974,230 @@ def _read_task_brief_acceptance(task_dir_path):
     return brief_text, acceptance_text
 
 
+# ---------- v3.0.1 Reviewer 证据绑定：冻结哈希交叉核对 ----------
+# 冻结值三处各存一份：status.json 的 briefHash/acceptanceHash、
+# task_config_snapshot.json 的 evidence、events.jsonl 中最近一次
+# task_created/evidence_refrozen/evidence_backfilled 事件。校验时
+# 三处必须一致，且 brief.md/acceptance.md 当前哈希必须等于冻结
+# 值；同时验事件哈希链、status.lastTransitionId 与事件流的对应
+# 关系、检查点的事件锚。任一不一致都是证据完整性问题（不是
+# 产物质量问题），Reviewer 的 PASS 一律拒绝，任务转 BLOCKED
+# 等人工，而不是 NEEDS_REVISION 返工——返工改的是产物，改不了
+# 被动过的验收标准本身，循环返工只会烧轮次并给篡改者迭代机会。
+# 旧版任务（无冻结值/无标记）按 legacy 兼容：以当前文件哈希为
+# 期望值走原有逻辑，但标记并记录，run_task 开跑时补冻结。
+
+_EVIDENCE_EVENT_TYPES = ("task_created", "evidence_refrozen",
+                         "evidence_backfilled")
+
+
+def _frozen_evidence_sources(task_dir_path):
+    """收集三处冻结哈希来源，返回 (sources, status, status_error)。
+
+    sources: {"briefHash": {来源名: 值}, "acceptanceHash": {...}}
+    """
+    d = Path(task_dir_path)
+    sources = {"briefHash": {}, "acceptanceHash": {}}
+    status = None
+    status_error = None
+    status_path = d / "status.json"
+    if status_path.is_file():
+        try:
+            loaded = json.loads(status_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                status = normalize_status_dict(loaded)
+            else:
+                status_error = "status.json 根节点不是对象"
+        except (OSError, ValueError) as exc:
+            status_error = f"status.json 解析失败: {exc}"
+    if status:
+        for field in sources:
+            value = status.get(field)
+            if isinstance(value, str) and value:
+                sources[field]["status"] = value
+    latest_event_data = None
+    for ev in read_events(d, limit=None):
+        if ev.get("type") in _EVIDENCE_EVENT_TYPES:
+            data = ev.get("data") or {}
+            if data.get("briefHash") or data.get("acceptanceHash"):
+                latest_event_data = data
+    if latest_event_data:
+        for field in sources:
+            value = latest_event_data.get(field)
+            if isinstance(value, str) and value:
+                sources[field]["events"] = value
+    snap_state, snap_data, _snap_err = _snapshot_file_state(d)
+    if snap_state == "present":
+        evidence = snap_data.get("evidence") or {}
+        for field in sources:
+            value = evidence.get(field)
+            if isinstance(value, str) and value:
+                sources[field]["snapshot"] = value
+    return sources, status, status_error
+
+
+def _verify_frozen_evidence(task_dir_path, attempt_id=None):
+    """核对冻结证据完整性，返回结论 dict（不写盘、不发事件）。
+
+    mismatches 非空即证据被动过/损坏；legacyFields 为无冻结值
+    的字段（旧版任务兼容，期望值退回当前文件哈希）。
+    """
+    d = Path(task_dir_path)
+    brief_text, acceptance_text = _read_task_brief_acceptance(d)
+    current = {"briefHash": _sha256_text(brief_text),
+               "acceptanceHash": _sha256_text(acceptance_text)}
+    sources, status, status_error = _frozen_evidence_sources(d)
+    mismatches = []
+    frozen = {}
+    legacy_fields = []
+    if status_error:
+        mismatches.append({"kind": "status_unreadable",
+                           "detail": status_error})
+    for field, label in (("briefHash", "brief"), ("acceptanceHash", "acceptance")):
+        values = sources[field]
+        distinct = sorted(set(values.values()))
+        if len(distinct) > 1:
+            mismatches.append({
+                "kind": "frozen_source_disagreement", "field": field,
+                "sources": dict(values),
+                "detail": f"{field} 三处冻结记录不一致（{values}），"
+                          "疑似单改 status.json/事件/快照之一",
+            })
+            frozen[field] = None
+        elif distinct:
+            frozen[field] = distinct[0]
+            if status and status.get("evidenceFrozen") \
+                    and "status" not in values:
+                mismatches.append({
+                    "kind": "frozen_missing", "field": field,
+                    "detail": f"status.json 中 {field} 被删除",
+                })
+            if current[field] != frozen[field]:
+                mismatches.append({
+                    "kind": f"{label}_changed", "field": field,
+                    "frozen": frozen[field], "current": current[field],
+                    "detail": f"{label}.md 当前哈希与建任务冻结值不一致",
+                })
+        else:
+            frozen[field] = None
+            legacy_fields.append(field)
+            if status and status.get("evidenceFrozen"):
+                mismatches.append({
+                    "kind": "frozen_missing", "field": field,
+                    "detail": f"{field} 冻结记录全部缺失",
+                })
+    # 配置快照完整性：文件在但损坏，或标记应有却缺失，都算证据问题；
+    # 旧版无快照（无标记）兼容放行，由 run_task 标记。
+    snap_state, _snap_data, snap_error = _snapshot_file_state(d)
+    if snap_state == "corrupt":
+        mismatches.append({"kind": "config_snapshot_corrupt",
+                           "detail": f"配置快照损坏: {snap_error}"})
+    elif snap_state == "missing" and status \
+            and status.get("configSnapshot") == "present":
+        mismatches.append({"kind": "config_snapshot_missing",
+                           "detail": "配置快照应存在却缺失"})
+    # 事件链：新任务事件被删/被改都检出；旧版无事件文件兼容。
+    chain = verify_event_chain(d)
+    if chain["missing"]:
+        if status and (status.get("evidenceFrozen")
+                       or status.get("configSnapshot") == "present"):
+            mismatches.append({"kind": "events_missing",
+                               "detail": "events.jsonl 缺失"})
+    elif not chain["valid"]:
+        mismatches.append({"kind": "event_chain_broken",
+                           "errors": chain["errors"][:5],
+                           "detail": "events.jsonl 哈希链断裂: "
+                                     + "; ".join(chain["errors"][:3])})
+    # status 与事件流对应：lastTransitionId 必须能在 state_changed
+    # 事件中找到且目标状态一致，防单改 status.json 状态字段。
+    if status and status.get("lastTransitionId") and not chain["missing"]:
+        tid = status["lastTransitionId"]
+        matched = None
+        for ev in read_events(d, limit=None):
+            if ev.get("type") == "state_changed" \
+                    and (ev.get("data") or {}).get("transition_id") == tid:
+                matched = ev
+        if matched is None:
+            mismatches.append({
+                "kind": "status_transition_mismatch",
+                "detail": "status.lastTransitionId 在 events.jsonl 中找不到",
+            })
+        elif normalize_status(status.get("status")) \
+                != (matched.get("data") or {}).get("to"):
+            mismatches.append({
+                "kind": "status_transition_mismatch",
+                "detail": "status.status 与最后一次 state_changed 事件不一致",
+            })
+    # 检查点事件锚：截断 events.jsonl 尾部时链本身仍自洽，
+    # 靠检查点记录的事件数/链头检出。
+    if attempt_id:
+        cp = read_attempt_checkpoint(d, attempt_id=attempt_id)
+        recovery = (cp or {}).get("recovery") or {} if isinstance(cp, dict) else {}
+        anchor_count = recovery.get("event_count")
+        anchor_hash = recovery.get("last_event_hash")
+        if isinstance(anchor_count, int) and anchor_hash:
+            lines = _read_event_lines(d) or []
+            anchor_ok = len(lines) >= anchor_count
+            if anchor_ok:
+                try:
+                    anchor_ev = json.loads(lines[anchor_count - 1])
+                    anchor_ok = isinstance(anchor_ev, dict) \
+                        and anchor_ev.get("event_hash") == anchor_hash
+                except (ValueError, IndexError):
+                    anchor_ok = False
+            if not anchor_ok:
+                mismatches.append({
+                    "kind": "checkpoint_event_anchor_mismatch",
+                    "detail": "events.jsonl 与检查点事件锚不一致（疑似截断/改写）",
+                })
+    return {
+        "valid": not mismatches,
+        "mismatches": mismatches,
+        "legacy": bool(legacy_fields),
+        "legacyFields": legacy_fields,
+        "frozenBriefHash": frozen["briefHash"],
+        "frozenAcceptanceHash": frozen["acceptanceHash"],
+        "currentBriefHash": current["briefHash"],
+        "currentAcceptanceHash": current["acceptanceHash"],
+        "expectedBriefHash": frozen["briefHash"] or current["briefHash"],
+        "expectedAcceptanceHash": frozen["acceptanceHash"]
+        or current["acceptanceHash"],
+        "sources": sources,
+        "eventChain": chain,
+    }
+
+
+def _refreeze_evidence(task_dir_path, reason, actor="boss",
+                       brief_hash=None, acceptance_hash=None):
+    """老板显式确认后以当前 brief/acceptance 重新冻结三处记录。
+
+    顺序 status -> 快照 -> 事件；中途崩溃会留下三处不一致，
+    下次校验转 BLOCKED 而不是静默通过（fail-closed）。
+    无 status.json 时不做（非任务目录）。
+    """
+    d = Path(task_dir_path)
+    if not (d / "status.json").is_file():
+        return None
+    brief_text, acceptance_text = _read_task_brief_acceptance(d)
+    brief_hash = brief_hash or _sha256_text(brief_text)
+    acceptance_hash = acceptance_hash or _sha256_text(acceptance_text)
+
+    def _mutate(st):
+        st["briefHash"] = brief_hash
+        st["acceptanceHash"] = acceptance_hash
+        st["evidenceFrozen"] = True
+        st["evidenceRefrozenAt"] = _now_iso()
+        st["evidenceRefreezeReason"] = reason
+
+    update_status(d, _mutate)
+    _sync_snapshot_evidence(d, brief_hash, acceptance_hash)
+    emit_event(d, actor, "evidence_refrozen",
+               {"briefHash": brief_hash,
+                "acceptanceHash": acceptance_hash,
+                "reason": reason})
+    return {"briefHash": brief_hash, "acceptanceHash": acceptance_hash}
+
+
 def approve_task(task_dir_path, approver="boss"):
     """批准高风险任务：将 approval.json 置为 approved 并记录 approvedAt 与 approvedBriefHash。"""
     d = Path(task_dir_path)
@@ -3691,6 +4228,15 @@ def approve_task(task_dir_path, approver="boss"):
         "approval_granted",
         {"approver": approver, "approvedBriefHash": brief_hash},
     )
+    # 老板批准即确认以当前 brief/acceptance 为准：与冻结值不同
+    # 时重新冻结，否则 Reviewer 证据校验会把已批准的改动误判
+    # 为篡改转 BLOCKED。
+    evidence = _verify_frozen_evidence(d)
+    if evidence["frozenBriefHash"] != brief_hash \
+            or evidence["frozenAcceptanceHash"] != acceptance_hash:
+        _refreeze_evidence(d, "approval", actor=approver or "boss",
+                           brief_hash=brief_hash,
+                           acceptance_hash=acceptance_hash)
     return approval
 
 
@@ -3783,8 +4329,17 @@ def write_task_audit(
     verified_exists = sum(1 for v in verified_by_key.values() if isinstance(v, dict) and v.get("exists") is True)
     verified_missing = len(verified_by_key) - verified_exists
 
-    _, acceptance_text = _read_task_brief_acceptance(d)
-    acceptance_hash = _sha256_text(acceptance_text)
+    # v3.0.1: audit 的 acceptanceHash 记冻结值（旧版无冻结记当前
+    # 值），当前文件哈希单列；被改过的 acceptance 不会被审计洗白，
+    # 不一致清单直接进 audit.json。
+    evidence = _verify_frozen_evidence(d, attempt_id=attempt_id)
+    acceptance_hash = evidence["expectedAcceptanceHash"]
+    # 审查时捕获的不一致可能已被后续 save_status 把 status.json
+    # 恢复原样而不再复现，审计合并 status 里留存的记录不丢失。
+    _audit_mismatches = list(evidence["mismatches"])
+    for _m in (status or {}).get("evidenceMismatches") or []:
+        if isinstance(_m, dict) and _m not in _audit_mismatches:
+            _audit_mismatches.append(_m)
 
     approval = _read_approval(d)
     if isinstance(approval, dict) and approval.get("status"):
@@ -3799,7 +4354,14 @@ def write_task_audit(
     audit_core = {
         "schema": 1,
         "taskId": resolved_task_id,
+        "briefHash": evidence["expectedBriefHash"],
         "acceptanceHash": acceptance_hash,
+        "currentBriefHash": evidence["currentBriefHash"],
+        "currentAcceptanceHash": evidence["currentAcceptanceHash"],
+        "evidenceLegacy": bool(evidence["legacy"]
+                               or (status or {}).get("evidenceLegacyBackfill")),
+        "evidenceMismatches": _audit_mismatches,
+        "blockCause": (status or {}).get("blockCause"),
         "attempts": len((status or {}).get("attempts") or []),
         "reviewRounds": int((status or {}).get("reviewRounds") or 0),
         "executorReports": executor_reports,
@@ -3931,11 +4493,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             if on_log:
                 on_log(line)
 
-    # v2.9: 任务配置快照优先于传入 cfg（建任务时冻结的员工/闸门
-    # 不受全局配置后续改动影响）；快照损坏回退传入 cfg 并记 log。
-    _snapshot_cfg = _load_task_config_snapshot(d, cfg, log=log)
-    if _snapshot_cfg is not None:
-        cfg = _snapshot_cfg
+    # 审计/收尾在开跑前完整性检查就可能用到，先给默认值，
+    # try 内按实际 brief/配置覆盖。
+    risk_level = "low"
+    approval_gate = True
 
     def _save_status_locked():
         def _merge(disk):
@@ -4037,9 +4598,132 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             return
 
     try:
+        # v2.9/v3.0.1: 任务配置快照优先于传入 cfg（建任务时冻结的
+        # 员工/闸门不受全局配置后续改动影响）。快照损坏或应有却
+        # 缺失绝不回退全局配置（旧任务重试会悄悄换员工），转
+        # BLOCKED 等老板确认后以当前配置重建快照；旧版任务无
+        # 快照兼容用传入 cfg，但标记并记录。
+        _snapshot_cfg, _snap_state, _snap_error = \
+            _load_task_config_snapshot_state(
+                d, cfg, log=log,
+                expected=status.get("configSnapshot") == "present")
+        if _snap_state in ("corrupt", "missing_expected"):
+            _snap_fields = {
+                "blockCause": "config_snapshot_corrupt",
+                "failureKind": "needs_human",
+                "failureReason": "任务配置快照损坏或缺失，未回退全局配置，"
+                                 "等待老板确认后重建",
+                "configSnapshot": "corrupt" if _snap_state == "corrupt"
+                else "missing_expected",
+            }
+            if normalize_status(status.get("status")) == "blocked":
+                def _mark_blocked(fresh):
+                    fresh.update(_snap_fields)
+                    return fresh
+                with status_lock:
+                    _written = update_status(d, _mark_blocked)
+                    status.clear()
+                    status.update(_written)
+            else:
+                _transition("blocked", "task_blocked", "system",
+                            detail=f"config snapshot {_snap_state}: "
+                                   f"{_snap_error}",
+                            extra_fields=_snap_fields)
+            emit_event(d, "system", "config_snapshot_corrupt",
+                       {"state": _snap_state, "error": _snap_error},
+                       task_id=task_id)
+            emit_event(d, "system", "run_finished",
+                       {"verdict": "blocked",
+                        "blockCause": "config_snapshot_corrupt"},
+                       task_id=task_id)
+            write_task_audit(d, status, risk_level=risk_level,
+                             approval_gate=approval_gate, task_id=task_id)
+            log("结果: BLOCKED（配置快照损坏/缺失，不回退全局配置，"
+                "等待老板确认重建）")
+            return status
+        if _snap_state == "present":
+            cfg = _snapshot_cfg
+            if status.get("configSnapshot") != "present":
+                def _mark_present(fresh):
+                    fresh["configSnapshot"] = "present"
+                    return fresh
+                with status_lock:
+                    _written = update_status(d, _mark_present)
+                    status.clear()
+                    status.update(_written)
+        else:  # legacy_missing：旧版无快照，兼容并标记
+            if not status.get("configSnapshotLegacy"):
+                def _mark_legacy(fresh):
+                    fresh["configSnapshot"] = "legacy_missing"
+                    fresh["configSnapshotLegacy"] = True
+                    return fresh
+                with status_lock:
+                    _written = update_status(d, _mark_legacy)
+                    status.clear()
+                    status.update(_written)
+                emit_event(d, "system", "config_snapshot_legacy",
+                           {"reason": "旧版任务无配置快照，本次使用传入配置"},
+                           task_id=task_id)
+            log("[config] 旧版任务无配置快照（已标记 legacy），"
+                "本次使用传入配置")
+
         brief_text, acceptance_text = _read_task_brief_acceptance(d)
         brief_hash = _sha256_text(brief_text)
         acceptance_hash = _sha256_text(acceptance_text)
+
+        # 旧版任务无冻结哈希：开跑时以当前文件补冻结并标记来源，
+        # 之后 brief/acceptance 再被改即可在审查时检出。已有冻结
+        # 值但与当前文件不一致时只记录不拦截开跑（老板改 brief
+        # 后走审批/确认重新冻结的路径要保留），Reviewer PASS
+        # 仍会被拒绝并转 BLOCKED。
+        _evidence = _verify_frozen_evidence(d)
+        if _evidence["legacyFields"] and not _evidence["mismatches"]:
+            _final_brief = _evidence["frozenBriefHash"] or brief_hash
+            _final_acc = _evidence["frozenAcceptanceHash"] or acceptance_hash
+
+            def _backfill(fresh):
+                fresh["briefHash"] = _final_brief
+                fresh["acceptanceHash"] = _final_acc
+                fresh["evidenceFrozen"] = True
+                fresh["evidenceLegacyBackfill"] = True
+                fresh["evidenceLegacyFields"] = list(
+                    _evidence["legacyFields"])
+                return fresh
+            with status_lock:
+                _written = update_status(d, _backfill)
+                status.clear()
+                status.update(_written)
+            _sync_snapshot_evidence(d, _final_brief, _final_acc)
+            emit_event(d, "system", "evidence_backfilled",
+                       {"briefHash": _final_brief,
+                        "acceptanceHash": _final_acc,
+                        "legacyFields": list(_evidence["legacyFields"])},
+                       task_id=task_id)
+            log("[evidence] 旧版任务无冻结哈希，已以当前 brief/acceptance "
+                "补冻结并标记 legacy")
+        elif not _evidence["mismatches"] \
+                and not status.get("evidenceFrozen"):
+            # 切片前已建任务：哈希在但无标记/快照证据，补齐后
+            # 再删改任一处即可检出。
+            def _mark_frozen(fresh):
+                fresh["evidenceFrozen"] = True
+                return fresh
+            with status_lock:
+                _written = update_status(d, _mark_frozen)
+                status.clear()
+                status.update(_written)
+            _sync_snapshot_evidence(
+                d, _evidence["frozenBriefHash"],
+                _evidence["frozenAcceptanceHash"], only_if_absent=True)
+        if _evidence["mismatches"]:
+            emit_event(d, "system", "evidence_mismatch_detected",
+                       {"mismatches": _evidence["mismatches"]},
+                       task_id=task_id)
+            log("[evidence] 警告：冻结证据不一致（"
+                + "; ".join(m.get("detail") or m["kind"]
+                            for m in _evidence["mismatches"])
+                + "）；任务可继续，但 Reviewer PASS 将被拒绝并转 BLOCKED，"
+                  "需老板确认当前 brief/acceptance 后重新冻结")
         risk = scan_brief_risk(brief_text, acceptance_text)
         risk_level = risk["level"]
         if not (d / "memory_snapshot.json").is_file():
@@ -4412,10 +5096,18 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                     rev_run_res = rr
                     if not review_result["valid"]:
                         emit_event(d, "reviewer", "review_invalid",
-                                   {"attemptId": passed_attempt_id, "reason": review_result["error"]},
+                                   {"attemptId": passed_attempt_id,
+                                    "reason": review_result["error"],
+                                    "evidenceTampered": bool(
+                                        review_result.get("evidenceTampered")),
+                                    "mismatches": review_result.get(
+                                        "mismatches") or []},
                                    attempt_id=passed_attempt_id, task_id=task_id)
                         log(f"[reviewer] review.json 证据校验失败（{review_result['error']}），"
-                            "不回退 stdout，记 review_invalid 并按 NEEDS_REVISION 处理")
+                            "不回退 stdout，记 review_invalid"
+                            + ("，证据完整性不一致将转 BLOCKED 等人工"
+                               if review_result.get("evidenceTampered")
+                               else " 并按 NEEDS_REVISION 处理"))
                     break
 
                 last_error = (rr["stderr"] or rr["stdout"] or "").strip()[-500:]
@@ -4446,14 +5138,33 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             tampered = verify_checkpoint_artifacts(
                 d, passed_attempt_id, emit=True, task_id=task_id
             )
-            if tampered:
-                tamper_paths = ", ".join(item["path"] for item in tampered)
-                log(f"[reviewer] 检测到审查期间产物被篡改: {tamper_paths}")
-                if verdict == "PASS":
-                    verdict = "NEEDS_REVISION"
-                    findings.append(
-                        f"审查期间产物哈希与检查点不一致（artifact_tampered: {tamper_paths}），拒绝静默通过。"
-                    )
+            # v3.0.1: 证据完整性不一致（冻结哈希/事件链/status/
+            # 已验证产物任一被动过）不是产物质量问题，返工修不了，
+            # 直接 BLOCKED 等老板确认，不采信任何 verdict。
+            evidence_mismatches = list(review_result.get("mismatches") or [])
+            _known_artifact_paths = {
+                m.get("path") for m in evidence_mismatches
+                if m.get("kind") == "artifact_changed"}
+            for item in tampered:
+                if item["path"] not in _known_artifact_paths:
+                    evidence_mismatches.append({
+                        "kind": "artifact_changed", "path": item["path"],
+                        "expected": item.get("expected"),
+                        "actual": item.get("actual"),
+                        "detail": f"审查期间产物 {item['path']} 哈希与"
+                                  "检查点不一致（artifact_tampered）",
+                    })
+            original_verdict = verdict
+            if evidence_mismatches:
+                tamper_detail = "; ".join(
+                    m.get("detail") or m["kind"]
+                    for m in evidence_mismatches)
+                log(f"[reviewer] 证据完整性不一致，拒绝采信 "
+                    f"{original_verdict} 并转 BLOCKED: {tamper_detail}")
+                verdict = "NEEDS_REVISION"
+                findings.append(
+                    f"证据完整性不一致（{tamper_detail}），拒绝采信 "
+                    f"Reviewer 结论 {original_verdict}，转 BLOCKED 等老板确认。")
             bind_review_hashes(d, review_result={**review_result, "verdict": verdict, "findings": findings}, attempt_id=passed_attempt_id)
             status["reviewRounds"] = review_round
             status["lastReviewVerdict"] = verdict
@@ -4464,6 +5175,10 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
                        {"reviewer": used_reviewer["id"],
                         "attemptId": passed_attempt_id,
                         "verdict": verdict,
+                        "originalVerdict": original_verdict,
+                        "evidenceTampered": bool(evidence_mismatches),
+                        "mismatches": evidence_mismatches,
+                        "legacy": bool(review_result.get("legacy")),
                         "findingsCount": len(findings),
                         "findings": findings,
                         "source": review_result["source"],
@@ -4483,6 +5198,56 @@ def run_task(cfg, task_id, config_path=None, on_log=None, heartbeat_interval=30)
             )
             log(f"--- Reviewer {used_reviewer['id']} 结束: verdict={verdict} "
                 f"findings={len(findings)} source={review_result['source']} ---")
+
+            if evidence_mismatches:
+                stop_heartbeat()
+                _transition(
+                    "blocked", "task_blocked", "system",
+                    detail="evidence integrity mismatch; reviewer "
+                           f"{original_verdict} rejected",
+                    extra_fields={
+                        "blockCause": "evidence_tampered",
+                        "failureKind": "needs_human",
+                        "failureReason": "冻结证据完整性不一致，Reviewer "
+                                         "结论未采信，等待老板确认当前 "
+                                         "brief/acceptance 后重新冻结",
+                        "evidenceMismatches": evidence_mismatches,
+                    },
+                )
+                emit_event(d, "system", "evidence_tampered",
+                           {"attemptId": passed_attempt_id,
+                            "originalVerdict": original_verdict,
+                            "mismatches": evidence_mismatches},
+                           attempt_id=passed_attempt_id, task_id=task_id)
+                emit_event(d, "reviewer", "review_blocked",
+                           {"attemptId": passed_attempt_id,
+                            "blockCause": "evidence_tampered",
+                            "mismatches": evidence_mismatches,
+                            "findings": findings},
+                           attempt_id=passed_attempt_id, task_id=task_id)
+                emit_event(d, "system", "run_finished",
+                           {"verdict": "blocked",
+                            "blockCause": "evidence_tampered"},
+                           attempt_id=passed_attempt_id, task_id=task_id)
+                write_attempt_checkpoint(
+                    d, passed_attempt_id, status=status, stage="terminal",
+                    session_id=rev_session_id, review_verdict=verdict,
+                    task_id=task_id,
+                )
+                write_attempt_context(
+                    d, passed_attempt_id, status=status,
+                    review_result={"verdict": verdict, "findings": findings,
+                                   "source": review_result["source"]},
+                    failure_reason="evidence integrity mismatch",
+                    task_id=task_id,
+                )
+                write_task_audit(
+                    d, status, risk_level=risk_level,
+                    approval_gate=approval_gate,
+                    attempt_id=passed_attempt_id, task_id=task_id,
+                )
+                log("结果: BLOCKED（证据完整性不一致，等待老板确认）")
+                return status
 
             if verdict == "PASS":
                 stop_heartbeat()
@@ -4914,9 +5679,12 @@ def write_attempt_checkpoint(
             prev_cp = None
 
     resolved_task_id = task_id or status.get("id") or d.name
-    brief_text, acceptance_text = _read_task_brief_acceptance(d)
-    brief_hash = _sha256_text(brief_text)
-    acceptance_hash = _sha256_text(acceptance_text)
+    # v3.0.1: 检查点记冻结哈希（当前文件哈希单列），并锚定事件
+    # 链头，events.jsonl 被截断时可在审查校验时检出。
+    _evidence = _verify_frozen_evidence(d)
+    brief_hash = _evidence["expectedBriefHash"]
+    acceptance_hash = _evidence["expectedAcceptanceHash"]
+    _event_count, _last_event_hash = _event_chain_head(d)
 
     dispatch_files, report_files, verified_artifacts = _collect_attempt_files_and_artifacts(d, norm_id)
 
@@ -4950,6 +5718,8 @@ def write_attempt_checkpoint(
             "task_id": resolved_task_id,
             "brief_hash": brief_hash,
             "acceptance_hash": acceptance_hash,
+            "current_brief_hash": _evidence["currentBriefHash"],
+            "current_acceptance_hash": _evidence["currentAcceptanceHash"],
             "status": normalize_status(status.get("status")),
             "attempt_id": norm_id,
         },
@@ -4968,6 +5738,8 @@ def write_attempt_checkpoint(
             "pid": status.get("pid"),
             "last_heartbeat": status.get("heartbeatAt"),
             "last_event": _last_event_summary(d),
+            "event_count": _event_count,
+            "last_event_hash": _last_event_hash,
             "session_id": resolved_session,
         },
     }
@@ -5019,7 +5791,11 @@ def read_attempt_checkpoint(task_dir_path, attempt_id=None):
 
 
 def bind_review_hashes(task_dir_path, review_result=None, attempt_id=None):
-    """为 review.json 绑定 artifactHashes（verified 产物路径->sha256）与 acceptanceHash。"""
+    """为 review.json 绑定 artifactHashes 与冻结 briefHash/acceptanceHash。
+
+    v3.0.1: 绑冻结值而非当前文件哈希，被改过的 brief/acceptance
+    不会被这里洗白成与 review.json 一致。
+    """
     d = Path(task_dir_path)
     review_path = d / "review.json"
     payload = {}
@@ -5041,8 +5817,10 @@ def bind_review_hashes(task_dir_path, review_result=None, attempt_id=None):
     elif not payload:
         payload = {"schema": 1, "attemptId": attempt_id, "reviewedAt": _now_iso()}
 
-    _, acceptance_text = _read_task_brief_acceptance(d)
-    payload["acceptanceHash"] = _sha256_text(acceptance_text)
+    evidence = _verify_frozen_evidence(
+        d, attempt_id=attempt_id or payload.get("attemptId"))
+    payload["briefHash"] = evidence["expectedBriefHash"]
+    payload["acceptanceHash"] = evidence["expectedAcceptanceHash"]
     payload["artifactHashes"] = _collect_verified_artifact_hashes(
         d, attempt_id=attempt_id or payload.get("attemptId"))
 
@@ -5071,12 +5849,17 @@ def verify_checkpoint_artifacts(task_dir_path, attempt_id=None, *, emit=True, ta
     base_resolved = d.resolve()
     tampered = []
     for rel_path, expected_sha in sorted(expected_hashes.items()):
-        target = (d / rel_path).resolve()
-        try:
-            target.relative_to(base_resolved)
-        except ValueError:
-            tampered.append({"path": rel_path, "expected": expected_sha, "actual": None, "reason": "path_escape"})
-            continue
+        # 与 verify_claimed_artifacts 一致：绝对路径产物（任务目录
+        # 外交付物）按原样核验；相对路径逃出任务目录才算篡改。
+        raw_target = Path(rel_path)
+        target = (raw_target if raw_target.is_absolute()
+                  else d / rel_path).resolve()
+        if not raw_target.is_absolute():
+            try:
+                target.relative_to(base_resolved)
+            except ValueError:
+                tampered.append({"path": rel_path, "expected": expected_sha, "actual": None, "reason": "path_escape"})
+                continue
         if not target.is_file():
             tampered.append({"path": rel_path, "expected": expected_sha, "actual": None, "reason": "missing"})
             continue
@@ -5637,6 +6420,28 @@ def needs_you_items(tasks_dir):
                      {"id": "terminate", "label": "终止任务"}],
                     created_at, 2,
                 ))
+            elif cause == "evidence_tampered":
+                collected.append(_decision_item(
+                    tid, name, "evidence_tampered", st,
+                    "任务说明或验收标准与建任务时不一致",
+                    "审查时发现 brief/acceptance 或证据记录被改动，审查结论未采信。确认以当前内容为准后重新冻结并重跑，或终止任务。",
+                    "retry:confirm",
+                    [{"id": "retry:confirm",
+                      "label": "确认当前内容，重新冻结并重跑"},
+                     {"id": "terminate", "label": "终止任务"}],
+                    created_at, 2,
+                ))
+            elif cause == "config_snapshot_corrupt":
+                collected.append(_decision_item(
+                    tid, name, "config_snapshot_corrupt", st,
+                    "任务配置快照损坏，已暂停",
+                    "为避免悄悄换成全局配置的员工，任务未启动。确认后以当前全局配置重建快照并重跑，或终止任务。",
+                    "retry:confirm",
+                    [{"id": "retry:confirm",
+                      "label": "以当前配置重建快照并重跑"},
+                     {"id": "terminate", "label": "终止任务"}],
+                    created_at, 2,
+                ))
             else:
                 collected.append(_decision_item(
                     tid, name, "blocked", st,
@@ -5751,6 +6556,12 @@ def _decision_switch_employee(d, task_id, status, config, action_id):
         target = action_id.split(":", 1)[1].strip() or None
 
     cause = status.get("blockCause") or ""
+    if cause in ("evidence_tampered", "config_snapshot_corrupt"):
+        # 换人解决不了证据/快照完整性问题，且快照同步会失败；
+        # 引导老板走 retry:confirm 的显式确认路径。
+        return {"ok": False,
+                "detail": "该阻塞是证据/配置快照完整性问题，换人无法解决，"
+                          "请确认后以 retry:confirm 重新冻结/重建快照"}
     role_name = "reviewer" if cause in ("review_max_rounds", "no_reviewer") else "supervisor"
     role = cfg["roles"].get(role_name)
     if not isinstance(role, dict):
@@ -6006,6 +6817,73 @@ def apply_decision(task_dir, action_id, config=None):
                 return {"ok": False, "detail": "重试状态切换失败"}
             _refresh_snapshot_from_config(d, config)
             return {"ok": True, "detail": "已重新启动任务（将再次走独立审查）"}
+        if cur == "blocked" and status.get("blockCause") in (
+                "evidence_tampered", "config_snapshot_corrupt"):
+            confirmed = action_raw.lower() in (
+                "retry:confirm", "retry_confirm", "confirm_retry")
+            if not confirmed:
+                return {"ok": False,
+                        "detail": "证据/配置快照完整性阻塞需老板显式确认"
+                                  "（retry:confirm）后才能重跑"}
+            if status.get("blockCause") == "evidence_tampered":
+                # 事件流本身损坏（断链/截断/缺失）靠重新冻结修不
+                # 好，明确拒绝而不是让老板确认后又被拦一次；需恢复
+                # events.jsonl 备份或终止任务。
+                _unfixable = {"event_chain_broken", "events_missing",
+                              "checkpoint_event_anchor_mismatch"}
+                _kinds = {m["kind"] for m in _verify_frozen_evidence(
+                    d, attempt_id=status.get("attemptId"))["mismatches"]}
+                if _kinds & _unfixable:
+                    return {"ok": False,
+                            "detail": "events.jsonl 事件流已损坏（断链/截断/"
+                                      "缺失），确认重新冻结也无法修复，"
+                                      "请恢复备份或终止任务"}
+                # 老板确认以当前 brief/acceptance 为准：重新冻结
+                # 三处记录。不刷新配置快照的员工配置，避免顺带换人。
+                _refreeze_evidence(d, "retry_confirm", actor="boss")
+                detail = "已按当前 brief/acceptance 重新冻结并重新启动任务"
+            else:
+                cfg = _resolve_config_arg(config)
+                if not isinstance(cfg, dict):
+                    return {"ok": False,
+                            "detail": "缺少当前全局配置，无法重建任务配置快照"}
+                evidence = _verify_frozen_evidence(d)
+                _write_task_config_snapshot(
+                    d, copy.deepcopy(cfg),
+                    evidence={
+                        "briefHash": evidence["frozenBriefHash"]
+                        or evidence["currentBriefHash"],
+                        "acceptanceHash": evidence["frozenAcceptanceHash"]
+                        or evidence["currentAcceptanceHash"],
+                    })
+                emit_event(d, "boss", "config_snapshot_rebuilt",
+                           {"reason": "boss confirmed rebuild from "
+                                      "current global config"},
+                           task_id=task_id)
+                detail = "已以当前全局配置重建任务配置快照并重新启动任务"
+            _extra = {
+                "blockCause": None, "failureKind": None,
+                "failureReason": "",
+                "evidenceMismatches": None,
+                "retryRequestedAt": _now_iso(),
+            }
+            if status.get("blockCause") == "config_snapshot_corrupt":
+                _extra["configSnapshot"] = "present"
+                _extra["configSnapshotLegacy"] = False
+            try:
+                updated = transition_status(
+                    d, "running", "resume", "boss",
+                    detail="retry:confirm after "
+                           f"{status.get('blockCause')}",
+                    extra_fields=_extra,
+                    task_id=task_id,
+                )
+            except InvalidTransition as exc:
+                return {"ok": False, "detail": f"状态转换失败：{exc}"}
+            if not isinstance(updated, dict) \
+                    or normalize_status(updated.get("status")) != "running":
+                return {"ok": False, "detail": "重试状态切换失败"}
+            return {"ok": True, "detail": detail}
         if cur not in ("failed", "interrupted"):
             return {"ok": False, "detail": "当前任务状态不支持重试"}
         brief_text, acceptance_text = _read_task_brief_acceptance(d)
@@ -6048,6 +6926,18 @@ def apply_decision(task_dir, action_id, config=None):
         if not isinstance(updated, dict) or normalize_status(updated.get("status")) != "running":
             return {"ok": False, "detail": "重试状态切换失败"}
         _refresh_snapshot_from_config(d, config)
+        # v3.0.1: 确认改动后三处冻结记录同步更新；未改动时只补
+        # 快照里缺失的 evidence，不覆盖已有记录掩盖不一致。
+        if changed and confirmed:
+            _sync_snapshot_evidence(d, brief_hash, acceptance_hash)
+            emit_event(d, "boss", "evidence_refrozen",
+                       {"briefHash": brief_hash,
+                        "acceptanceHash": acceptance_hash,
+                        "reason": "retry_confirm"},
+                       task_id=task_id)
+        else:
+            _sync_snapshot_evidence(d, brief_hash, acceptance_hash,
+                                    only_if_absent=True)
         return {"ok": True, "detail": "已重新启动任务"}
 
     if action == "skip_review":

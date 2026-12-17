@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.0.1
+### 可靠性与无障碍收尾
+- **界面对比度修复（apple-design 审计）**：浅色 muted 文字、徽标、深色主按钮等配色提升至 WCAG/HIG 4.5:1 对比度；补 `prefers-reduced-motion`、可见焦点框（focus-visible），徽标字号提升至不低于 10pt 等效
+- **配置保存事务化**：改配置一律先在候选副本上校验/变更，写盘成功才替换内存配置；写盘失败保留旧内存配置并明确报错，不再出现内存新、磁盘旧的不一致
+- **Reviewer 证据冻结绑定**：验收单哈希在任务创建/派活时冻结，Reviewer 结论绑定冻结哈希校验，不再按当前 acceptance.md 重算；事件日志加哈希链，篡改可检出
+- **任务配置快照损坏阻断**：task_config_snapshot.json 损坏时任务转 BLOCKED 等老板处理，不再静默回退全局配置
+- **新手引导 Mock 适配**：Mock 演示的审查员工适配新证据校验，示例任务全闭环可跑通
+- 测试五组全过：test_engine 196 + test_memory_v29 76 + test_memory_v30 53 + test_onboarding_v30 41 + test_bridge_v301 25，CI 一并跑
+
 ## v3.0
 ### 共享记忆二期 + 新手引导
 - **记忆候选审核**：candidate 与已验证项目记忆做冲突检查（关键词重叠+极性判定，设置页标出冲突条目）；老板确认→Verified 入库（保留来源/创建者/时间/关联产物，置信度提升留痕）、拒绝→Deprecated 保留历史；新条目可取代旧决策（旧条目标 deprecated 并链 supersededBy）；每次审核写 `memory/audit.jsonl`，可撤销回滚恢复 candidate；deprecated 一律不注入新任务
