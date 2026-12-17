@@ -3841,11 +3841,459 @@ def slugify(s):
     return slug or "task"
 
 
+# ---------------------------------------------------------------------------
+# v3.4 任务强度分级（intensity，只存 status["intensity"]，不改派活行为）
+# ---------------------------------------------------------------------------
+# 结构：{level: L1..L4, reason, dimensions: {reasoning/execution/
+# verification/risk/uncertainty 各 int 1-5}, recommendedEmployees /
+# actualEmployees: {supervisor/executor/reviewer: 员工 id 或 None},
+# mismatchReason, source: manual|rule, updatedAt}。
+# - recommended 只是建议（recommend_employees 纯只读、不换人）；
+#   actual 是建任务时快照 roles 的事实，update 不可伪造。
+# - estimate 是确定性规则粗算，分数只作分级，不代表工时/额度预测。
+# - 旧任务无 intensity 完全兼容（normalize_status_dict 不补不报错），
+#   可经 update_task_intensity 补录；绩效里归 ungraded 档。
+INTENSITY_LEVELS = ("L1", "L2", "L3", "L4")
+INTENSITY_DIMENSIONS = ("reasoning", "execution", "verification",
+                        "risk", "uncertainty")
+INTENSITY_ROLES = ("supervisor", "executor", "reviewer")
+INTENSITY_SOURCES = ("manual", "rule")
+INTENSITY_FIELDS = frozenset({
+    "level", "reason", "dimensions", "recommendedEmployees",
+    "actualEmployees", "mismatchReason", "source", "updatedAt"})
+INTENSITY_REASON_MAX = 500
+INTENSITY_MISMATCH_MAX = 500
+
+
+def _intensity_level(value):
+    """规范化 level：' l3 ' -> 'L3'；非法返回 None（调用方抛错）。"""
+    if isinstance(value, str):
+        level = value.strip().upper()
+        if level in INTENSITY_LEVELS:
+            return level
+    return None
+
+
+def _validate_intensity_text(value, field, max_len):
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"intensity.{field} 必须是字符串")
+    text = value.strip()
+    if len(text) > max_len:
+        raise ValueError(
+            f"intensity.{field} 过长（{len(text)} > {max_len} 字）")
+    return text
+
+
+def _validate_intensity_employees(value, field, known_ids):
+    """recommended/actual 子对象：缺省/None 补全 None，未知工位拒绝。"""
+    out = {role: None for role in INTENSITY_ROLES}
+    if value is None:
+        return out
+    if not isinstance(value, dict):
+        raise ValueError(f"intensity.{field} 必须是对象")
+    unknown = sorted(str(k) for k in value if k not in INTENSITY_ROLES)
+    if unknown:
+        raise ValueError(
+            f"intensity.{field} 含未知工位: {'、'.join(unknown)}"
+            f"（可选 {'/'.join(INTENSITY_ROLES)}）")
+    for role in INTENSITY_ROLES:
+        emp_id = value.get(role)
+        if emp_id is None:
+            continue
+        if not isinstance(emp_id, str) or not emp_id.strip():
+            raise ValueError(
+                f"intensity.{field}.{role} 必须是员工 id 或 null")
+        emp_id = emp_id.strip()
+        if known_ids is not None and emp_id not in known_ids:
+            raise ValueError(
+                f"intensity.{field}.{role} 指向未知员工: {emp_id}")
+        out[role] = emp_id
+    return out
+
+
+def validate_intensity(data, cfg=None):
+    """校验并规范化 intensity，返回完整结构 dict；非法抛 ValueError。
+
+    口径（一致且有测试锁定）：
+    - 未知键一律拒绝（顶层、dimensions、员工子对象都查），不静默忽略。
+    - level 必填，大小写/首尾空白规范化为 L1..L4；其余字段可缺省：
+      reason/mismatchReason 缺省 ""（上限各 500 字，超长拒绝不截断），
+      dimensions 缺省或缺项按 level 数字补（L1->1 … L4->4），
+      recommended/actual 缺省全 None，source 缺省 manual，
+      updatedAt 缺省取当前 UTC 时间；显式 null 与缺省同义。
+    - dimensions 每项必须是 int 1-5（bool/float/字符串一律拒绝）。
+    - cfg 给定时，recommended/actual 里的员工 id 必须存在于
+      cfg["employees"]；cfg=None 时只查形状（历史员工已删除的
+      actual 靠这条仍可规范化）。本函数不修改 data 与 cfg。
+    """
+    if not isinstance(data, dict):
+        raise ValueError("intensity 必须是对象")
+    unknown = sorted(str(k) for k in data if k not in INTENSITY_FIELDS)
+    if unknown:
+        raise ValueError(
+            f"intensity 含未知字段: {'、'.join(unknown)}"
+            f"（可选 {'/'.join(sorted(INTENSITY_FIELDS))}）")
+    level = _intensity_level(data.get("level"))
+    if level is None:
+        raise ValueError(
+            f"intensity.level 非法: {data.get('level')!r}"
+            f"（可选 {'/'.join(INTENSITY_LEVELS)}）")
+    reason = _validate_intensity_text(
+        data.get("reason"), "reason", INTENSITY_REASON_MAX)
+    mismatch = _validate_intensity_text(
+        data.get("mismatchReason"), "mismatchReason",
+        INTENSITY_MISMATCH_MAX)
+    raw_dims = data.get("dimensions")
+    if raw_dims is None:
+        raw_dims = {}
+    if not isinstance(raw_dims, dict):
+        raise ValueError("intensity.dimensions 必须是对象")
+    unknown_dims = sorted(
+        str(k) for k in raw_dims if k not in INTENSITY_DIMENSIONS)
+    if unknown_dims:
+        raise ValueError(
+            f"intensity.dimensions 含未知维度: {'、'.join(unknown_dims)}"
+            f"（可选 {'/'.join(INTENSITY_DIMENSIONS)}）")
+    default_dim = int(level[1])
+    dimensions = {}
+    for dim in INTENSITY_DIMENSIONS:
+        if dim not in raw_dims or raw_dims[dim] is None:
+            dimensions[dim] = default_dim
+            continue
+        value = raw_dims[dim]
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or not 1 <= value <= 5:
+            raise ValueError(
+                f"intensity.dimensions.{dim} 必须是 1-5 的整数: "
+                f"{value!r}")
+        dimensions[dim] = value
+    source = data.get("source")
+    if source is None:
+        source = "manual"
+    if source not in INTENSITY_SOURCES:
+        raise ValueError(
+            f"intensity.source 非法: {source!r}"
+            f"（可选 {'/'.join(INTENSITY_SOURCES)}）")
+    updated_at = data.get("updatedAt")
+    if updated_at is None:
+        updated_at = _now_iso()
+    elif not isinstance(updated_at, str) or not updated_at.strip():
+        raise ValueError("intensity.updatedAt 必须是 ISO 时间字符串")
+    else:
+        updated_at = updated_at.strip()
+        probe = updated_at[:-1] + "+00:00" \
+            if updated_at.endswith(("Z", "z")) else updated_at
+        try:
+            datetime.fromisoformat(probe)
+        except ValueError:
+            raise ValueError(
+                f"intensity.updatedAt 不是合法 ISO 时间: {updated_at!r}")
+    known_ids = None
+    if cfg is not None:
+        if not isinstance(cfg, dict):
+            raise ValueError("cfg 必须是对象")
+        known_ids = set()
+        raw_employees = cfg.get("employees")
+        if isinstance(raw_employees, list):
+            for entry in raw_employees:
+                if isinstance(entry, dict) \
+                        and isinstance(entry.get("id"), str):
+                    known_ids.add(entry["id"].strip())
+    return {
+        "level": level,
+        "reason": reason,
+        "dimensions": dimensions,
+        "recommendedEmployees": _validate_intensity_employees(
+            data.get("recommendedEmployees"), "recommendedEmployees",
+            known_ids),
+        "actualEmployees": _validate_intensity_employees(
+            data.get("actualEmployees"), "actualEmployees", known_ids),
+        "mismatchReason": mismatch,
+        "source": source,
+        "updatedAt": updated_at,
+    }
+
+
+# estimate 关键词表：中文子串匹配，英文词界匹配（小写化后查）。
+# 风险词带权重：删除/部署/生产/密钥/支付/不可逆等强词 2 分，其余 1 分。
+_INTENSITY_KEYWORDS = {
+    "reasoning": (
+        "架构", "重构", "算法", "状态机", "并发", "分布式", "协议",
+        "迁移", "兼容性", "性能优化", "调度", "一致性",
+        "architecture", "refactor", "algorithm", "concurrency",
+        "distributed", "protocol", "migration", "state machine"),
+    "execution": (
+        "多文件", "批量", "前端", "后端", "接口", "数据库", "脚本",
+        "打包", "构建", "自动化", "联调",
+        "multiple files", "frontend", "backend", "database",
+        "script", "build", "api", "ui"),
+    "verification": (
+        "测试", "回归", "校验", "验证", "边界", "截图", "冒烟",
+        "真机", "哈希",
+        "test", "regression", "verify", "validation", "edge case"),
+    "uncertainty": (
+        "探索", "调研", "未知", "不确定", "方案对比", "尝试",
+        "竞品", "可行性",
+        "explore", "research", "unknown", "uncertain", "prototype",
+        "feasibility"),
+}
+_INTENSITY_RISK_KEYWORDS = {
+    "删除": 2, "部署": 2, "生产": 2, "密钥": 2, "支付": 2,
+    "不可逆": 2, "清空": 2,
+    "发布": 1, "安全": 1, "权限": 1, "覆盖": 1, "回滚": 1,
+    "delete": 2, "deploy": 2, "production": 2, "credential": 2,
+    "payment": 2, "drop table": 2, "rm -rf": 2,
+    "release": 1, "security": 1, "permission": 1, "rollback": 1,
+}
+_INTENSITY_FILE_RE = re.compile(
+    r"[\w\-./\\]+\.(?:py|js|ts|tsx|jsx|html|css|json|md|txt|ya?ml|"
+    r"toml|sql|sh|bat|ps1|java|go|rs|c|cpp|h)\b", re.IGNORECASE)
+_INTENSITY_ACCEPT_ITEM_RE = re.compile(
+    r"^\s*(?:[-*•]|\d+[.)、]|\(\d+\)|\[[ xX]\])\s+\S")
+
+
+def _intensity_keyword_hits(text_lower, terms):
+    """命中的关键词（按表内顺序去重，确定性）。"""
+    hits = []
+    for term in terms:
+        if term.isascii():
+            if re.search(r"\b" + re.escape(term) + r"\b", text_lower):
+                hits.append(term)
+        elif term in text_lower:
+            hits.append(term)
+    return hits
+
+
+def _clamp_dim(value):
+    return max(1, min(5, int(value)))
+
+
+def estimate_intensity(brief, acceptance):
+    """规则粗算任务强度，返回 {level, reason, dimensions,
+    source: "rule"}（不含员工建议，员工由 recommend_employees 算）。
+
+    确定性口径：文本总长、验收条目数（列表行；无列表但验收非空
+    计 1 条）、提及的不同文件名数（“多文件/multiple files”至少
+    按 3 个文件档）、五组关键词命中。五维各 1-5，合计定档：
+    ≤8 L1、≤12 L2、≤17 L3、其余 L4；另有保底：risk=5 至少 L3，
+    execution≥4 且 verification≥3 至少 L3。reason 写明命中依据，
+    分数只作分级粗算，不预测工时/额度；手动定级可覆盖。
+    """
+    brief_text = "" if brief is None else str(brief)
+    acceptance_text = "" if acceptance is None else str(acceptance)
+    text = brief_text + "\n" + acceptance_text
+    text_lower = text.lower()
+    total_chars = len(brief_text.strip()) + len(acceptance_text.strip())
+    if total_chars < 200:
+        length_points = 0
+    elif total_chars < 800:
+        length_points = 1
+    elif total_chars < 2000:
+        length_points = 2
+    elif total_chars < 5000:
+        length_points = 3
+    else:
+        length_points = 4
+    accept_items = sum(
+        1 for line in acceptance_text.splitlines()
+        if _INTENSITY_ACCEPT_ITEM_RE.match(line))
+    if accept_items == 0 and acceptance_text.strip():
+        accept_items = 1
+    if accept_items <= 1:
+        accept_points = 0
+    elif accept_items <= 3:
+        accept_points = 1
+    elif accept_items <= 6:
+        accept_points = 2
+    elif accept_items <= 10:
+        accept_points = 3
+    else:
+        accept_points = 4
+    files = {m.group(0).lower()
+             for m in _INTENSITY_FILE_RE.finditer(text)}
+    file_count = len(files)
+    if file_count == 0:
+        file_points = 0
+    elif file_count == 1:
+        file_points = 1
+    elif file_count <= 3:
+        file_points = 2
+    elif file_count <= 6:
+        file_points = 3
+    else:
+        file_points = 4
+    hits = {dim: _intensity_keyword_hits(text_lower, terms)
+            for dim, terms in _INTENSITY_KEYWORDS.items()}
+    if "多文件" in hits["execution"] \
+            or "multiple files" in hits["execution"]:
+        file_points = max(file_points, 3)
+    risk_hits = _intensity_keyword_hits(
+        text_lower, tuple(_INTENSITY_RISK_KEYWORDS))
+    risk_points = sum(_INTENSITY_RISK_KEYWORDS[t] for t in risk_hits)
+
+    dimensions = {
+        "reasoning": _clamp_dim(
+            1 + (length_points >= 2) + (length_points >= 4)
+            + (len(hits["reasoning"]) >= 1)
+            + (len(hits["reasoning"]) >= 3)
+            + (accept_points >= 3)),
+        "execution": _clamp_dim(
+            1 + min(3, file_points)
+            + (len(hits["execution"]) >= 2)
+            + (length_points >= 4 and file_points >= 2)),
+        "verification": _clamp_dim(
+            1 + min(3, accept_points)
+            + (len(hits["verification"]) >= 1)
+            + (len(hits["verification"]) >= 3)),
+        "risk": _clamp_dim(1 + min(4, risk_points)),
+        "uncertainty": _clamp_dim(
+            1 + (len(hits["uncertainty"]) >= 1)
+            + (len(hits["uncertainty"]) >= 3)
+            + (len(brief_text.strip()) < 30)
+            + (accept_items == 0)),
+    }
+    total_score = sum(dimensions.values())
+    if total_score <= 8:
+        level_num = 1
+    elif total_score <= 12:
+        level_num = 2
+    elif total_score <= 17:
+        level_num = 3
+    else:
+        level_num = 4
+    if dimensions["risk"] >= 5:
+        level_num = max(level_num, 3)
+    if dimensions["execution"] >= 4 \
+            and dimensions["verification"] >= 3:
+        level_num = max(level_num, 3)
+    level = f"L{level_num}"
+
+    labels = {"reasoning": "推理", "execution": "执行",
+              "verification": "验证", "risk": "风险",
+              "uncertainty": "不确定"}
+    hit_groups = dict(hits)
+    hit_groups["risk"] = risk_hits
+    parts = [f"规则粗算定为{level}：文本{total_chars}字、"
+             f"验收条目{accept_items}条、提及文件{file_count}个"]
+    for dim in INTENSITY_DIMENSIONS:
+        group = hit_groups.get(dim) or []
+        if group:
+            parts.append(
+                f"{labels[dim]}词命中：{'、'.join(group[:5])}")
+    parts.append(f"五维合计{total_score}/25")
+    reason = "；".join(parts) + "。分数只作分级粗算，可手动改级。"
+    return {"level": level, "reason": reason[:INTENSITY_REASON_MAX],
+            "dimensions": dimensions, "source": "rule"}
+
+
+def _intensity_role_current(cfg, role):
+    roles = cfg.get("roles") if isinstance(cfg, dict) else None
+    role_cfg = roles.get(role) if isinstance(roles, dict) else None
+    emp_id = role_cfg.get("employeeId") \
+        if isinstance(role_cfg, dict) else None
+    if isinstance(emp_id, str) and emp_id.strip():
+        return emp_id.strip()
+    return None
+
+
+def _intensity_actual_employees(cfg):
+    """actualEmployees：cfg（任务快照）roles 现任，原样记录（含
+    已停用/未知 id，事实优先），无配置记 None。"""
+    return {role: _intensity_role_current(cfg, role)
+            for role in INTENSITY_ROLES}
+
+
+def recommend_employees(cfg, level):
+    """按强度建议员工 {supervisor, executor, reviewer}，只建议
+    不切换：纯只读，不修改 cfg、不写盘。level 非法抛 ValueError。
+
+    - L1/L2：直接用当前 roles 现任（原样，含停用/非 CLI/未知
+      id——低强度不额外把关，建议与实际一致）。
+    - L3/L4：逐工位在 [现任] + 替补队列 里取首个合格者：
+      executor/reviewer 须已启用（enabled 不是 False）且 CLI 型
+      （与平台执行/审查只许 CLI 的既有约束一致）；supervisor
+      须已启用且 cli/api 型（manual 无法被平台调用）。现任合格
+      就保留现任；无人合格记 None，不拿不合格者凑数。
+    """
+    normalized = _intensity_level(level)
+    if normalized is None:
+        raise ValueError(
+            f"intensity.level 非法: {level!r}"
+            f"（可选 {'/'.join(INTENSITY_LEVELS)}）")
+    cfg = cfg if isinstance(cfg, dict) else {}
+    if normalized in ("L1", "L2"):
+        return _intensity_actual_employees(cfg)
+    roles = cfg.get("roles") if isinstance(cfg.get("roles"), dict) \
+        else {}
+
+    def qualified(role, emp_id):
+        if not isinstance(emp_id, str) or not emp_id.strip():
+            return False
+        emp = get_employee(cfg, emp_id.strip())
+        if not isinstance(emp, dict) or emp.get("enabled") is False:
+            return False
+        if role in ("executor", "reviewer"):
+            return emp.get("type") == "cli"
+        return emp.get("type") in ("cli", "api")
+
+    out = {}
+    for role in INTENSITY_ROLES:
+        role_cfg = roles.get(role)
+        fallback = role_cfg.get("fallback") \
+            if isinstance(role_cfg, dict) else None
+        candidates = [_intensity_role_current(cfg, role)]
+        if isinstance(fallback, (list, tuple)):
+            candidates.extend(fallback)
+        seen = set()
+        picked = None
+        for candidate in candidates:
+            key = candidate.strip() \
+                if isinstance(candidate, str) else candidate
+            if key in seen:
+                continue
+            seen.add(key)
+            if qualified(role, candidate):
+                picked = candidate.strip()
+                break
+        out[role] = picked
+    return out
+
+
+def _build_task_intensity(snapshot_cfg, brief, acceptance, intensity):
+    """建任务用：intensity=None 走规则粗算，传入先按快照配置校验
+    （含员工 id 存在性）；recommended 按 level 对快照配置算，
+    actual 取快照 roles，mismatchReason 未给默认 ""，updatedAt
+    取建任务时刻。在建目录前调用，校验失败不留孤儿目录。"""
+    if intensity is None:
+        base = estimate_intensity(brief, acceptance)
+        mismatch = ""
+    else:
+        validated = validate_intensity(intensity, cfg=snapshot_cfg)
+        base = {key: validated[key]
+                for key in ("level", "reason", "dimensions", "source")}
+        mismatch = validated["mismatchReason"]
+    return validate_intensity({
+        **base,
+        "recommendedEmployees": recommend_employees(
+            snapshot_cfg, base["level"]),
+        "actualEmployees": _intensity_actual_employees(snapshot_cfg),
+        "mismatchReason": mismatch,
+        "updatedAt": _now_iso(),
+    })
+
+
 def create_task(cfg, title, brief, acceptance, config_path=None,
-                overrides=None):
+                overrides=None, intensity=None):
     # 先在副本上验真覆盖（未知员工/API 型任执行审查等直接抛错，
     # 不留孤儿任务目录），全局 cfg 不被修改。
     snapshot_cfg = _apply_config_overrides(cfg, overrides)
+    # v3.4: intensity 同样在任何 mkdir 前定版（None 规则粗算，
+    # 传入校验；recommended/actual 以快照 roles 为准），校验
+    # 失败不留孤儿目录、连 tasks 根目录都不新建。
+    task_intensity = _build_task_intensity(
+        snapshot_cfg, brief, acceptance, intensity)
     root = tasks_root(cfg, config_path)
     root.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d%H%M%S")
@@ -3875,6 +4323,8 @@ def create_task(cfg, title, brief, acceptance, config_path=None,
         "reviewerEmployeeId": None, "reviewRounds": 0, "lastReviewVerdict": None,
         "attempts": [], "swaps": [], "report": "",
         "pinned": False, "archived": False,
+        # v3.4: 强度分级（旧任务无此字段，读取端兼容缺失）。
+        "intensity": task_intensity,
     }
     write_status(d, status)
     (d / "log.txt").write_text(f"[{status['createdAt']}] 任务创建: {status['title']}\n",
@@ -3888,7 +4338,19 @@ def create_task(cfg, title, brief, acceptance, config_path=None,
     emit_event(d, "planner", "task_created",
                {"title": status["title"],
                 "briefHash": status["briefHash"],
-                "acceptanceHash": status["acceptanceHash"]},
+                "acceptanceHash": status["acceptanceHash"],
+                # v3.4: intensity 摘要（全文以 status.json 为准）。
+                "intensity": {
+                    "level": task_intensity["level"],
+                    "source": task_intensity["source"],
+                    "dimensions": dict(task_intensity["dimensions"]),
+                    "recommendedEmployees": dict(
+                        task_intensity["recommendedEmployees"]),
+                    "actualEmployees": dict(
+                        task_intensity["actualEmployees"]),
+                    "mismatchReason":
+                        task_intensity["mismatchReason"],
+                }},
                task_id=task_id)
     _freeze_memory_snapshot(d, config_path, brief or "", acceptance or "")
     return status
@@ -4165,6 +4627,137 @@ def update_task_meta(cfg, task_id, config_path=None, **fields):
                 status[key] = fields[key]
 
     return update_status(d, _mutate)
+
+
+def update_task_intensity(cfg, task_id, intensity, config_path=None):
+    """v3.4 改级/补录：更新任务 status["intensity"] 并审计。
+
+    intensity 是补丁对象：可改 level/reason/dimensions（按维度
+    合并）/mismatchReason，未给的字段沿用现有值；旧任务无
+    intensity 时为补录，此时 level 必填。规则：
+    - actualEmployees 不可伪造：补丁里给的与现值（现有 intensity
+      的 actual；补录时依次取任务配置快照 roles、status 三个
+      *EmployeeId、再无证据记全 None）不一致直接抛 ValueError，
+      不写盘、不发事件。
+    - recommendedEmployees 不接受手填定版：补丁里给了只校验
+      形状与员工存在性，最终一律按新 level 对传入 cfg 重算
+      （当前配置的建议；actual 仍是任务快照事实，两者不一致时
+      靠 mismatchReason 说明）。
+    - source 一律记 manual（改级/补录是人工动作；补丁 source
+      只校验合法性），updatedAt 取本次时刻。
+    写盘走 update_status 锁内读-改-写，成功后 emit_event
+    intensity_updated 审计（旧/新 level、是否补录、全量新值）。
+    任务不存在抛 ValueError。返回规范化后的 intensity。
+    """
+    if not isinstance(intensity, dict):
+        raise ValueError("intensity 必须是对象")
+    unknown = sorted(str(k) for k in intensity
+                     if k not in INTENSITY_FIELDS)
+    if unknown:
+        raise ValueError(
+            f"intensity 含未知字段: {'、'.join(unknown)}"
+            f"（可选 {'/'.join(sorted(INTENSITY_FIELDS))}）")
+    cfg = cfg if isinstance(cfg, dict) else {}
+    # 补丁里手填的 recommended 先校验（形状+员工存在），定版重算。
+    if intensity.get("recommendedEmployees") is not None:
+        validate_intensity(
+            {"level": intensity.get("level") or "L1",
+             "recommendedEmployees":
+                 intensity["recommendedEmployees"]},
+            cfg=cfg)
+    d = task_dir(cfg, task_id, config_path)
+    if not (d / "status.json").is_file():
+        raise ValueError(f"任务不存在: {task_id}")
+    snapshot_cfg = _load_task_config_snapshot(d, cfg)
+    outcome = {}
+
+    def _mutate(status):
+        existing_raw = status.get("intensity")
+        existing = None
+        if isinstance(existing_raw, dict):
+            try:
+                existing = validate_intensity(existing_raw)
+            except ValueError:
+                existing = None  # 损坏的旧值按补录处理，不挡人工修正
+        if existing is not None:
+            actual = existing["actualEmployees"]
+            base = existing
+        else:
+            if snapshot_cfg is not None:
+                actual = _intensity_actual_employees(snapshot_cfg)
+            else:
+                actual = {
+                    "supervisor": _perf_employee_id(
+                        status.get("supervisorEmployeeId")),
+                    "executor": _perf_employee_id(
+                        status.get("executorEmployeeId")),
+                    "reviewer": _perf_employee_id(
+                        status.get("reviewerEmployeeId")),
+                }
+            base = None
+        if intensity.get("actualEmployees") is not None:
+            claimed = _validate_intensity_employees(
+                intensity["actualEmployees"], "actualEmployees", None)
+            if claimed != actual:
+                raise ValueError(
+                    "intensity.actualEmployees 是任务快照事实，"
+                    "不可修改或伪造")
+        merged = {}
+        if base is not None:
+            merged.update(base)
+        if intensity.get("level") is not None:
+            merged["level"] = intensity["level"]
+        for key in ("reason", "mismatchReason"):
+            if key in intensity:
+                merged[key] = intensity[key]
+        if "dimensions" in intensity:
+            patch_dims = intensity["dimensions"]
+            if patch_dims is not None \
+                    and not isinstance(patch_dims, dict):
+                raise ValueError("intensity.dimensions 必须是对象")
+            dims = dict((base or {}).get("dimensions") or {})
+            dims.update(patch_dims or {})
+            merged["dimensions"] = dims
+        if base is None and _intensity_level(merged.get("level")) \
+                is None:
+            raise ValueError(
+                "旧任务补录 intensity 必须给出 level（L1-L4）")
+        # source/updatedAt 补丁值只校验合法性，定版见下。
+        if intensity.get("source") is not None \
+                and intensity["source"] not in INTENSITY_SOURCES:
+            raise ValueError(
+                f"intensity.source 非法: {intensity['source']!r}"
+                f"（可选 {'/'.join(INTENSITY_SOURCES)}）")
+        if intensity.get("updatedAt") is not None:
+            validate_intensity(
+                {"level": merged.get("level") or "L1",
+                 "updatedAt": intensity["updatedAt"]})
+        new_intensity = validate_intensity({
+            "level": merged.get("level"),
+            "reason": merged.get("reason"),
+            "dimensions": merged.get("dimensions"),
+            "recommendedEmployees": recommend_employees(
+                cfg, merged.get("level")),
+            "actualEmployees": actual,
+            "mismatchReason": merged.get("mismatchReason"),
+            "source": "manual",
+            "updatedAt": _now_iso(),
+        })
+        outcome["old_level"] = base["level"] if base else None
+        outcome["backfilled"] = base is None
+        outcome["intensity"] = new_intensity
+        status["intensity"] = new_intensity
+        return status
+
+    update_status(d, _mutate)
+    new_intensity = outcome["intensity"]
+    emit_event(d, "boss", "intensity_updated", {
+        "oldLevel": outcome["old_level"],
+        "newLevel": new_intensity["level"],
+        "backfilled": outcome["backfilled"],
+        "intensity": copy.deepcopy(new_intensity),
+    }, task_id=task_id)
+    return copy.deepcopy(new_intensity)
 
 
 _DELETING = set()
@@ -8729,6 +9322,19 @@ def apply_decision(task_dir, action_id, config=None):
 #   （inConfig=False，name=id，type/enabled 为 None）。排序：calls
 #   降序，其次 participations 降序，其次 id 升序。
 # - smallSample：calls+participations < 5，率与均值仅供参考。
+# - v3.4 byLevel（顶层，L1/L2/L3/L4/ungraded 五档恒在）：按
+#   status.intensity.level 分档，缺失/损坏/非法 level 的旧任务归
+#   ungraded，不猜档。tasks/completed/failed 为该档任务数与
+#   completed/failed 状态数；successRate={num:completed,
+#   den:completed+failed, value: num/den（den=0 时 null）}，
+#   blocked/interrupted/rejected/idle 等不进分母（与监工
+#   pass/(pass+fail) 同口径）。avgDurationSec 为该档任务实测
+#   时长均值：单任务时长 = 各 attempt 时长（attempt_finished
+#   durationMs 优先、无则 endedAt-startedAt，同一 attempt 只取
+#   一份，孤儿 attempt_finished 也计）+ review_finished
+#   durationMs 之和，不含等待审批/空闲的墙钟时间；
+#   durationSamples 为有实测时长的任务数（≤tasks），无样本时
+#   avgDurationSec=null。smallSample=successRate.den<5。
 # 纯只读：不写任何文件，不修改 cfg 与现有函数行为；字段缺失/类型
 # 异常一律防御式跳过，不抛错。
 
@@ -8788,6 +9394,97 @@ def _perf_avg(total, samples):
     return total / samples if samples else None
 
 
+def _perf_level_bucket(status):
+    """任务强度档：intensity.level 合法才分档，其余一律 ungraded。"""
+    intensity = status.get("intensity") \
+        if isinstance(status, dict) else None
+    if isinstance(intensity, dict):
+        level = _intensity_level(intensity.get("level"))
+        if level is not None:
+            return level
+    return "ungraded"
+
+
+def _perf_task_duration_ms(status, events):
+    """单任务实测时长（毫秒）与是否有样本，口径见上方注释块。
+
+    与员工时长同源：attempt_finished durationMs 优先（同一
+    attempt 只取第一条可用值），无则 attempt endedAt-startedAt
+    兜底；无对应 attempt 的孤儿 attempt_finished 与
+    review_finished durationMs 一并计入。无任何可用时长返回
+    (0.0, False)，不拿 createdAt/updatedAt 墙钟凑数。
+    """
+    attempts = status.get("attempts") if isinstance(status, dict) \
+        else None
+    if not isinstance(attempts, list):
+        attempts = []
+    event_durations = {}
+    orphan_durations = []
+    review_durations = []
+    for event in events or []:
+        if not isinstance(event, dict):
+            continue
+        data = event.get("data")
+        if not isinstance(data, dict):
+            data = {}
+        duration = _perf_duration_ms(data.get("durationMs"))
+        if duration is None:
+            continue
+        if event.get("type") == "attempt_finished":
+            attempt_key = _perf_attempt_key(
+                event.get("attempt_id") or data.get("attemptId"))
+            if attempt_key is None:
+                orphan_durations.append(duration)
+            elif attempt_key not in event_durations:
+                event_durations[attempt_key] = duration
+        elif event.get("type") == "review_finished":
+            review_durations.append(duration)
+    total = 0.0
+    has_sample = False
+    for attempt in attempts:
+        if not isinstance(attempt, dict):
+            continue
+        attempt_key = _perf_attempt_key(attempt.get("id"))
+        duration = None
+        if attempt_key is not None and attempt_key in event_durations:
+            duration = event_durations.pop(attempt_key)
+        else:
+            started = _perf_parse_iso(attempt.get("startedAt"))
+            ended = _perf_parse_iso(attempt.get("endedAt"))
+            if started is not None and ended is not None:
+                diff_ms = (ended - started).total_seconds() * 1000
+                if diff_ms >= 0:
+                    duration = diff_ms
+        if duration is not None:
+            total += duration
+            has_sample = True
+    for duration in orphan_durations \
+            + list(event_durations.values()) + review_durations:
+        total += duration
+        has_sample = True
+    return total, has_sample
+
+
+def _perf_level_out(level, acc):
+    """byLevel 单档输出形状（字段名不要改）。"""
+    den = acc["completed"] + acc["failed"]
+    return {
+        "level": level,
+        "tasks": acc["tasks"],
+        "completed": acc["completed"],
+        "failed": acc["failed"],
+        "successRate": {
+            "num": acc["completed"],
+            "den": den,
+            "value": _perf_rate(acc["completed"], den),
+        },
+        "avgDurationSec": _perf_avg(
+            acc["durationTotalMs"] / 1000.0, acc["durationSamples"]),
+        "durationSamples": acc["durationSamples"],
+        "smallSample": den < 5,
+    }
+
+
 def _perf_new_employee(emp_id, name=None, emp_type=None, enabled=None,
                        in_config=False):
     """内部累加器（输出时再组装成前端形状，集合在此按任务去重）。"""
@@ -8816,7 +9513,9 @@ def _perf_new_employee(emp_id, name=None, emp_type=None, enabled=None,
 def employee_performance(cfg, config_path=None):
     """v3.3 绩效统计：扫描全部任务目录做只读聚合，口径见上方注释块。
 
-    返回 {"generatedAt", "totals", "employees", "notes"}；employees
+    返回 {"generatedAt", "totals", "employees", "byLevel",
+    "notes"}（byLevel 为 v3.4 强度分档汇总，口径见上方注释块）；
+    employees
     含 cfg 全体员工与历史员工（inConfig=False），按 calls/participations
     降序、id 升序排列。任务目录不存在或 cfg 异常时返回零数据形状，
     不抛错、不写盘。
@@ -8862,6 +9561,12 @@ def employee_performance(cfg, config_path=None):
     }
     first_parsed = None
     last_parsed = None
+    # v3.4 byLevel 累加器：五档恒在，旧任务归 ungraded。
+    by_level = {
+        level: {"tasks": 0, "completed": 0, "failed": 0,
+                "durationTotalMs": 0.0, "durationSamples": 0}
+        for level in INTENSITY_LEVELS + ("ungraded",)
+    }
 
     try:
         root = tasks_root(cfg, config_path)
@@ -8939,6 +9644,18 @@ def employee_performance(cfg, config_path=None):
         else:
             totals["missingEvents"] += 1
             events = []
+
+        # v3.4 byLevel：强度分档计数 + 单任务实测时长（口径见
+        # 注释块；损坏 status 已在上面跳过，不进任何一档）。
+        level_acc = by_level[_perf_level_bucket(status)]
+        level_acc["tasks"] += 1
+        if task_status in ("completed", "failed"):
+            level_acc[task_status] += 1
+        task_duration_ms, has_duration = _perf_task_duration_ms(
+            status, events)
+        if has_duration:
+            level_acc["durationTotalMs"] += task_duration_ms
+            level_acc["durationSamples"] += 1
 
         participants = set()
         executor_ids = set()
@@ -9229,6 +9946,11 @@ def employee_performance(cfg, config_path=None):
         "generatedAt": _now_iso(),
         "totals": totals,
         "employees": out_employees,
+        # v3.4: 按任务强度分档汇总（五档恒在，旧任务 ungraded）。
+        "byLevel": [
+            _perf_level_out(level, by_level[level])
+            for level in INTENSITY_LEVELS + ("ungraded",)
+        ],
         "notes": [
             "额度只报直接调用次数（监工 attempts + Reviewer "
             "review_started），不估算 token/额度消耗；executor 由监工"
@@ -9247,5 +9969,11 @@ def employee_performance(cfg, config_path=None):
             "已跳过并计入 corruptSkipped。",
             "smallSample 表示 calls+participations<5，相关率与平均"
             "时长样本太小，仅供参考。",
+            "byLevel 按 status.intensity.level 分 L1-L4，缺失/损坏"
+            "的旧任务归 ungraded 不猜档；successRate 分母为 "
+            "completed+failed（blocked 等不进分母），den<5 时 "
+            "smallSample 为 true。avgDurationSec 为有实测时长任务"
+            "的均值（attempt+review 实测时长之和，不含等待空闲），"
+            "durationSamples 为其样本任务数，无样本时为 null。",
         ],
     }

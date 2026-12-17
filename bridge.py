@@ -1,4 +1,4 @@
-"""v3.0.1 网页前端桥接层（pywebview js_api）。
+"""v3.4 网页前端桥接层（pywebview js_api）。
 
 纪律：
 - 只映射 engine 现有函数，不写第二套业务逻辑；状态判断/验真都在 engine。
@@ -10,6 +10,11 @@
   落盘失败不静默：明确报错且不自动续跑，等人工确认。
 - create_task 的员工/权限选择是任务级快照（overrides 传 engine），
   不改全局 cfg、不落盘；全局角色只在设置里改。
+- v3.4 任务强度分级只透传：create_task 把 adv.intensity 原样传
+  engine（无则 None 走规则粗算），update_intensity 映射
+  engine.update_task_intensity，get_task 把 status.intensity 原样
+  带出；分级校验/粗算/推荐员工全在 engine，桥接层不重算，
+  校验失败显式返回 ok False，不假装成功。
 - 配置保存事务化（v3.0.1）：改 cfg 的路径一律先在候选副本上校验/变更，
   写盘成功才替换内存 self.cfg；写盘失败保留旧内存配置并明确报错，
   不出现内存新、磁盘旧的不一致。
@@ -37,7 +42,7 @@ try:
 except Exception:  # noqa: BLE001
     onboarding = None
 
-VERSION = "v3.3.1"
+VERSION = "v3.4"
 QUOTA_TTL = 60  # 秒；过期才后台刷新，状态栏先显旧值
 
 _GLYPH = {"spinner": "◐", "question": "?", "check": "✓", "dot": "●"}
@@ -619,6 +624,9 @@ class Bridge:
                         e.get("type") or "",
                         self._event_detail(e)] for e in events[-200:]],
             "log": task["log"][-20000:],
+            # v3.4 强度分级：status 里的原样带出（深拷贝防外部改动
+            # 串到状态对象），旧任务无此字段给 None，前端显「未分级」
+            "intensity": copy.deepcopy(s.get("intensity")),
             "memorySnapshot": self._memory_snapshot_view(d),
         }
 
@@ -792,6 +800,8 @@ class Bridge:
 
         员工选择/权限闸门随任务走，engine.create_task 负责验真并快照；
         全局角色与 approvalGate 前后不变、不落盘。
+        v3.4：adv.intensity 原样透传 engine（无则 None 走规则粗算），
+        分级校验在 engine，非法显式 ok False、任务不创建。
         """
         text = (text or "").strip()
         if not text:
@@ -808,32 +818,71 @@ class Bridge:
         perm = adv.get("permission")
         if perm is not None and perm != "":
             overrides["approvalGate"] = perm in ("高风险先问我", "manual", True)
+        intensity = adv.get("intensity")
         cfg = self._cfg_snapshot()
         acceptance = ("1. 目标已完成，产物真实存在且可打开\n"
                       "2. 不改动目标范围之外的文件\n"
                       "3. 汇报产物路径与验证结果")
-        try:
-            status = engine.create_task(cfg, text[:24], text, acceptance,
-                                        self._config_path,
-                                        overrides=overrides or None)
-        except TypeError as exc:
-            if "overrides" not in str(exc) or "unexpected" not in str(exc):
-                return {"ok": False, "error": str(exc)}
-            # 旧 engine 还没有 overrides（并行实现未落地）：降级按全局配置建，
-            # 并把「本次选择没生效」明说，不假装快照成功
+        kwargs = {"overrides": overrides or None, "intensity": intensity}
+        warnings = []
+        status = None
+        # 旧 engine 尚无 overrides/intensity 参数（并行实现未落地）时
+        # 逐个摘掉不支持的参数重试，并把没生效的选择明说；但用户
+        # 显式给了 intensity 而引擎不支持时绝不静默丢弃——直接报错、
+        # 不建任务。engine 内部其它 TypeError/校验错误原样报失败。
+        for _ in range(3):
             try:
                 status = engine.create_task(cfg, text[:24], text, acceptance,
-                                            self._config_path)
-            except Exception as exc2:
-                return {"ok": False, "error": str(exc2)}
-            run = self.run_task(status["id"])
-            return {"ok": True, "task_id": status["id"], "run": run,
-                    "warning": "当前引擎不支持任务级员工/权限快照，"
-                               "本单按全局配置运行"}
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+                                            self._config_path, **kwargs)
+                break
+            except TypeError as exc:
+                msg = str(exc)
+                if "unexpected" not in msg:
+                    return {"ok": False, "error": msg}
+                if "'intensity'" in msg and "intensity" in kwargs:
+                    if intensity is not None:
+                        return {"ok": False,
+                                "error": "当前引擎不支持任务强度分级，"
+                                         "手动分级没有生效，任务未创建"}
+                    del kwargs["intensity"]
+                    warnings.append("当前引擎不支持强度分级粗算，"
+                                    "本单未分级")
+                    continue
+                if "'overrides'" in msg and "overrides" in kwargs:
+                    del kwargs["overrides"]
+                    if overrides:
+                        warnings.append("当前引擎不支持任务级员工/权限"
+                                        "快照，本单按全局配置运行")
+                    continue
+                return {"ok": False, "error": msg}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        if status is None:
+            return {"ok": False, "error": "建任务失败：引擎参数不兼容"}
         run = self.run_task(status["id"])
-        return {"ok": True, "task_id": status["id"], "run": run}
+        result = {"ok": True, "task_id": status["id"], "run": run}
+        if warnings:
+            result["warning"] = "；".join(warnings)
+        return result
+
+    def update_intensity(self, task_id, intensity):
+        """改任务强度分级：映射 engine.update_task_intensity。
+
+        成功返回规范化 intensity 并推 task_done 刷新事件（前端据此
+        重拉详情）；引擎缺失/校验非法（ValueError 等）显式 ok False，
+        不改状态、不假装成功。
+        """
+        fn = getattr(engine, "update_task_intensity", None)
+        if fn is None:
+            return {"ok": False,
+                    "error": "当前引擎不支持修改任务强度分级，分级未改动"}
+        cfg = self._cfg_snapshot()
+        try:
+            result = fn(cfg, task_id, intensity, self._config_path)
+        except Exception as exc:  # noqa: BLE001 - 校验错误原样报前端
+            return {"ok": False, "error": str(exc)}
+        self._push({"type": "task_done", "task_id": task_id})
+        return {"ok": True, "intensity": result}
 
     def run_task(self, task_id):
         with self._lock:
@@ -1151,7 +1200,8 @@ class Bridge:
     # ---------- v3.3 绩效统计（只映射 engine，不算第二套口径） ----------
     def employee_performance(self):
         """历史任务绩效总览：engine.employee_performance 的结果原样
-        扁平返回（与 team_memory/employee_states 的 ok 包裹风格一致）。
+        扁平返回（与 team_memory/employee_states 的 ok 包裹风格一致），
+        v3.4 新增的 byLevel 按强度分档也随之原样带出，桥接层不重算。
         只报调用次数，不估算 token；引擎缺失/读取失败如实报错。"""
         try:
             result = engine.employee_performance(

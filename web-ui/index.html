@@ -84,6 +84,9 @@ body.dragging .splitter::after{left:2px;width:3px;border-radius:2px;background:v
 .adv{display:none;margin-top:10px;background:var(--card);border:1px solid var(--line2);border-radius:var(--r-outer);padding:14px 16px;box-shadow:var(--shadow);font-size:12.5px;color:var(--sub)}
 .adv.open{display:block;animation:fade .2s}
 .adv .row{display:flex;gap:14px 18px;flex-wrap:wrap;align-items:center}.adv label{display:flex;align-items:center;gap:8px}
+.adv input[type=text]{background:var(--card2);border:1px solid var(--line);border-radius:var(--r-pill);color:var(--text);padding:6px 12px;font-size:12.5px;font-family:inherit;outline:none;min-width:0;width:190px}
+.adv input[type=text]::placeholder{color:var(--muted)}
+.adv input[type=text]:focus-visible{border-color:var(--accent);box-shadow:0 0 0 4px var(--accent-bg)}
 /* 自定义下拉：不用原生 select，避免系统方角菜单与圆角界面割裂 */
 .dd{position:relative;display:inline-block}
 .dd-btn{display:inline-flex;align-items:center;gap:8px;background:var(--card2);color:var(--text);border:1px solid var(--line);border-radius:var(--r-pill);padding:6px 12px 6px 14px;font-size:12.5px;font-family:inherit;cursor:pointer;transition:.18s;white-space:nowrap}
@@ -114,6 +117,20 @@ body.dragging .splitter::after{left:2px;width:3px;border-radius:2px;background:v
 .node.bad{color:var(--red-text);font-weight:600}.node.bad .c{background:var(--red);color:var(--on-fill)}
 .line{flex:1;height:2px;background:var(--line);margin:0 14px;border-radius:2px;min-width:16px}.line.done{background:var(--green)}
 .track .meta{margin-left:18px;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+/* v3.4 任务强度分级块：轨道下方独立区，各视图可见；flex:none 不塌缩，
+   不进对话滚动流，刷新重渲染不扰滚动位置 */
+.intensity{margin:12px 40px 0;background:var(--card);border:1px solid var(--line2);border-radius:18px;padding:12px 18px;box-shadow:var(--shadow);flex:none;min-width:0}
+.int-head{display:flex;gap:8px;flex-wrap:wrap;align-items:center;min-width:0}
+.int-head b{font-size:13.5px}
+.int-head .pill{margin-left:0}
+.int-reason{font-size:12.5px;color:var(--sub);overflow-wrap:anywhere;min-width:0}
+.int-meta{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.int-row{display:flex;gap:6px 14px;flex-wrap:wrap;align-items:center;margin-top:8px;font-size:12.5px;color:var(--sub);min-width:0}
+.int-dim{background:var(--card2);border:1px solid var(--line2);border-radius:var(--r-pill);padding:2px 10px;white-space:nowrap}
+.int-dim b{color:var(--text)}
+.int-emp{overflow-wrap:anywhere;min-width:0}
+.int-mismatch{background:var(--amber-soft);border:1px solid var(--amber-line);color:var(--amber-text);border-radius:var(--r-ctl);padding:1px 8px;font-weight:600;overflow-wrap:anywhere}
+.int-warn{font-size:12.5px;color:var(--amber-text);line-height:1.6;overflow-wrap:anywhere}
 /* 对话流 */
 .flow{flex:1;overflow-y:auto;overflow-x:hidden;padding:20px 40px;display:flex;flex-direction:column;gap:16px;min-height:0}
 .msg{display:flex;gap:12px;max-width:88%;min-width:0;animation:fade .25s}
@@ -270,6 +287,8 @@ body.panel-dragging *{user-select:none!important;-webkit-user-select:none!import
 .perf-notes{margin:6px 0 0 18px;font-size:12.5px;color:var(--set-sub);line-height:1.65}
 .perf-notes li{overflow-wrap:anywhere}
 .perf-warn{font-size:12.5px;color:var(--amber-text);margin-top:8px;line-height:1.6;overflow-wrap:anywhere}
+.perf-scroll{overflow-x:auto;min-width:0}
+.perf-scroll .perf-table{min-width:560px}
 
 /* v3.1 员工管理：卡片操作/表单/岗位替补/准入五层（只用现有 token） */
 .sec-head{display:flex;align-items:center;gap:10px;margin:22px 0 10px}
@@ -316,7 +335,7 @@ body.settings-mode .panel{position:fixed;inset:0;background:var(--set-main);back
 body.settings-mode .panel .box.wide{width:100vw;height:100vh;max-height:none;border:none;border-radius:0;box-shadow:none;animation:none}
 body.settings-mode .set-head{cursor:default}
 @media(max-width:700px){.set-nav{width:150px}.set-main{padding:16px}}
-@media(max-width:900px){.side,.splitter{display:none}.ask,.flow,.say,.stations,.devlog{padding-left:20px;padding-right:20px}.track,.viewbar{margin-left:20px;margin-right:20px}}
+@media(max-width:900px){.side,.splitter{display:none}.ask,.flow,.say,.stations,.devlog{padding-left:20px;padding-right:20px}.track,.viewbar,.intensity{margin-left:20px;margin-right:20px}}
 /* 键盘焦点框：outline:none 的四处中 splitter/input 已有替代（::after 高亮 / :focus-within），
    panel/dlg 输入框补环；其余按钮/可聚焦元素统一 accent-text 描边 */
 button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent-text);outline-offset:2px}
@@ -329,7 +348,7 @@ button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent-tex
 </style></head><body>
 <div class="titlebar">
  <span class="dot" style="background:#FF5F57"></span><span class="dot" style="background:#FEBC2E"></span><span class="dot" style="background:#28C840"></span>
- <b>AgentLoopPlatform</b><span class="ver">v3.3.1</span>
+ <b>AgentLoopPlatform</b><span class="ver">v3.4</span>
  <span class="sp"></span>
  <button class="tbtn" data-action="open-panel" data-kind="employees">员工</button>
  <button class="tbtn" data-action="open-panel" data-kind="quota">额度</button>
@@ -353,6 +372,8 @@ button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent-tex
     <label>执行 <span class="dd" data-name="executor" data-options="WorkBuddy"></span></label>
     <label>审查 <span class="dd" data-name="reviewer" data-options="Antigravity|待替换"></span></label>
     <label>权限 <span class="dd" data-name="permission" data-options="高风险先问我|自动|全部放行"></span></label>
+    <label>强度 <span class="dd" data-name="intensityLevel" data-options="自动粗算|L1|L2|L3|L4"></span></label>
+    <label>分级理由 <input type="text" id="advIntensityReason" placeholder="可选（手动等级时生效）"></label>
     <label><input type="checkbox"> 附带 MCP 工具</label>
    </div></div>
    <div class="suggest" id="suggest"></div>
@@ -363,6 +384,7 @@ button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent-tex
    <button class="tab" data-v="devlog" data-action="set-view">开发者日志</button>
   </div>
   <div class="track" id="track"></div>
+  <div class="intensity" id="intensity" style="display:none"></div>
   <div class="flow" id="flow"></div>
   <div class="stations" id="stations"></div>
   <div class="devlog" id="devlog"></div>
@@ -388,7 +410,14 @@ button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent-tex
    前端不暴露内部状态名（status 仅作逻辑判断）。
    ============================================================ */
 const MOCK_STATE = {
-  version: "v3.3.1",
+  version: "v3.4",
+  employees: [
+    {id:"manual", name:"外部规划", type:"manual", enabled:true},
+    {id:"agy", name:"Antigravity", type:"cli", enabled:true},
+    {id:"codebuddy", name:"WorkBuddy", type:"cli", enabled:true},
+    {id:"backup-cli", name:"备用 CLI", type:"cli", enabled:true}
+  ],
+  roles: {planner:"manual", supervisor:"agy", executor:"codebuddy", reviewer:"agy"},
   attention: { total: 6, need: 2 },
   quota: {
     supervisor: { label: "监工额度", pct: 4, reset: "周四 00:11 恢复" },
@@ -423,6 +452,11 @@ const MOCK_STATE = {
 const ST = (state,emp,desc)=>({state,emp,desc});
 const MOCK_TASKS = {
  t1:{ id:"t1", name:"实验报告转 PDF", status:"blocked", elapsed:"已运行 12 分钟", round:"第 1 轮",
+   intensity:{ level:"L2", reason:"批量文件转换，步骤明确、产物可逐份校验",
+     dimensions:{reasoning:2, execution:3, verification:2, risk:2, uncertainty:2},
+     recommendedEmployees:{supervisor:"agy", executor:"codebuddy", reviewer:"agy"},
+     actualEmployees:{supervisor:"agy", executor:"codebuddy", reviewer:"agy"},
+     mismatchReason:"", source:"rule", updatedAt:"2026-12-17T20:31:02+08:00" },
    stations:{ planner:ST("done","Muse","已定目标与验收标准"), supervisor:ST("wait","Antigravity","额度耗尽，暂停派活"),
               executor:ST("todo","WorkBuddy","已完成 5/7，等监工继续"), reviewer:ST("todo","Antigravity","未开始") },
    messages:[
@@ -438,6 +472,11 @@ const MOCK_TASKS = {
               {id:"terminate",label:"终止任务",danger:true}] },
    events:[["20:31:02","task_created","老板派活"],["20:31:05","approval_passed","风险扫描：低风险"],["20:32:10","attempt_started","attempt a1"],["20:32:44","executor_dispatched","seq 1"],["20:39:18","executor_reported","claimed 5 个产物，已验证 5 个"],["20:41:03","task_blocked","quota_exhausted"],["20:41:03","audit_written","aud_9f2c…"]] },
  t2:{ id:"t2", name:"清理下载文件夹", status:"waiting_approval", elapsed:"等待批准", round:"未开始",
+   intensity:{ level:"L4", reason:"批量删除不可逆，删错无法恢复，必须先列清单再批准",
+     dimensions:{reasoning:3, execution:2, verification:4, risk:5, uncertainty:3},
+     recommendedEmployees:{supervisor:"agy", executor:"codebuddy", reviewer:"agy"},
+     actualEmployees:{supervisor:"agy", executor:"codebuddy", reviewer:"agy"},
+     mismatchReason:"", source:"manual", updatedAt:"2026-12-17T21:02:11+08:00" },
    stations:{ planner:ST("done","Muse","已定目标与验收标准"), supervisor:ST("wait","Antigravity","等你批准后开工"),
               executor:ST("todo","WorkBuddy","未开始"), reviewer:ST("todo","Antigravity","未开始") },
    messages:[
@@ -449,6 +488,12 @@ const MOCK_TASKS = {
      actions:[{id:"approve",label:"批准开工",rec:true},{id:"reject",label:"拒绝",danger:true}] },
    events:[["21:02:11","task_created","老板派活"],["21:02:12","approval_requested","命中风险：批量删除"]] },
  t3:{ id:"t3", name:"蓝桥杯题解整理", status:"running", elapsed:"已运行 3 分 12 秒", round:"第 2 轮",
+   intensity:{ level:"L3", reason:"12 道题要分类归纳思路与易错点，质量判断占比高",
+     dimensions:{reasoning:4, execution:3, verification:4, risk:1, uncertainty:3},
+     recommendedEmployees:{supervisor:"agy", executor:"codebuddy", reviewer:"backup-cli"},
+     actualEmployees:{supervisor:"agy", executor:"codebuddy", reviewer:"agy"},
+     mismatchReason:"推荐审查用备用 CLI 保证与监工独立，但备用 CLI 未登录，暂由监工兼任审查",
+     source:"rule", updatedAt:"2026-12-17T21:20:01+08:00" },
    stations:{ planner:ST("done","Muse","已定目标与验收标准"), supervisor:ST("done","Antigravity","已拆活并派给执行"),
               executor:ST("now","WorkBuddy","正在整理第 2 轮题解"), reviewer:ST("todo","Antigravity","等执行交付") },
    messages:[
@@ -460,6 +505,11 @@ const MOCK_TASKS = {
    decision:null,
    events:[["21:20:01","task_created","老板派活"],["21:20:20","attempt_started","attempt a1"],["21:22:41","review_finished","NEEDS_REVISION：2 题易错点简略"],["21:22:45","attempt_started","attempt a2（返工）"]] },
  t4:{ id:"t4", name:"小组讲评打包", status:"completed", elapsed:"用时 18 分钟", round:"第 1 轮通过",
+   intensity:{ level:"L1", reason:"照章节表逐份转换打包，流程固定",
+     dimensions:{reasoning:1, execution:2, verification:2, risk:1, uncertainty:1},
+     recommendedEmployees:{supervisor:"agy", executor:"codebuddy", reviewer:"agy"},
+     actualEmployees:{supervisor:"agy", executor:"codebuddy", reviewer:"agy"},
+     mismatchReason:"", source:"manual", updatedAt:"2026-12-16T21:22:03+08:00" },
    stations:{ planner:ST("done","Muse","已定目标与验收标准"), supervisor:ST("done","Antigravity","拆活、派活、汇总完成"),
               executor:ST("done","WorkBuddy","16 份文件已转 PDF 并打包"), reviewer:ST("done","Antigravity","审查通过") },
    messages:[
@@ -472,6 +522,7 @@ const MOCK_TASKS = {
    decision:null,
    events:[["21:22:03","task_created","老板派活"],["21:23:10","attempt_started","attempt a1"],["21:38:52","executor_reported","claimed 1 个产物，已验证 1 个"],["21:40:07","review_finished","PASS"],["21:40:08","run_completed","任务完成"],["21:40:08","audit_written","aud_41bd…"]] },
  t5:{ id:"t5", name:"四级听力材料", status:"completed", elapsed:"用时 9 分钟", round:"第 1 轮通过",
+   intensity:null,
    stations:{ planner:ST("done","Muse","已定目标与验收标准"), supervisor:ST("done","Antigravity","拆活、派活、汇总完成"),
               executor:ST("done","WorkBuddy","材料已整理"), reviewer:ST("done","Antigravity","审查通过") },
    messages:[
@@ -548,7 +599,36 @@ const mockApi = {
     return { ok:true, detail:"已确认成功" };
   },
   async add_inbox_message(taskId, text){ return { ok:true }; },
-  async create_task(text){ return { ok:true, task_id:"t_new" }; },
+  async create_task(text, adv){
+    const it = adv && adv.intensity;
+    if(it && !["L1","L2","L3","L4"].includes(it.level))
+      return { ok:false, error:`强度等级非法: ${it.level}（只许 L1–L4，或选自动粗算）` };
+    return { ok:true, task_id:"t_new" };
+  },
+  async update_intensity(taskId, intensity){
+    const t = MOCK_TASKS[taskId];
+    if(!t) return { ok:false, error:`未知任务: ${taskId}` };
+    if(!intensity || !["L1","L2","L3","L4"].includes(intensity.level))
+      return { ok:false, error:"强度等级非法（只许 L1–L4）" };
+    const dims = intensity.dimensions || {};
+    for(const k of ["reasoning","execution","verification","risk","uncertainty"]){
+      const v = dims[k];
+      if(!Number.isInteger(v) || v < 1 || v > 5)
+        return { ok:false, error:`维度 ${k} 必须是 1–5 的整数` };
+    }
+    const prev = t.intensity || {};
+    const roles = {supervisor:MOCK_CFG.roles.supervisor.employeeId,
+      executor:MOCK_CFG.roles.executor.employeeId,
+      reviewer:MOCK_CFG.roles.reviewer.employeeId};
+    t.intensity = {
+      level:intensity.level, reason:intensity.reason || "",
+      dimensions:structuredClone(dims),
+      recommendedEmployees:structuredClone(prev.recommendedEmployees || roles),
+      actualEmployees:structuredClone(prev.actualEmployees || roles),
+      mismatchReason:intensity.mismatchReason || "",
+      source:"manual", updatedAt:new Date().toISOString() };
+    return { ok:true, intensity:structuredClone(t.intensity) };
+  },
   async load_config(){ return structuredClone(MOCK_CFG); },
   async save_config(patch){
     if(patch && patch.settings) Object.assign(MOCK_CFG.settings, patch.settings);
@@ -719,6 +799,22 @@ const mockApi = {
        byRisk:{low:{tasks:2, completed:1, attempts:3},
                high:{tasks:0, completed:0, attempts:0},
                unknown:{tasks:0, completed:0, attempts:0}}}],
+    byLevel:[
+      {level:"L1", tasks:5, completed:4, failed:0,
+       successRate:{num:4, den:4, value:1}, avgDurationSec:420,
+       durationSamples:4, smallSample:false},
+      {level:"L2", tasks:6, completed:4, failed:1,
+       successRate:{num:4, den:5, value:4/5}, avgDurationSec:780,
+       durationSamples:5, smallSample:false},
+      {level:"L3", tasks:4, completed:2, failed:1,
+       successRate:{num:2, den:3, value:2/3}, avgDurationSec:1500,
+       durationSamples:3, smallSample:true},
+      {level:"L4", tasks:1, completed:0, failed:0,
+       successRate:{num:0, den:0, value:null}, avgDurationSec:null,
+       durationSamples:0, smallSample:true},
+      {level:"ungraded", tasks:2, completed:1, failed:0,
+       successRate:{num:1, den:1, value:1}, avgDurationSec:600,
+       durationSamples:1, smallSample:true}],
     notes:["调用次数只统计监工与审查的直接调用，执行参与单独列出。",
       "额度只报调用次数，不估算 token 用量。",
       "平均耗时只统计有完整起止时间记录的调用，样本量随指标一起显示。"]}; },
@@ -833,6 +929,59 @@ function renderTrack(task){
   h += `<span class="meta">${esc(task.name)} · ${esc(task.round)} · ${esc(task.elapsed)}</span>`;
   $("track").innerHTML = h;
 }
+/* v3.4 强度分级块：只渲染 get_task 带出的 intensity，不前端重算；
+   推荐与实际不一致的工位高亮，mismatchReason 原样展示 */
+const INT_DIMS = [["reasoning","推理"],["execution","执行"],
+  ["verification","验证"],["risk","风险"],["uncertainty","不确定性"]];
+const INT_ROLES = [["supervisor","监工"],["executor","执行"],["reviewer","审查"]];
+const INT_PILL = {L1:"green", L2:"blue", L3:"amber", L4:"red"};
+function intEmpLabel(v){
+  if(v === null || v === undefined || v === "") return "—";
+  const id = typeof v === "object" ? (v.id || v.name || "") : String(v);
+  const emp = ((lastState && lastState.employees) || []).find(e=>e.id === id);
+  return emp ? emp.name : id;
+}
+function renderIntensity(task){
+  const el = $("intensity");
+  if(!task){ el.style.display = "none"; el.innerHTML = ""; return; }
+  el.style.display = "";
+  const editBtn = `<button class="mini" data-action="edit-intensity" style="margin-left:auto">改分级</button>`;
+  const it = task.intensity;
+  if(!it || typeof it !== "object"){
+    el.innerHTML = `<div class="int-head"><b>任务强度</b>
+      <span class="pill grey">未分级</span>
+      <span class="int-meta">旧任务或引擎尚未粗算，可手动定级</span>${editBtn}</div>`;
+    return;
+  }
+  const dims = it.dimensions || {};
+  const rec = it.recommendedEmployees || {}, act = it.actualEmployees || {};
+  const source = it.source === "manual" ? "手动"
+    : it.source === "rule" ? "规则粗算" : (it.source || "来源未知");
+  const empRows = INT_ROLES.map(([role,label])=>{
+    const r = intEmpLabel(rec[role]), a = intEmpLabel(act[role]);
+    const diff = r !== "—" && a !== "—" && r !== a;
+    return `<span class="int-emp">${label} 推荐 ${esc(r)} · 实际 ${
+      diff ? `<span class="int-mismatch">${esc(a)}</span>` : esc(a)}</span>`;
+  }).join("");
+  const anyDiff = INT_ROLES.some(([role])=>{
+    const r = intEmpLabel(rec[role]), a = intEmpLabel(act[role]);
+    return r !== "—" && a !== "—" && r !== a;
+  });
+  el.innerHTML = `<div class="int-head"><b>任务强度</b>
+      <span class="pill ${INT_PILL[it.level] || "grey"}">${esc(it.level || "未分级")}</span>
+      <span class="pill ${it.source === "manual" ? "blue" : "grey"}">${esc(source)}</span>
+      ${it.reason ? `<span class="int-reason">${esc(it.reason)}</span>` : ""}
+      ${editBtn}</div>
+    <div class="int-row">${INT_DIMS.map(([k,label])=>
+      `<span class="int-dim">${label} <b>${esc(dims[k] ?? "—")}</b>/5</span>`).join("")}
+      ${it.updatedAt ? `<span class="int-meta">更新于 ${esc(String(it.updatedAt).slice(0,16).replace("T"," "))}</span>` : ""}
+    </div>
+    <div class="int-row">${empRows}</div>
+    ${anyDiff || it.mismatchReason
+      ? `<div class="int-row"><span class="int-warn">推荐与实际不一致${
+          it.mismatchReason ? "：" + esc(it.mismatchReason) : "（未填不一致原因）"}</span></div>`
+      : ""}`;
+}
 const AV = { me:["我","#1D1D1F"], supervisor:["监","#7D5BA6"], executor:["执","#1E7A34"], reviewer:["审","#0071E3"] };
 function renderFlow(task){
   let h = "";
@@ -925,13 +1074,14 @@ async function refresh(){
   renderSide(state); renderStatus(state);
   if(!curTask){
     $("track").innerHTML = '<span class="meta">还没有任务，在上面派第一单吧</span>';
+    renderIntensity(null);
     $("flow").innerHTML = ""; $("stations").innerHTML = ""; $("devlog").innerHTML = "";
     return;
   }
   const task = await api.get_task(curTask);
   if(task && task.ok === false){ toast(task.error || "任务读取失败", true); return; }
   lastTask = task;
-  renderTrack(task); renderFlow(task); renderStations(task); renderDevlog(task);
+  renderTrack(task); renderIntensity(task); renderFlow(task); renderStations(task); renderDevlog(task);
 }
 function selectTask(id){ curTask = id; refresh(); }
 function jumpNeed(){
@@ -988,6 +1138,7 @@ function onActionClick(ev){
   else if(a === "open-env-migration") openPanel("employees");
   else if(a === "open-file") openFile(el);
   else if(a === "decide") decide(el, el.dataset.decisionId, el.dataset.label);
+  else if(a === "edit-intensity") openIntensityForm();
   else if(a === "task-action") taskAction(el.dataset.kind, el.dataset.taskId);
   else if(a === "suggest"){
     $("askInput").value = el.dataset.text || "";
@@ -1168,14 +1319,91 @@ async function sendSay(){
   refresh();
   toast("留言已送达，监工下一轮会看到");
 }
+/* v3.4 改分级：弹窗编辑 level/reason/五维/mismatchReason，
+   保存调桥接 update_intensity；失败留在弹窗显式报错，不关窗假装成功 */
+let intensityCtx = null;
+function openIntensityForm(){
+  if(!curTask || !lastTask){ toast("先选一个任务", true); return; }
+  const it = (lastTask.intensity && typeof lastTask.intensity === "object")
+    ? lastTask.intensity : {};
+  const dims = it.dimensions || {};
+  intensityCtx = {taskId: curTask};
+  const box = $("dlgBox");
+  box.classList.remove("wide-form");
+  $("dlg").classList.add("open");
+  box.innerHTML = `<h2>改任务强度分级</h2>
+    <div class="sub2">保存后记为手动分级；推荐员工由引擎按新等级重算，实际员工不变。</div>
+    <div id="intMsg"></div>
+    <div class="form-grid">
+      <div class="field"><label>强度等级</label><span class="dd" id="int-level"></span>
+        <div class="hint">L1 简单固定流程 · L4 高风险/强不确定</div></div>
+      ${fieldHtml("int-reason","分级理由",it.reason || "",{ph:"可选，为什么定这个等级"})}
+      ${INT_DIMS.map(([k,label])=>fieldHtml("int-dim-" + k, label + "（1–5）",
+        dims[k] ?? 3, {number:true, min:1})).join("")}
+      ${fieldHtml("int-mismatch","不一致原因 mismatchReason",it.mismatchReason || "",
+        {full:true, ph:"实际员工与推荐不一致时说明原因，可留空"})}
+    </div>
+    <div class="acts">
+      <button class="chip" id="int-cancel">取消</button>
+      <button class="go" id="int-save">保存分级</button>
+    </div>`;
+  initDropdown($("int-level"),
+    ["L1","L2","L3","L4"].map(v=>({v, label:v})),
+    ["L1","L2","L3","L4"].includes(it.level) ? it.level : "L2");
+  $("int-cancel").addEventListener("click", dlgCancel);
+  $("int-save").addEventListener("click", saveIntensityForm);
+  const reasonInp = $("int-reason");
+  if(reasonInp) reasonInp.focus();
+}
+async function saveIntensityForm(){
+  if(!intensityCtx) return;
+  const msg = $("intMsg"), btn = $("int-save");
+  const dimensions = {};
+  for(const [k,label] of INT_DIMS){
+    const raw = ($("int-dim-" + k).value || "").trim();
+    const v = Number(raw);
+    if(!Number.isInteger(v) || v < 1 || v > 5){
+      msg.innerHTML = `<div class="err-box">${esc(label)}必须是 1–5 的整数，当前填的是「${esc(raw || "空")}」，分级未保存。</div>`;
+      $("int-dim-" + k).focus();
+      return;
+    }
+    dimensions[k] = v;
+  }
+  const payload = {
+    level: $("int-level").dataset.value,
+    reason: ($("int-reason").value || "").trim(),
+    dimensions,
+    mismatchReason: ($("int-mismatch").value || "").trim(),
+  };
+  btn.disabled = true; btn.textContent = "保存中…";
+  let r;
+  try{
+    if(IS_REAL() && typeof window.pywebview.api.update_intensity !== "function")
+      throw new Error("当前版本桥接不支持修改分级");
+    r = await api.update_intensity(intensityCtx.taskId, payload);
+  }catch(err){ r = {ok:false, error:String((err && err.message) || err)}; }
+  btn.disabled = false; btn.textContent = "保存分级";
+  if(!r || !r.ok){
+    msg.innerHTML = `<div class="err-box"><b>保存失败，分级未改动：</b>${esc((r && r.error) || "未知错误")}</div>`;
+    toast("分级保存失败，没假装成功", true);
+    return;
+  }
+  intensityCtx = null;
+  $("dlg").classList.remove("open");
+  toast("分级已更新");
+  refresh();
+}
 async function quickCreate(){
   const inp = $("askInput"), text = inp.value.trim();
   if(!text){ toast("先一句话说清目标", true); inp.focus(); return; }
-  const r = await api.create_task(text, IS_REAL() ? advConfig() : undefined);
+  const r = await api.create_task(text, advConfig());
   if(r && !r.ok){ toast(r.error || "派活失败", true); return; }
   inp.value = "";
+  const reasonInp = $("advIntensityReason");
+  if(reasonInp) reasonInp.value = "";
   if(IS_REAL() && r.task_id) curTask = r.task_id;
-  toast("已派活，监工开始拆活");
+  toast(r.warning ? "已派活，但注意：" + r.warning : "已派活，监工开始拆活",
+        !!r.warning);
   refresh();
 }
 function toggleTheme(){
@@ -1240,10 +1468,22 @@ function populateAdv(state){
   }
 }
 document.addEventListener("click", ()=>closeDropdowns(null));
-/* 接桥时读高级配置：advConfig() -> {supervisor,executor,reviewer,permission} */
+/* 接桥时读高级配置：advConfig() ->
+   {supervisor,executor,reviewer,permission,intensity?}
+   只读高级配置区内的下拉（弹窗下拉不混进来）；强度选「自动粗算」
+   时不带 intensity，引擎按规则粗算；选 L1–L4 带 {level,reason?} */
 function advConfig(){
   const out = {};
-  document.querySelectorAll(".dd").forEach(d=>out[d.dataset.name]=d.dataset.value);
+  document.querySelectorAll("#adv .dd").forEach(d=>{
+    if(d.dataset.name && d.dataset.name !== "intensityLevel")
+      out[d.dataset.name] = d.dataset.value;
+  });
+  const lvlDd = document.querySelector('.dd[data-name="intensityLevel"]');
+  const lvl = lvlDd && lvlDd.dataset.value;
+  if(lvl && lvl !== "自动粗算"){
+    const reason = (($("advIntensityReason") || {}).value || "").trim();
+    out.intensity = reason ? {level:lvl, reason} : {level:lvl};
+  }
   return out;
 }
 $("askInput").addEventListener("keydown", e=>{ if(e.key==="Enter") quickCreate(); });
@@ -2163,6 +2403,36 @@ function perfEmpCard(e){
     <tbody>${riskRows}</tbody></table>
   </div>`;
 }
+/* v3.4 按任务强度分级分档：只渲染桥接 byLevel 原始口径，
+   成功率用桥接给的 value+分子/分母，不在前端重算 */
+function perfByLevelHtml(byLevel){
+  const head = `<div class="perf-sub">按任务强度分级</div>`;
+  if(!Array.isArray(byLevel) || !byLevel.length)
+    return `<div class="row2 perf-card">${head}
+      <div class="dim emp-detail">桥接未返回按强度分档数据（byLevel），暂无可显示的分档统计。</div></div>`;
+  const order = {L1:1, L2:2, L3:3, L4:4, ungraded:5};
+  const rows = [...byLevel]
+    .sort((a,b)=>(order[a.level] || 99) - (order[b.level] || 99))
+    .map(r=>{
+      const sr = r.successRate || {};
+      const pct = perfPct(sr.value);
+      const rate = pct === null
+        ? `暂无样本（${perfNum(sr.num)}/${perfNum(sr.den)}）`
+        : `${pct}（${perfNum(sr.num)}/${perfNum(sr.den)}）`;
+      const avg = (r.avgDurationSec === null || r.avgDurationSec === undefined)
+        ? "—" : perfDur(Number(r.avgDurationSec) * 1000);
+      return `<tr><td>${esc(r.level === "ungraded" ? "未分级" : (r.level || "—"))}${
+        r.smallSample ? ' <span class="pill amber">样本少</span>' : ""}</td>
+        <td>${perfNum(r.tasks)}</td><td>${perfNum(r.completed)}</td>
+        <td>${perfNum(r.failed)}</td><td>${esc(rate)}</td><td>${esc(avg)}</td>
+        <td>${perfNum(r.durationSamples)}</td></tr>`;
+    }).join("");
+  return `<div class="row2 perf-card">${head}
+    <div class="dim emp-detail">成功率分子/分母为桥接口径；平均耗时只统计有完整时长记录的任务，样本数单列。</div>
+    <div class="perf-scroll"><table class="perf-table">
+    <thead><tr><th>强度等级</th><th>任务数</th><th>完成</th><th>失败</th><th>成功率</th><th>平均耗时</th><th>耗时样本</th></tr></thead>
+    <tbody>${rows}</tbody></table></div></div>`;
+}
 async function renderSetPerformance(main, keepScroll){
   main.innerHTML = `<h3>绩效统计</h3>
     <div class="sub2">数据来自历史任务记录；额度只报调用次数，不估算 token。</div>
@@ -2208,6 +2478,7 @@ async function renderSetPerformance(main, keepScroll){
     <div class="dim emp-detail">${esc(range)}${perf.generatedAt ? " · 统计生成于 " + esc(perfDate(perf.generatedAt)) : ""}</div>
     ${miss.length ? `<div class="perf-warn">数据完整性：${esc(miss.join(" · "))}，相关指标可能偏低。</div>` : ""}
   </div>`;
+  h += perfByLevelHtml(perf.byLevel);
   const emps = perf.employees || [];
   h += emps.length ? emps.map(perfEmpCard).join("")
     : '<div class="empty-box">暂无员工绩效记录</div>';
@@ -2409,7 +2680,7 @@ function renderSetData(main){
     </div>`;
 }
 function renderSetAbout(main){
-  const ver = (setCache.state && setCache.state.version) || "v3.3.1";
+  const ver = (setCache.state && setCache.state.version) || "v3.4";
   main.innerHTML = `<h3>关于</h3><div class="sub2">AgentLoopPlatform ${esc(ver)}</div>
     <div class="row2"><span class="grow">以验收契约为核心、由真实 CLI 员工组成的自动化任务交付平台<br>
       <span class="dim">你当老板定目标，监工拆活派活，执行干活，审查按验收标准把关。</span></span></div>
