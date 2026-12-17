@@ -115,7 +115,8 @@ def main():
         cfg2 = engine.load_config(cfg_path)
         check("二次加载不覆盖", cfg2["roles"]["supervisor"]["employeeId"] == "agy")
 
-        # 2. 一键换人 + 换回
+        # 2. 一键换人 + 换回（v3.1: 停用员工不上岗，先启用 API 桩）
+        engine.enable_employee(cfg, "openai-compat")
         r = engine.swap_role(cfg, "supervisor", "openai-compat")
         check("换人成功", r["from"] == "agy" and r["to"] == "openai-compat")
         check("旧员工进替补头部", cfg["roles"]["supervisor"]["fallback"][0] == "agy")

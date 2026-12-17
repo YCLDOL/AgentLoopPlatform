@@ -37,7 +37,7 @@ try:
 except Exception:  # noqa: BLE001
     onboarding = None
 
-VERSION = "v3.0.2"
+VERSION = "v3.1"
 QUOTA_TTL = 60  # 秒；过期才后台刷新，状态栏先显旧值
 
 _GLYPH = {"spinner": "◐", "question": "?", "check": "✓", "dot": "●"}
@@ -848,7 +848,158 @@ class Bridge:
                 return {"ok": False,
                         "error": f"配置保存失败：{exc}。换人未生效，"
                                  "内存与磁盘配置均保持原样。"}
+            self._audit_locked(info)
+        self._push({"type": "config"})
         return {"ok": True, "info": info}
+
+    # ---------- v3.1 员工管理（只映射 engine 原子接口） ----------
+    def _audit_locked(self, info):
+        """事务提交成功后落 config 审计；审计失败只加 warning，
+        不回滚已生效的配置（调用方持锁）。"""
+        audit = (info or {}).get("audit") or {}
+        if not audit.get("action"):
+            return
+        try:
+            engine.append_config_audit(
+                self._config_path, audit["action"], audit.get("detail"))
+        except Exception as exc:  # noqa: BLE001
+            info.setdefault("warnings", []).append(
+                f"配置已保存，但审计写入失败: {exc}")
+
+    def _employee_op(self, fn):
+        """员工管理通用事务：候选副本上跑 engine 原子接口，
+        写盘成功才替换内存并落审计，失败内存/磁盘均保持原样。"""
+        with self._lock:
+            candidate = copy.deepcopy(self.cfg)
+            try:
+                info = fn(candidate)
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+            try:
+                self._commit_cfg_locked(candidate)
+            except Exception as exc:
+                return {"ok": False,
+                        "error": f"配置保存失败：{exc}。操作未生效，"
+                                 "内存与磁盘配置均保持原样。"}
+            self._audit_locked(info)
+        self._push({"type": "config"})
+        return {"ok": True, "info": info}
+
+    def add_employee(self, employee):
+        return self._employee_op(
+            lambda cfg: engine.add_employee(cfg, employee))
+
+    def update_employee(self, employee_id, patch):
+        return self._employee_op(
+            lambda cfg: engine.update_employee(cfg, employee_id, patch))
+
+    def delete_employee(self, employee_id):
+        return self._employee_op(
+            lambda cfg: engine.delete_employee(cfg, employee_id))
+
+    def enable_employee(self, employee_id):
+        return self._employee_op(
+            lambda cfg: engine.enable_employee(cfg, employee_id))
+
+    def disable_employee(self, employee_id):
+        return self._employee_op(
+            lambda cfg: engine.disable_employee(cfg, employee_id))
+
+    def update_fallback_queue(self, role, queue):
+        return self._employee_op(
+            lambda cfg: engine.update_fallback_queue(cfg, role, queue))
+
+    def validate_employee(self, employee):
+        problems = engine.validate_employee(employee)
+        return {"ok": not problems, "problems": problems}
+
+    def test_employee(self, employee_id, level=3, confirm_quota=False,
+                      wait=False):
+        """准入五层测试：默认后台跑、结果经 admission 事件推送并
+        把 ready 落盘；wait=True 同步返回（测试/脚本用）。"""
+        cfg = self._cfg_snapshot()
+        emp = engine.get_employee(cfg, employee_id)
+        if emp is None:
+            return {"ok": False, "error": f"未知员工: {employee_id}"}
+        emp = copy.deepcopy(emp)
+
+        def run():
+            try:
+                result = engine.test_employee(
+                    emp, level=level,
+                    confirm_quota=bool(confirm_quota))
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": str(exc),
+                        "employeeId": employee_id}
+            # ready 结论落盘（员工可能已被删/改：只写 ready 字段，
+            # 走同一事务路径；写盘失败如实报，不冒充已保存）
+            with self._lock:
+                candidate = copy.deepcopy(self.cfg)
+                current = engine.get_employee(candidate, employee_id)
+                if current is not None:
+                    current["ready"] = copy.deepcopy(result["ready"])
+                    try:
+                        self._commit_cfg_locked(candidate)
+                    except Exception as exc:  # noqa: BLE001
+                        result = {**result, "ok": False,
+                                  "error": f"测试完成但 ready 保存失败: {exc}"}
+                    else:
+                        self._audit_locked({"audit": {
+                            "action": "test_employee",
+                            "detail": {
+                                "employeeId": employee_id,
+                                "level": result.get("level"),
+                                "ok": result.get("ok"),
+                                "status": result["ready"].get("status"),
+                                "refused": result.get("refused"),
+                            }}})
+            self._push({"type": "admission", "result": result})
+            self._push({"type": "config"})
+            return {"ok": result.get("ok", False), "result": result}
+
+        if wait:
+            return run()
+        threading.Thread(target=run, name="admission-test",
+                         daemon=True).start()
+        return {"ok": True, "pending": True, "employeeId": employee_id,
+                "level": level}
+
+    def employee_states(self):
+        """登录/额度状态分类（只用已有健康/就绪缓存，不新探活）。"""
+        cfg = self._cfg_snapshot()
+        with self._lock:
+            health = {r.get("id"): r
+                      for r in (self._health_cache or [])
+                      if isinstance(r, dict)}
+            readiness = {r.get("id"): r
+                         for r in (self._readiness_cache or [])
+                         if isinstance(r, dict)}
+        states = []
+        for emp in cfg.get("employees") or []:
+            try:
+                states.append(engine.classify_employee_state(
+                    cfg, emp, health=health.get(emp.get("id")),
+                    readiness=readiness.get(emp.get("id"))))
+            except Exception as exc:  # noqa: BLE001
+                states.append({"id": emp.get("id"), "state": "unknown",
+                               "detail": str(exc)})
+        return {"ok": True, "states": states}
+
+    def list_config_backups(self):
+        return {"ok": True,
+                "backups": engine.list_config_backups(self._config_path)}
+
+    def restore_config_backup(self, backup=None):
+        with self._lock:
+            try:
+                result = engine.restore_config_backup(
+                    self._config_path, backup or None)
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+            self.cfg = result["cfg"]
+        self._push({"type": "config"})
+        return {"ok": True, "restoredFrom": result["restoredFrom"],
+                "previousBackup": result["previousBackup"]}
 
     def _quota_view(self, cfg):
         """状态栏额度视图：缓存旧值先行，过期后台刷新。"""

@@ -180,7 +180,7 @@ body.dragging .splitter::after{left:2px;width:3px;border-radius:2px;background:v
 .dlg .box{background:var(--card);border:1px solid var(--line);border-radius:20px;box-shadow:var(--shadow-lg);width:min(440px,92vw);max-height:84vh;overflow-y:auto;overflow-x:hidden;padding:22px 24px;animation:fade .2s}
 .dlg h2{font-size:17px;margin-bottom:4px}.dlg .sub2{color:var(--muted);font-size:12.5px;margin-bottom:16px}
 .dlg .row2{display:flex;align-items:center;gap:10px;padding:10px 0;font-size:13px}
-.dlg input[type=text]{background:var(--card2);border:1px solid var(--line);border-radius:var(--r-ctl);color:var(--text);padding:7px 11px;font-size:13px;font-family:inherit;outline:none}
+.dlg input[type=text],.dlg input[type=number]{background:var(--card2);border:1px solid var(--line);border-radius:var(--r-ctl);color:var(--text);padding:7px 11px;font-size:13px;font-family:inherit;outline:none}
 .dlg input:focus{border-color:var(--accent)}
 .dlg .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}
 .ctxmenu{position:fixed;z-index:120;min-width:168px;background:var(--glass);backdrop-filter:blur(22px) saturate(1.6);-webkit-backdrop-filter:blur(22px) saturate(1.6);border:1px solid var(--line);border-radius:var(--r-outer);box-shadow:var(--shadow-lg);padding:6px;display:none;animation:fade .15s}
@@ -246,6 +246,46 @@ body.panel-dragging *{user-select:none!important;-webkit-user-select:none!import
 .mem-sec{font-size:13px;font-weight:700;margin:18px 0 8px}
 .mem-sec:first-of-type{margin-top:4px}
 .empty-box{background:var(--set-card);border:1px dashed var(--line);color:var(--set-sub);border-radius:var(--r-outer);padding:26px;text-align:center;font-size:13px}
+
+/* v3.1 员工管理：卡片操作/表单/岗位替补/准入五层（只用现有 token） */
+.sec-head{display:flex;align-items:center;gap:10px;margin:22px 0 10px}
+.sec-head h4{font-size:14px}
+.sec-head .sp{flex:1}
+.emp-card{align-items:flex-start}
+.emp-main{flex:1 1 auto;min-width:0;max-width:100%}
+.emp-main .pill{margin-left:0}
+.emp-acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;flex:0 1 auto;max-width:44%}
+.mini.primary{color:var(--accent-text);border-color:var(--accent)}
+.mini:disabled{opacity:.5;cursor:wait}
+.state-line{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:7px}
+.emp-detail{margin-top:6px;overflow-wrap:anywhere;line-height:1.6}
+.mono{font-family:"SF Mono","Cascadia Mono",Consolas,monospace;font-size:12px;overflow-wrap:anywhere;word-break:break-all}
+.warn-box,.err-box,.ok-box{border-radius:var(--r-inner);padding:10px 12px;font-size:12.5px;line-height:1.65;margin:8px 0;overflow-wrap:anywhere}
+.warn-box{background:var(--amber-bg);border:1px solid var(--amber-line);color:var(--amber-text)}
+.err-box{background:rgba(255,59,48,.10);border:1px solid rgba(255,59,48,.35);color:var(--red-text)}
+.ok-box{background:rgba(52,199,89,.12);border:1px solid rgba(52,199,89,.35);color:var(--green-text)}
+.warn-box ul,.err-box ul{margin:4px 0 0 18px}
+.role-card{align-items:flex-start;position:relative}
+.role-card:focus-within{z-index:40}
+.fb-list{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+.fb-item{display:flex;align-items:center;gap:6px;background:var(--set-input);border:1px solid var(--line2);border-radius:var(--r-ctl);padding:6px 10px;font-size:12.5px;min-width:0}
+.fb-item .grow{flex:1;min-width:0;overflow-wrap:anywhere}
+.fb-add{display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap}
+.dlg .box.wide-form{width:min(660px,94vw)}
+.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px 14px;margin-top:6px}
+.form-grid .full{grid-column:1/-1}
+.field{min-width:0}
+.field label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px;font-weight:600}
+.field .hint{font-size:12px;color:var(--muted);margin-top:4px;line-height:1.55;overflow-wrap:anywhere}
+.field input[type=text],.field input[type=number],.field textarea{width:100%}
+.panel textarea,.dlg textarea{background:var(--card2);border:1px solid var(--line);border-radius:var(--r-ctl);color:var(--text);padding:7px 11px;font-size:13px;font-family:inherit;outline:none;resize:vertical;min-height:56px}
+.dlg textarea:focus{border-color:var(--accent);box-shadow:0 0 0 4px var(--accent-bg)}
+.check-line{display:flex;gap:8px;align-items:flex-start;font-size:12.5px;line-height:1.6;cursor:pointer}
+.check-line input{margin-top:3px;flex:none}
+.level-row{display:flex;gap:10px;align-items:flex-start;padding:9px 0;border-bottom:1px solid var(--line2);font-size:13px}
+.level-row .grow{flex:1;min-width:0;overflow-wrap:anywhere;line-height:1.6}
+.backup-row{align-items:flex-start}
+@media(max-width:560px){.form-grid{grid-template-columns:1fr}.emp-acts{max-width:100%;justify-content:flex-start}}
 /* 设置独立窗口模式（?view=settings）：只显示设置，铺满原生窗口，可拖出主窗口外 */
 body.settings-mode .titlebar,body.settings-mode .body,body.settings-mode .statusbar{display:none}
 body.settings-mode .panel{position:fixed;inset:0;background:var(--set-main);backdrop-filter:none;display:flex}
@@ -265,7 +305,7 @@ button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent-tex
 </style></head><body>
 <div class="titlebar">
  <span class="dot" style="background:#FF5F57"></span><span class="dot" style="background:#FEBC2E"></span><span class="dot" style="background:#28C840"></span>
- <b>AgentLoopPlatform</b><span class="ver">v2.9</span>
+ <b>AgentLoopPlatform</b><span class="ver">v3.1</span>
  <span class="sp"></span>
  <button class="tbtn" onclick="openPanel('employees')">员工</button>
  <button class="tbtn" onclick="openPanel('quota')">额度</button>
@@ -324,7 +364,7 @@ button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent-tex
    前端不暴露内部状态名（status 仅作逻辑判断）。
    ============================================================ */
 const MOCK_STATE = {
-  version: "v2.9",
+  version: "v3.1",
   attention: { total: 6, need: 2 },
   quota: {
     supervisor: { label: "监工额度", pct: 4, reset: "周四 00:11 恢复" },
@@ -418,6 +458,55 @@ const MOCK_TASKS = {
    messages:[{from:"me",who:"老板",time:"上周",text:"做一版界面预览图看看。（已归档）"}],
    decision:null, events:[["—","task_archived","老板归档"]] }
 };
+
+/* Mock 配置（v3.1 员工管理形状对齐真桥：ready/envNames/timeouts/account） */
+const MOCK_CFG = {
+  settings:{theme:"macos_light",approvalGate:true,maxRounds:2,reviewMaxRounds:2,
+    healthTimeoutMs:15000,taskTimeoutMs:1800000},
+  employees:[
+    {id:"manual",name:"外部规划（人工投递派活单）",type:"manual",enabled:true,command:"",
+     stdinFile:"",model:"",effort:"",healthCheck:"",expiryDate:"",envNames:[],timeouts:{},
+     account:"",ready:{status:"untested",level:0,checkedAt:"",detail:""},
+     notes:"规划工位默认员工，平台不调用任何模型。"},
+    {id:"agy",name:"反重力 Antigravity",type:"cli",enabled:true,
+     command:"agy -p {prompt} --model {model} --dangerously-skip-permissions --mode auto",
+     stdinFile:"",model:"gemini-4-neon-low",effort:"low",healthCheck:"agy login --status",
+     expiryDate:"",envNames:[],timeouts:{},account:"agy-user@example.com",
+     ready:{status:"headless_ok",level:3,checkedAt:"2026-12-17T10:00:00",detail:"headless 试跑成功"},
+     notes:"监工/审查默认员工，家庭组共享额度。"},
+    {id:"codebuddy",name:"WorkBuddy",type:"cli",enabled:true,
+     command:"codebuddy -p -y --model {model} --effort {effort}",
+     stdinFile:"executor-prompt.txt",model:"deepseek-v4.1-flash",effort:"low",
+     healthCheck:"codebuddy --version",expiryDate:"",envNames:[],timeouts:{},account:"",
+     ready:{status:"file_ok",level:4,checkedAt:"2026-12-17T10:05:00",detail:"探针文件校验通过"},
+     notes:"执行默认员工。"},
+    {id:"backup-cli",name:"备用 CLI（未就绪示例）",type:"cli",enabled:true,
+     command:"backup-cli run {prompt}",stdinFile:"",model:"",effort:"",
+     healthCheck:"backup-cli --version",expiryDate:"",envNames:["BACKUP_CLI_HOME"],
+     timeouts:{healthMs:20000},account:"backup@example.com",
+     ready:{status:"untested",level:0,checkedAt:"",detail:""},notes:"还没跑准入测试。"},
+    {id:"openai-compat",name:"OpenAI 兼容 API（未启用）",type:"api",enabled:false,command:"",
+     stdinFile:"",model:"deepseek-chat",effort:"",healthCheck:"",expiryDate:"",
+     baseUrl:"https://api.deepseek.com/v1",apiKeyEnv:"AGENT_LOOP_API_KEY",
+     envNames:[],timeouts:{},account:"",
+     ready:{status:"untested",level:0,checkedAt:"",detail:""},
+     notes:"Key 放环境变量 AGENT_LOOP_API_KEY，绝不写进配置。"}
+  ],
+  roles:{planner:{label:"规划",employeeId:"manual",fallback:["openai-compat"]},
+    supervisor:{label:"监工",employeeId:"agy",fallback:["backup-cli","openai-compat"]},
+    executor:{label:"执行",employeeId:"codebuddy",fallback:["agy"]},
+    reviewer:{label:"审查",employeeId:"agy",fallback:["codebuddy"]}},
+  mcpServers:[]
+};
+const mockEmp = id => MOCK_CFG.employees.find(e=>e.id===id);
+const mockRoleRefs = id => {
+  const primary = [], fallback = [];
+  for(const [r,rv] of Object.entries(MOCK_CFG.roles)){
+    if(rv.employeeId===id) primary.push(r);
+    if((rv.fallback||[]).includes(id)) fallback.push(r);
+  }
+  return {primary, fallback};
+};
 /* 桥接层：Mock 实现。接 pywebview 时替换为 window.pywebview.api 同名方法。 */
 const mockApi = {
   async get_state(){ return structuredClone(MOCK_STATE); },
@@ -432,13 +521,148 @@ const mockApi = {
   },
   async add_inbox_message(taskId, text){ return { ok:true }; },
   async create_task(text){ return { ok:true, task_id:"t_new" }; },
-  async load_config(){ return {settings:{theme:"macos_light",approvalGate:true,maxRounds:2,reviewMaxRounds:2},
-    employees:[{id:"agy",name:"Antigravity",type:"cli",enabled:true},{id:"codebuddy",name:"WorkBuddy",type:"cli",enabled:true}],
-    roles:{planner:{employeeId:"manual"},supervisor:{employeeId:"agy"},executor:{employeeId:"codebuddy"},reviewer:{employeeId:"agy"}},
-    mcpServers:[]}; },
-  async save_config(){ return { ok:true }; },
+  async load_config(){ return structuredClone(MOCK_CFG); },
+  async save_config(patch){
+    if(patch && patch.settings) Object.assign(MOCK_CFG.settings, patch.settings);
+    if(patch && patch.mcpServers) MOCK_CFG.mcpServers = structuredClone(patch.mcpServers);
+    return { ok:true };
+  },
+  async validate_employee(emp){
+    const problems = [];
+    if(!emp || typeof emp !== "object") return {ok:false, problems:["员工配置必须是对象"]};
+    if(!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(emp.id||""))
+      problems.push("员工 id 格式非法（只许字母/数字/下划线/连字符，且以字母或数字开头）");
+    if(!["cli","api","manual"].includes(emp.type)) problems.push("type 非法（仅 cli/api/manual）");
+    if(emp.type==="cli" && !(emp.command||"").trim()) problems.push("CLI 员工缺少必填字段 command");
+    if(emp.type==="api" && !(emp.baseUrl||"").trim()) problems.push("API 员工缺少必填字段 baseUrl");
+    if(emp.type==="api" && !(emp.model||"").trim()) problems.push("API 员工缺少必填字段 model");
+    for(const n of emp.envNames||[])
+      if(!/^[A-Z_][A-Z0-9_]*$/.test(n)) problems.push(`envNames 条目 ${n} 不是合法变量名（只存变量名，值放系统环境变量）`);
+    return {ok:!problems.length, problems};
+  },
+  async add_employee(emp){
+    if(mockEmp(emp.id)) return {ok:false, error:`员工 id 已存在: ${emp.id}（id 必须唯一）`};
+    const v = await mockApi.validate_employee(emp);
+    if(!v.ok) return {ok:false, error:"员工配置不合法: " + v.problems.join("；")};
+    const e = Object.assign({enabled:true,command:"",stdinFile:"",model:"",effort:"",
+      healthCheck:"",expiryDate:"",notes:"",envNames:[],timeouts:{},account:"",
+      ready:{status:"untested",level:0,checkedAt:"",detail:""}}, structuredClone(emp));
+    MOCK_CFG.employees.push(e);
+    return {ok:true, info:{employee:structuredClone(e), warnings:[]}};
+  },
+  async update_employee(id, patch){
+    const e = mockEmp(id);
+    if(!e) return {ok:false, error:`未知员工: ${id}`};
+    if(patch.id && patch.id!==id) return {ok:false, error:"员工 id 不可修改"};
+    const cand = Object.assign(structuredClone(e), structuredClone(patch));
+    const v = await mockApi.validate_employee(cand);
+    if(!v.ok) return {ok:false, error:"员工配置不合法: " + v.problems.join("；")};
+    const {primary} = mockRoleRefs(id);
+    if(primary.length && cand.enabled===false)
+      return {ok:false, error:`员工 ${id} 正在 ${primary.join("、")} 工位上岗，不能直接停用；请先换人再停用`};
+    Object.assign(e, cand);
+    return {ok:true, info:{employee:structuredClone(e), warnings:[]}};
+  },
+  async delete_employee(id){
+    const {primary, fallback} = mockRoleRefs(id);
+    if(primary.length) return {ok:false, error:`员工 ${id} 正在 ${primary.join("、")} 工位上岗，不能删除；请先换人`};
+    if(fallback.length) return {ok:false, error:`员工 ${id} 被 ${fallback.join("、")} 工位的替补队列引用，不能删除；请先从替补队列移除`};
+    MOCK_CFG.employees = MOCK_CFG.employees.filter(e=>e.id!==id);
+    return {ok:true, info:{deleted:{id}, warnings:["只删除了配置条目，历史任务与审计记录保留"]}};
+  },
+  async enable_employee(id){ const e=mockEmp(id); if(!e) return {ok:false,error:`未知员工: ${id}`};
+    e.enabled=true; return {ok:true, info:{employee:structuredClone(e), warnings:[]}}; },
+  async disable_employee(id){
+    const e=mockEmp(id); if(!e) return {ok:false,error:`未知员工: ${id}`};
+    const {primary} = mockRoleRefs(id);
+    if(primary.length) return {ok:false, error:`员工 ${id} 正在 ${primary.join("、")} 工位上岗，不能直接停用；请先换人再停用`};
+    e.enabled=false; return {ok:true, info:{employee:structuredClone(e), warnings:[]}};
+  },
+  async swap_role(role, id){
+    const e=mockEmp(id), r=MOCK_CFG.roles[role];
+    if(!r) return {ok:false, error:`未知工位: ${role}`};
+    if(!e) return {ok:false, error:`未知员工: ${id}`};
+    if(e.enabled===false) return {ok:false, error:`员工 ${id} 已停用，停用员工不上岗；请先启用再换人`};
+    if((role==="reviewer"||role==="executor") && e.type!=="cli")
+      return {ok:false, error:`${e.type} 型员工无法担任 ${role}（只许 CLI 型）`};
+    const old=r.employeeId; r.employeeId=id;
+    r.fallback=[old, ...(r.fallback||[])].filter((x,i,a)=>x&&x!==id&&a.indexOf(x)===i);
+    const others=Object.keys(MOCK_CFG.roles).filter(k=>k!==role&&MOCK_CFG.roles[k].employeeId===id);
+    const warnings=others.length?[`员工 ${id} 同时担任 ${role} 与 ${others.join("、")}（兼岗）：额度/登录问题会同时影响这些工位，且监工与审查同人时独立性打折`]:[];
+    return {ok:true, info:{role, from:old, to:id, fallback:[...r.fallback], warnings}};
+  },
+  async update_fallback_queue(role, queue){
+    const r=MOCK_CFG.roles[role];
+    if(!r) return {ok:false, error:`未知工位: ${role}`};
+    if(new Set(queue).size!==queue.length) return {ok:false, error:"替补队列有重复员工"};
+    const warnings=[];
+    for(const id of queue){
+      const e=mockEmp(id);
+      if(!e) return {ok:false, error:`替补队列含未知员工: ${id}`};
+      if(id===r.employeeId) return {ok:false, error:`替补队列不能包含当前主员工 ${id}`};
+      if((role==="reviewer"||role==="executor") && e.type!=="cli")
+        return {ok:false, error:`员工 ${id} 不适配 ${role} 工位（只许 CLI 型）`};
+      if(e.enabled===false) warnings.push(`员工 ${id} 已停用，进替补队列后需先启用才能上岗`);
+    }
+    r.fallback=[...queue];
+    return {ok:true, info:{role, fallback:[...queue], warnings}};
+  },
+  async test_employee(id, level, confirmQuota){
+    const e=mockEmp(id);
+    if(!e) return {ok:false, error:`未知员工: ${id}`};
+    level = Math.min(5, Math.max(1, parseInt(level)||3));
+    setTimeout(()=>{
+      const names={1:"结构校验",2:"命令/凭证存在",3:"headless 试跑",4:"文件能力",5:"完整任务"};
+      const levels=[]; let refused=false, failed=null;
+      for(let lv=1; lv<=level; lv++){
+        if(failed){ levels.push({level:"L"+lv,name:names[lv],ok:null,detail:`前置层 L${failed} 未通过，本层跳过`,durationMs:0}); continue; }
+        if(lv===5 && e.type!=="manual" && !confirmQuota){
+          refused=true; failed=lv;
+          levels.push({level:"L5",name:names[5],ok:false,detail:"L5 完整任务会真实调用员工并消耗额度，未确认，已拒绝执行",durationMs:0});
+          continue;
+        }
+        if(e.type==="manual" && lv>=3){ levels.push({level:"L"+lv,name:names[lv],ok:null,detail:"人工/外部员工无 headless/文件能力，本层跳过",durationMs:0}); continue; }
+        if(e.type==="api" && lv===4){ levels.push({level:"L4",name:names[4],ok:null,detail:"API 型无本地文件能力，本层跳过",durationMs:0}); continue; }
+        levels.push({level:"L"+lv,name:names[lv],ok:true,detail:"Mock 通过（未真实调用）",durationMs:120});
+      }
+      const passed=levels.filter(x=>x.ok===true).map(x=>parseInt(x.level[1]));
+      const highest=passed.length?Math.max(...passed):0;
+      const stage={0:"untested",1:"structure_ok",2:"installed",3:"headless_ok",4:"file_ok",5:"full_task_ok"};
+      const ready={status:failed?("failed_l"+failed):stage[highest],level:highest,
+        checkedAt:new Date().toISOString(),detail:levels.length?levels[levels.length-1].detail:""};
+      e.ready=structuredClone(ready);
+      window.__bridgeEvent({type:"admission",result:{ok:!failed&&!refused,employeeId:id,
+        type:e.type,level,confirmQuota:!!confirmQuota,refused,levels,ready,warnings:[]}});
+    }, 650);
+    return {ok:true, pending:true, employeeId:id, level};
+  },
+  async employee_states(){
+    const meta={manual:["ready","外部/人工员工，无需登录检查",""],
+      agy:["ready","健康检查通过","a***@example.com"],
+      codebuddy:["quota_exhausted","额度已耗尽（Mock 示例）",""],
+      "backup-cli":["login_expired","登录状态失效，请重新登录该 CLI（Mock 示例）","b***@example.com"],
+      "openai-compat":["disabled","已停用（enabled=false），不上岗",""]};
+    return {ok:true, states:MOCK_CFG.employees.map(e=>{
+      const m=meta[e.id]||["unknown","未做健康检查，状态未知",""];
+      const state=e.enabled===false?"disabled":m[0];
+      const {primary}=mockRoleRefs(e.id);
+      const suggestions=(state!=="ready"&&state!=="unknown")
+        ? primary.map(role=>({role,employeeId:"agy",detail:`建议把 ${role} 工位换给 agy`})) : [];
+      return {id:e.id,name:e.name,type:e.type,state,detail:m[1],accountMasked:m[2],
+        primaryRoles:primary,suggestions,fallbackSuggestion:suggestions[0]||null};
+    })};
+  },
+  async list_config_backups(){ return {ok:true, backups:[
+    {name:"config-20261217170000000000-a1b2c3.json",path:"config-backups/config-20261217170000000000-a1b2c3.json",sizeBytes:4210,modifiedAt:"2026-12-17T09:00:00Z"},
+    {name:"config-20261217160000000000-d4e5f6.json",path:"config-backups/config-20261217160000000000-d4e5f6.json",sizeBytes:4180,modifiedAt:"2026-12-17T08:00:00Z"}]}; },
+  async restore_config_backup(backup){
+    return {ok:true, restoredFrom:backup||"config-20261217170000000000-a1b2c3.json",
+      previousBackup:"config-20261217180000000000-ffffff.json"};
+  },
   async data_stats(){ return {total:MOCK_STATE.tasks.length, archived:1, sizeMB:"0.06", tasksDir:"tasks（Mock）"}; },
-  async health_all(){ return {ok:true, results:[{id:"agy",ok:true,detail:""},{id:"codebuddy",ok:true,detail:""}]}; },
+  async health_all(){ return {ok:true, results:MOCK_CFG.employees.map(e=>({
+    id:e.id, ok:e.enabled!==false && e.id!=="backup-cli",
+    detail:e.id==="backup-cli"?"未登录（Mock）":(e.enabled===false?"已停用":"")} ))}; },
   async fetch_quota(){ return {ok:true, groups:[]}; },
   async update_task_meta(){ return { ok:true }; },
   async delete_task(){ return { ok:true }; },
@@ -458,11 +682,18 @@ const mockApi = {
       {title:"实验报告转 PDF", outcome:"已完成 5/7，监工额度耗尽暂停。",
        artifacts:["实验一.pdf","实验二.pdf"], openIssues:["等额度恢复或切换备用员工"], status:"candidate"}]}; },
   async employee_readiness(){ return { ok:true, pending:false, results:[
+    {id:"manual", name:"外部规划", type:"manual", installed:true, loggedIn:null,
+     headlessOk:null, fullTaskOk:null, stage:"installed", detail:"人工/外部员工，无需安装"},
     {id:"agy", name:"Antigravity", type:"cli", installed:true, loggedIn:true,
-     headlessOk:true, fullTaskOk:true, stage:"ready", detail:""},
+     headlessOk:true, fullTaskOk:true, stage:"full_task_ok", detail:""},
     {id:"codebuddy", name:"WorkBuddy", type:"cli", installed:true, loggedIn:true,
      headlessOk:true, fullTaskOk:false, stage:"headless_ok",
-     detail:"完整任务探活未通过，派大活前先确认"}]}; },
+     detail:"完整任务探活未通过，派大活前先确认"},
+    {id:"backup-cli", name:"备用 CLI", type:"cli", installed:true, loggedIn:false,
+     headlessOk:false, fullTaskOk:false, stage:"installed", detail:"未登录（Mock）"},
+    {id:"openai-compat", name:"OpenAI 兼容 API", type:"api", installed:false, loggedIn:false,
+     headlessOk:false, fullTaskOk:false, stage:"not_installed",
+     detail:"环境变量 AGENT_LOOP_API_KEY 未设置"}]}; },
   async review_memory(id, action){ return { ok:true }; },
   async undo_memory_review(id){ return { ok:true }; },
   async onboarding_state(){ return { ok:true, pending:false,
@@ -493,7 +724,7 @@ const api = new Proxy({}, { get(_, name){
 }});
 /* ================= 渲染层（与数据来源无关） ================= */
 const $ = id => document.getElementById(id);
-const esc = s => s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 let curTask = "t1", curView = "flow", lastState = null, lastTask = null, themeInit = false;
 const GROUPS = [["need","需要你"],["working","正在工作"],["done","最近完成"],["history","历史"]];
 const GLYPH_CLS = {amber:"amber",green:"green",grey:"grey",red:"red",blue:"spin"};
@@ -662,11 +893,12 @@ document.addEventListener("keydown", e=>{ if(e.key==="Escape"){ if($("dlg").clas
 window.addEventListener("resize", closeCtxMenu);
 /* 自定义圆角弹窗：替代原生 prompt/confirm 的方形框 */
 let dlgResolve = null;
-function dlgCancel(){ $("dlg").classList.remove("open"); if(dlgResolve){ const r=dlgResolve; dlgResolve=null; r(null); } }
+function dlgCancel(){ $("dlg").classList.remove("open"); $("dlgBox").classList.remove("wide-form"); admissionCtx = null; formCtx = null; if(dlgResolve){ const r=dlgResolve; dlgResolve=null; r(null); } }
 function askDialog({title, body, input, okLabel, danger}){
   return new Promise(resolve=>{
     dlgResolve = resolve;
     const box = $("dlgBox");
+    box.classList.remove("wide-form");
     $("dlg").classList.add("open");
     box.innerHTML = `<h2>${esc(title)}</h2>
       ${body?`<div class="sub2">${esc(body)}</div>`:""}
@@ -685,9 +917,9 @@ function askDialog({title, body, input, okLabel, danger}){
 }
 async function refreshSettingsInPlace(){
   if(!$("panel").classList.contains("open") || !setCache) return;
-  const [stats, state] = [await api.data_stats(), await api.get_state()];
+  const [cfg, stats, state] = [await api.load_config(), await api.data_stats(), await api.get_state()];
   if(!$("panel").classList.contains("open")) return;
-  setCache.stats = stats; setCache.state = state;
+  setCache.cfg = cfg; setCache.stats = stats; setCache.state = state;
   const n = (state.archived_tasks||[]).length;
   const cnt = $("archCnt");
   if(cnt){ cnt.textContent = n; cnt.style.display = n ? "" : "none"; }
@@ -826,7 +1058,7 @@ $("suggest").innerHTML = ["整理下载文件夹","写一份课程总结","检�
 function closeDropdowns(except){
   document.querySelectorAll(".dd.open").forEach(d=>{ if(d!==except) d.classList.remove("open"); });
 }
-function initDropdown(dd, options, value){
+function initDropdown(dd, options, value, onChange){
   const opts = options;
   const norm = opts.map(o => typeof o === "string" ? {v:o, label:o} : o);
   const cur = norm.find(o=>o.v===value) || norm[0];
@@ -846,10 +1078,12 @@ function initDropdown(dd, options, value){
   });
   items.forEach(item=>item.addEventListener("click", e=>{
     e.stopPropagation();
+    const prev = dd.dataset.value;
     dd.dataset.value = item.dataset.v;
     dd.querySelector(".dd-val").textContent = item.textContent.replace("✓","").trim();
     items.forEach(i=>i.classList.toggle("sel", i===item));
     setOpen(false); btn.focus();
+    if(onChange && prev !== item.dataset.v) onChange(item.dataset.v, prev);
   }));
   dd.addEventListener("keydown", e=>{
     const open = dd.classList.contains("open");
@@ -979,68 +1213,230 @@ function renderSetGeneral(main){
     [{v:"macos_light",label:"浅色"},{v:"macos_dark",label:"深色"}], v.theme);
 }
 let lastHealth = null, lastReadiness = null; /* 就绪/健康推送时只重绘员工列表 */
+let lastStates = null, lastBackups = null, lastAdmission = {};
+let admissionCtx = null, formCtx = null;
+const ROLE_NAMES = {planner:"规划",supervisor:"监工",executor:"执行",reviewer:"审查"};
+const TYPE_NAMES = {cli:"CLI",api:"API",manual:"Manual"};
 const READY_STAGE = {ready:"可派活", ok:"可派活", not_installed:"未安装",
   not_logged_in:"未登录", login_required:"未登录", headless_failed:"headless 不可用",
   headless_ok:"headless 可用，完整任务未确认", full_task_failed:"完整任务未通过",
   task_failed:"完整任务未通过", checking:"检查中", unknown:"状态未知",
-  disabled:"已停用", api:"API 员工"};
+  disabled:"已停用", api:"API 员工", full_task_ok:"完整任务已跑通",
+  logged_in:"已登录", installed:"已安装"};
+const STATE_META = {ready:["green","状态正常"],disabled:["grey","未启用"],
+  expired:["red","已到期"],quota_exhausted:["amber","额度耗尽"],
+  login_expired:["red","登录过期"],missing_api_key:["amber","缺 API Key"],
+  not_installed:["red","未安装"],unhealthy:["amber","健康异常"],
+  unknown:["grey","状态未知"]};
+const LEVEL_META = [
+  [1,"结构校验","只查配置合法性，不调用员工、不耗额度"],
+  [2,"命令/凭证存在","查命令是否在 PATH / API Key 变量是否已设置，不耗额度"],
+  [3,"headless 试跑","真实调用一次员工，耗少量额度（API 型不联网）"],
+  [4,"文件能力","让员工在临时目录写探针文件，耗少量额度"],
+  [5,"完整任务","跑一个完整小任务并校验产物，真实消耗额度，需确认"]];
 function readyChip(label, v){
-  if(v === true) return `<span class="ready-chip ok">✓ ${label}</span>`;
-  if(v === false) return `<span class="ready-chip no">✗ ${label}</span>`;
-  return `<span class="ready-chip na">— ${label}</span>`;
+  if(v === true) return `<span class="ready-chip ok">✓ ${esc(label)}</span>`;
+  if(v === false) return `<span class="ready-chip no">✗ ${esc(label)}</span>`;
+  return `<span class="ready-chip na">— ${esc(label)}</span>`;
+}
+function empById(id){
+  return ((setCache && setCache.cfg.employees) || []).find(e=>e.id===id) || null;
+}
+function empRoleRefs(id){
+  const roles = (setCache && setCache.cfg.roles) || {};
+  const primary = [], fallback = [];
+  for(const r of Object.keys(ROLE_NAMES)){
+    const rv = roles[r] || {};
+    if(rv.employeeId === id) primary.push(r);
+    if((rv.fallback||[]).includes(id)) fallback.push(r);
+  }
+  return {primary, fallback};
+}
+/* 就绪结论：Manual 人工投递豁免；其余以落盘 ready 为准，L3 以上才算就绪 */
+function empReady(e){
+  if(e.type === "manual") return {ok:true, label:"人工投递", cls:"blue"};
+  const rd = e.ready || {};
+  const lv = Number(rd.level) || 0;
+  if(String(rd.status||"").startsWith("failed"))
+    return {ok:false, label:`未就绪不能上岗 · L${lv+1} 未通过`, cls:"red"};
+  if(lv >= 3) return {ok:true, label:`准入 L${lv} 已通过`, cls:"green"};
+  return {ok:false, label:"未就绪不能上岗", cls:"amber"};
+}
+function empChips(e, rd, st){
+  if(e.enabled === false)
+    return `<div class="ready-row"><span class="ready-chip na">未启用</span></div>`;
+  if(e.type === "manual")
+    return `<div class="ready-row"><span class="ready-chip ok">人工投递</span></div>`;
+  if(e.type === "api"){
+    let has = null;
+    if(rd) has = rd.installed;
+    else if(st && st.state === "missing_api_key") has = false;
+    else if(st && st.state === "ready") has = true;
+    const keyName = e.apiKeyEnv || "AGENT_LOOP_API_KEY";
+    return `<div class="ready-row">${readyChip("API Key（" + keyName + "）", has)}</div>`;
+  }
+  if(rd) return `<div class="ready-row">${readyChip("已安装", rd.installed)}${readyChip("已登录", rd.loggedIn)}${readyChip("headless", rd.headlessOk)}${readyChip("完整任务", rd.fullTaskOk)}</div>`;
+  return `<div class="ready-row">${readyChip("已安装", null)}${readyChip("已登录", null)}${readyChip("headless", null)}${readyChip("完整任务", null)}</div>`;
+}
+function empGuide(e, st){
+  if(!st || st.state === "ready" || st.state === "disabled") return "";
+  let g = "";
+  if(st.state === "login_expired" || st.state === "unhealthy" || st.state === "not_installed")
+    g = e.type === "cli"
+      ? `登录指引：在终端运行该 CLI 自己的登录命令完成登录（平台不代登录、不保存凭证），回来点「重新检测」。${e.healthCheck ? "健康检查命令：" + e.healthCheck : ""}`
+      : "登录指引：按该员工自己的方式完成登录后，点「重新检测」。";
+  else if(st.state === "missing_api_key")
+    g = `把 Key 放进系统环境变量 ${e.apiKeyEnv || "AGENT_LOOP_API_KEY"} 后重启平台再重新检测；配置里只存变量名，不存 Key。`;
+  else if(st.state === "quota_exhausted")
+    g = "等额度恢复，或按下面替补建议先换人继续。";
+  else if(st.state === "expired")
+    g = `会员/授权到期日 ${e.expiryDate || ""}，续费后在「编辑」里更新到期日。`;
+  return g ? `<div class="dim emp-detail">${esc(g)}</div>` : "";
+}
+function withSetScroll(fn){
+  const main = $("setMain");
+  const keep = main ? main.scrollTop : 0;
+  fn();
+  if(main) main.scrollTop = keep;
 }
 function renderEmpList(){
   const el = $("empList");
   if(!el || !setCache) return;
   const cfg = setCache.cfg;
-  const roleNames = {planner:"规划",supervisor:"监工",executor:"执行",reviewer:"审查"};
   const hmap = {}; ((lastHealth && lastHealth.results) || []).forEach(h=>hmap[h.id]=h);
   const rmap = {}; ((lastReadiness && lastReadiness.results) || []).forEach(r=>rmap[r.id]=r);
-  el.innerHTML = cfg.employees.map(e=>{
-    const roles = Object.keys(roleNames).filter(r=>cfg.roles[r] && cfg.roles[r].employeeId===e.id)
-      .map(r=>roleNames[r]).join("、") || "替补";
-    const hh = hmap[e.id], rd = rmap[e.id];
-    let ready;
-    if(rd){
-      const stage = READY_STAGE[rd.stage] || rd.stage || "";
-      ready = `<div class="ready-row">${readyChip("已安装", rd.installed)}${readyChip("已登录", rd.loggedIn)}${readyChip("headless", rd.headlessOk)}${readyChip("完整任务", rd.fullTaskOk)}</div>
-        <div class="dim" style="margin-top:6px">${esc(stage)}${rd.detail ? " · " + esc(rd.detail) : ""}</div>`;
-    } else if(lastReadiness && lastReadiness.error){
-      ready = `<div class="dim" style="margin-top:6px">就绪检查不可用：${esc(lastReadiness.error)}</div>`;
-    } else {
-      ready = `<div class="dim" style="margin-top:6px">就绪检查中…（已安装 / 已登录 / headless / 完整任务）</div>`;
+  const smap = {}; ((lastStates && lastStates.states) || []).forEach(x=>smap[x.id]=x);
+  withSetScroll(()=>{
+    el.innerHTML = (cfg.employees || []).map(e=>{
+      const refs = empRoleRefs(e.id);
+      const roleTxt = refs.primary.length
+        ? refs.primary.map(r=>ROLE_NAMES[r]).join("、") + " 在岗"
+        : (refs.fallback.length
+            ? refs.fallback.map(r=>ROLE_NAMES[r]).join("、") + " 替补"
+            : "未上岗");
+      const hh = hmap[e.id], rd = rmap[e.id], st = smap[e.id];
+      const ready = empReady(e);
+      const [sCls, sTxt] = STATE_META[st && st.state] || STATE_META.unknown;
+      const sugg = st && (st.suggestions || []).length
+        ? st.suggestions.map(x=>String(x.detail||"")
+            .replace(/\b(planner|supervisor|executor|reviewer)\b/g, m=>ROLE_NAMES[m])).join("；")
+        : "";
+      const adm = lastAdmission[e.id];
+      return `<div class="row2 emp-card"><span class="emp-main">
+        <b>${esc(e.name || e.id)}</b>
+        <span class="state-line">
+          ${e.type==="manual" ? "" : `<span class="pill ${ready.cls}">${esc(ready.label)}</span>`}
+          <span class="pill ${sCls}">${esc(sTxt)}</span>
+          ${e.enabled===false ? '<span class="pill grey">已停用</span>' : ""}
+        </span>
+        <div class="dim emp-detail">${esc(e.id)} · ${esc(TYPE_NAMES[e.type] || e.type)} 型 · ${esc(roleTxt)}${e.model ? " · 模型 " + esc(e.model) : ""}</div>
+        ${empChips(e, rd, st)}
+        ${st && st.accountMasked ? `<div class="dim emp-detail">账号 ${esc(st.accountMasked)}（已脱敏）</div>` : ""}
+        ${st && st.detail ? `<div class="dim emp-detail">登录/额度：${esc(st.detail)}</div>` : ""}
+        ${sugg ? `<div class="dim emp-detail" style="color:var(--amber-text)">替补建议：${esc(sugg)}</div>` : ""}
+        ${empGuide(e, st)}
+        ${rd && rd.detail && e.type==="cli" && e.enabled!==false ? `<div class="dim emp-detail">就绪：${esc(READY_STAGE[rd.stage] || rd.stage || "")} · ${esc(rd.detail)}</div>` : ""}
+        ${hh && e.enabled!==false && e.type!=="manual" ? `<div class="dim emp-detail">${hh.ok ? "✓ 健康检查通过" : "✗ 健康检查：" + esc(hh.detail || "未通过")}</div>` : ""}
+        ${adm ? `<div class="dim emp-detail">最近准入：${adm.ok ? "✓ 通过" : (adm.refused ? "已拒绝（L5 未确认额度）" : "✗ 未通过")} · 测到 L${esc(adm.level)}${adm.ready && adm.ready.checkedAt ? " · " + esc(String(adm.ready.checkedAt).slice(0,16).replace("T"," ")) : ""}</div>` : ""}
+        ${e.command ? `<div class="dim emp-detail mono">${esc(e.command)}</div>` : ""}
+        ${e.notes ? `<div class="dim emp-detail">${esc(e.notes)}</div>` : ""}
+        </span>
+        <span class="emp-acts">
+          <button class="mini" data-act="edit" data-id="${esc(e.id)}">编辑</button>
+          <button class="mini" data-act="test" data-id="${esc(e.id)}">准入测试</button>
+          <button class="mini" data-act="${e.enabled===false ? "enable" : "disable"}" data-id="${esc(e.id)}">${e.enabled===false ? "启用" : "停用"}</button>
+          <button class="mini danger" data-act="delete" data-id="${esc(e.id)}">删除</button>
+        </span></div>`;
+    }).join("") || '<div class="empty-box">还没有员工，点「添加员工」建第一个</div>';
+  });
+}
+function setRoleMsg(html, kind){
+  const el = $("roleMsg");
+  if(el) el.innerHTML = html ? `<div class="${kind||"warn"}-box">${html}</div>` : "";
+}
+function empOptionLabel(e){
+  const bits = [e.name || e.id, TYPE_NAMES[e.type] || e.type];
+  if(e.enabled === false) bits.push("已停用");
+  else if(!empReady(e).ok) bits.push("未就绪");
+  return bits.join(" · ");
+}
+function eligibleForRole(role, e, currentId){
+  if(e.id === currentId) return true;
+  if(e.enabled === false) return false;
+  if((role === "reviewer" || role === "executor") && e.type !== "cli") return false;
+  return true;
+}
+function renderRoleList(){
+  const el = $("roleList");
+  if(!el || !setCache) return;
+  const cfg = setCache.cfg;
+  withSetScroll(()=>{
+    el.innerHTML = Object.keys(ROLE_NAMES).map(role=>{
+      const rv = cfg.roles[role] || {};
+      const queue = rv.fallback || [];
+      const fbItems = queue.map((id,i)=>{
+        const e = empById(id);
+        return `<div class="fb-item"><span class="grow">${i+1}. ${esc(e ? empOptionLabel(e) : id + "（未知员工）")}</span>
+          <button class="mini" data-fb="up" data-role="${role}" data-idx="${i}" ${i===0?"disabled":""}>上移</button>
+          <button class="mini" data-fb="down" data-role="${role}" data-idx="${i}" ${i===queue.length-1?"disabled":""}>下移</button>
+          <button class="mini danger" data-fb="remove" data-role="${role}" data-idx="${i}">移除</button></div>`;
+      }).join("");
+      return `<div class="row2 role-card"><span class="emp-main">
+        <b>${ROLE_NAMES[role]}岗</b>
+        <span class="dim"> ${role==="reviewer" ? "只列 CLI 型（审查要读本地文件）" : role==="executor" ? "只列 CLI 型（执行要动本地文件）" : ""}</span>
+        <div style="margin-top:8px"><span class="dd" data-role-dd="${role}"></span></div>
+        <div class="dim emp-detail">替补队列（主员工不可用时按序顶上）</div>
+        <div class="fb-list">${fbItems || '<div class="dim">队列为空</div>'}</div>
+        <div class="fb-add"><span class="dd" data-fb-dd="${role}"></span>
+          <button class="mini" data-fb="add" data-role="${role}">加入替补</button></div>
+        </span></div>`;
+    }).join("");
+    for(const role of Object.keys(ROLE_NAMES)){
+      const rv = cfg.roles[role] || {};
+      const opts = (cfg.employees || [])
+        .filter(e=>eligibleForRole(role, e, rv.employeeId))
+        .map(e=>({v:e.id, label:empOptionLabel(e) + (e.id===rv.employeeId ? "（当前）" : "")}));
+      const dd = el.querySelector(`[data-role-dd="${role}"]`);
+      if(dd && opts.length)
+        initDropdown(dd, opts, rv.employeeId, v=>roleSwap(role, v));
+      const cand = (cfg.employees || []).filter(e=>
+        e.id !== rv.employeeId && !(rv.fallback||[]).includes(e.id) &&
+        !((role==="reviewer"||role==="executor") && e.type!=="cli"));
+      const fdd = el.querySelector(`[data-fb-dd="${role}"]`);
+      if(fdd)
+        initDropdown(fdd, cand.length
+          ? cand.map(e=>({v:e.id, label:empOptionLabel(e)}))
+          : [{v:"", label:"没有可加的员工"}], cand.length ? cand[0].id : "");
     }
-    return `<div class="row2"><span class="grow"><b>${esc(e.name)}</b><br>
-      <span class="dim">${esc(e.id)} · ${esc(e.type)} · ${roles}${e.enabled===false?" · 已停用":""}</span>${ready}</span>
-      <span class="dim">${hh ? (hh.ok ? "✓ 健康" : "✗ " + esc(hh.detail||"")) : "检查中…"}</span></div>`;
-  }).join("");
+  });
+}
+function renderBackupList(){
+  const el = $("backupList");
+  if(!el) return;
+  withSetScroll(()=>{
+    if(lastBackups === null){ el.innerHTML = '<div class="sub2">读取中…</div>'; return; }
+    if(lastBackups.error){
+      el.innerHTML = `<div class="err-box">备份列表读取失败：${esc(lastBackups.error)}</div>`;
+      return;
+    }
+    const list = lastBackups.backups || [];
+    el.innerHTML = list.length ? list.map((b,i)=>`
+      <div class="row2 backup-row"><span class="emp-main">
+        <b>${i===0 ? "上一版 · " : ""}${esc(b.name)}</b>
+        <div class="dim emp-detail">${b.modifiedAt ? esc(String(b.modifiedAt).slice(0,19).replace("T"," ")) : ""}${b.sizeBytes ? " · " + Math.max(1, Math.round(b.sizeBytes/1024)) + " KB" : ""}</div>
+      </span><span class="emp-acts">
+        <button class="mini" data-backup="${esc(b.name)}">恢复此备份</button>
+      </span></div>`).join("")
+      : '<div class="empty-box">还没有配置备份（每次保存配置会自动备份上一版）</div>';
+  });
 }
 let lastQuotaHtml = null;
-async function renderSetEmployees(main, keepScroll){
-  if($("empList") && $("quotaList")){
-    /* 原地刷新：结构已在，只更新员工/额度列表，不重建容器、不塌缩高度 */
-    renderEmpList();
-    if(lastQuotaHtml !== null) $("quotaList").innerHTML = lastQuotaHtml;
-    restoreSetScroll(main, keepScroll);
-    return;
-  }
-  main.innerHTML = `<h3>员工与额度</h3><div class="sub2">健康与就绪检查后台刷新中，结果会推送更新</div>
-    <div id="empList"><div class="sub2">读取中…</div></div>
-    <div class="row2" style="border:none;padding-bottom:2px"><span class="grow"><b>额度</b><br>
-      <span class="dim">Antigravity 家庭组共享额度，后台异步刷新</span></span></div>
-    <div id="quotaList"><div class="sub2">读取中…</div></div>
-    <div class="sub2" style="margin-top:14px">换人：在派活高级配置里选，或决策卡一键切换；员工增删改 config.json 后重启生效。WorkBuddy 无额度接口，状态栏显示 —。</div>`;
-  renderEmpList();
-  const [health, q, readiness] = [await api.health_all(), await api.fetch_quota(),
-    api.employee_readiness ? await api.employee_readiness() : null];
-  if(setCat !== "employees" || !$("empList")) return;
-  lastHealth = health;
-  restoreSetScroll(main, keepScroll);
-  if(readiness) lastReadiness = readiness;
-  renderEmpList();
+function renderQuota(q){
+  const el = $("quotaList");
+  if(!el) return;
   let h = "";
-  if(!q.ok) h += `<div class="row2">${esc(q.error || "读取失败")}</div>`;
-  for(const g of q.groups || []){
+  if(!q || !q.ok) h += `<div class="row2">${esc((q && q.error) || "读取失败")}</div>`;
+  for(const g of (q && q.groups) || []){
     h += `<div class="row2"><b>${esc(g.name)}</b></div>`;
     for(const b of g.buckets || []){
       const pct = Math.round(b.remainingFraction * 100);
@@ -1050,7 +1446,436 @@ async function renderSetEmployees(main, keepScroll){
     }
   }
   lastQuotaHtml = h || '<div class="sub2">暂无额度数据</div>';
-  $("quotaList").innerHTML = lastQuotaHtml;
+  withSetScroll(()=>{ el.innerHTML = lastQuotaHtml; });
+}
+async function refreshEmployeeStates(){
+  if(typeof api.employee_states !== "function") return;
+  try{ lastStates = await api.employee_states(); }catch(e){ lastStates = null; }
+}
+async function fetchEmpExtras(){
+  const jobs = [
+    api.health_all().then(r=>{ lastHealth = r; }).catch(()=>{}),
+    api.fetch_quota().then(r=>renderQuota(r)).catch(()=>{}),
+    (typeof api.employee_readiness === "function"
+      ? api.employee_readiness().then(r=>{ lastReadiness = r; }).catch(()=>{})
+      : Promise.resolve()),
+    refreshEmployeeStates(),
+    (typeof api.list_config_backups === "function"
+      ? api.list_config_backups().then(r=>{
+          lastBackups = r && r.ok ? r : {error:(r && r.error) || "读取失败"};
+        }).catch(e=>{ lastBackups = {error:String(e)}; })
+      : Promise.resolve().then(()=>{ lastBackups = {error:"当前版本桥接不支持备份列表"}; })),
+  ];
+  await Promise.allSettled(jobs);
+  if(setCat !== "employees") return;
+  renderEmpList(); renderBackupList();
+}
+async function reloadCfgAndRender(){
+  setCache.cfg = await api.load_config();
+  await refreshEmployeeStates();
+  renderEmpList(); renderRoleList();
+}
+async function showOpError(title, msg){
+  await askDialog({title, body:String(msg || "操作没成功"), okLabel:"知道了"});
+}
+async function empAction(act, id, btn){
+  const e = empById(id);
+  if(!e) return;
+  if(act === "edit"){ openEmpForm("edit", id); return; }
+  if(act === "test"){ openAdmission(id, 3); return; }
+  if(act === "delete"){
+    const ok = await askDialog({title:`删除员工「${e.name || id}」？`,
+      body:"只删除配置条目，历史任务与审计记录保留。在岗或被替补队列引用的员工会被拒绝删除。",
+      okLabel:"删除", danger:true});
+    if(!ok) return;
+  }
+  if(btn) btn.disabled = true;
+  let r;
+  try{
+    r = act === "delete" ? await api.delete_employee(id)
+      : act === "enable" ? await api.enable_employee(id)
+      : await api.disable_employee(id);
+  }catch(err){ r = {ok:false, error:String(err)}; }
+  if(btn) btn.disabled = false;
+  if(!r || !r.ok){
+    await showOpError(act==="delete" ? "删除被拒绝" : act==="disable" ? "停用被拒绝" : "操作失败",
+      (r && r.error) || "没成功，配置未改动");
+    return;
+  }
+  await reloadCfgAndRender();
+  const warns = (r.info && r.info.warnings) || [];
+  toast(act==="delete" ? "员工已删除" : act==="enable" ? "已启用" : "已停用");
+  if(warns.length) setRoleMsg(warns.map(esc).join("<br>"), "warn");
+}
+async function roleSwap(role, empId){
+  const e = empById(empId);
+  if(e && !empReady(e).ok){
+    const ok = await askDialog({title:"该员工未就绪",
+      body:`「${e.name || empId}」还没通过准入测试（未就绪不能上岗）。仍要换到${ROLE_NAMES[role]}岗吗？建议先跑准入测试 L3 以上。`,
+      okLabel:"仍要换人"});
+    if(!ok){ renderRoleList(); return; }
+  }
+  let r;
+  try{ r = await api.swap_role(role, empId); }
+  catch(err){ r = {ok:false, error:String(err)}; }
+  if(!r || !r.ok){
+    setRoleMsg(esc((r && r.error) || "换人没成功，岗位保持原样"), "err");
+    renderRoleList();
+    return;
+  }
+  await reloadCfgAndRender();
+  const warns = (r.info && r.info.warnings) || [];
+  setRoleMsg(warns.length ? warns.map(esc).join("<br>") : "", "warn");
+  toast(`${ROLE_NAMES[role]}岗已换人`);
+}
+async function fallbackOp(role, queue){
+  let r;
+  try{ r = await api.update_fallback_queue(role, queue); }
+  catch(err){ r = {ok:false, error:String(err)}; }
+  if(!r || !r.ok){
+    setRoleMsg(esc((r && r.error) || "替补队列没改成，保持原样"), "err");
+    renderRoleList();
+    return;
+  }
+  await reloadCfgAndRender();
+  const warns = (r.info && r.info.warnings) || [];
+  setRoleMsg(warns.length ? warns.map(esc).join("<br>") : "", "warn");
+  toast("替补队列已更新");
+}
+async function backupRestore(name){
+  const ok = await askDialog({title:name ? "恢复这个备份？" : "恢复上一版配置？",
+    body:"当前配置会先自动备份（恢复本身可再恢复回来），然后用备份覆盖。运行中任务用的是建任务时的快照，不受影响。",
+    okLabel:"恢复"});
+  if(!ok) return;
+  let r;
+  try{ r = await api.restore_config_backup(name || null); }
+  catch(err){ r = {ok:false, error:String(err)}; }
+  if(!r || !r.ok){
+    await showOpError("恢复失败", (r && r.error) || "配置未改动");
+    return;
+  }
+  await reloadCfgAndRender();
+  await fetchEmpExtras();
+  toast("配置已恢复");
+}
+/* ---------- 添加/编辑员工表单 ---------- */
+function fieldHtml(id, label, value, opts){
+  opts = opts || {};
+  const input = opts.textarea
+    ? `<textarea id="${id}" placeholder="${esc(opts.ph||"")}">${esc(value||"")}</textarea>`
+    : `<input type="${opts.number ? "number" : "text"}" id="${id}" value="${esc(value ?? "")}"
+        placeholder="${esc(opts.ph||"")}" ${opts.disabled ? "disabled" : ""} ${opts.min ? `min="${opts.min}"` : ""}>`;
+  return `<div class="field ${opts.full ? "full" : ""}" ${opts.types ? `data-types="${opts.types}"` : ""}>
+    <label for="${id}">${esc(label)}</label>${input}
+    ${opts.hint ? `<div class="hint">${esc(opts.hint)}</div>` : ""}</div>`;
+}
+function openEmpForm(mode, id){
+  const e = mode === "edit" ? empById(id) : null;
+  if(mode === "edit" && !e) return;
+  formCtx = {mode, id: e ? e.id : null};
+  const v = e || {name:"",id:"",type:"cli",enabled:true,command:"",stdinFile:"",
+    model:"",effort:"",healthCheck:"",expiryDate:"",baseUrl:"",apiKeyEnv:"",
+    envNames:[],timeouts:{},account:"",notes:""};
+  const st = (setCache && setCache.cfg.settings) || {};
+  const box = $("dlgBox");
+  box.classList.add("wide-form");
+  $("dlg").classList.add("open");
+  box.innerHTML = `<h2>${mode==="edit" ? "编辑员工" : "添加员工"}</h2>
+    <div class="sub2">${mode==="edit" ? "ID 创建后不可改；改动保存后立即生效" : "先校验、再确认权限警告、然后保存；保存后跑准入测试，通过了才能上岗"}</div>
+    <div id="formMsg"></div>
+    <div class="form-grid">
+      ${fieldHtml("f-name","名称",v.name,{ph:"比如 WorkBuddy"})}
+      ${fieldHtml("f-id","ID（唯一，创建后不可改）",v.id,{ph:"比如 codebuddy",disabled:mode==="edit",
+        hint:mode==="edit" ? "要换 ID 请新建员工再删旧的" : "只许字母/数字/下划线/连字符，以字母或数字开头"})}
+      <div class="field"><label>类型</label><span class="dd" id="f-type"></span>
+        <div class="hint">CLI 能动本地文件；API 纯文本；Manual 人工投递</div></div>
+      <div class="field"><label>启用状态</label>
+        <label class="check-line"><input type="checkbox" id="f-enabled" ${v.enabled===false?"":"checked"}>
+        <span>启用（停用员工不能上岗；在岗员工不能直接停用）</span></label></div>
+      ${fieldHtml("f-command","命令模板",v.command,{full:true,textarea:true,types:"cli",
+        ph:"比如 codebuddy -p -y --model {model}",
+        hint:"占位符只许 {model} {effort} {prompt} {cwd} {promptFile}；命令按当前 OS 账户权限执行，不是沙箱"})}
+      ${fieldHtml("f-health","健康检查命令",v.healthCheck,{types:"cli",ph:"比如 codebuddy --version"})}
+      ${fieldHtml("f-stdin","提示词文件 stdinFile",v.stdinFile,{types:"cli",ph:"比如 executor-prompt.txt",
+        hint:"只许文件名，不许带路径"})}
+      ${fieldHtml("f-baseurl","API 地址 baseUrl",v.baseUrl,{full:true,types:"api",ph:"https://api.example.com/v1"})}
+      ${fieldHtml("f-apikeyenv","API Key 环境变量名",v.apiKeyEnv,{types:"api",ph:"AGENT_LOOP_API_KEY",
+        hint:"只填变量名，Key 本身放系统环境变量，绝不写进配置"})}
+      ${fieldHtml("f-model","模型 model",v.model,{types:"cli api",ph:"比如 deepseek-v4.1-flash"})}
+      ${fieldHtml("f-effort","力度 effort",v.effort,{types:"cli api",ph:"比如 low"})}
+      ${fieldHtml("f-account","账号（只用于脱敏展示）",v.account,{ph:"可留空；展示时自动打码"})}
+      ${fieldHtml("f-expiry","到期日 expiryDate",v.expiryDate,{ph:"YYYY-MM-DD，可留空"})}
+      ${fieldHtml("f-envnames","环境变量名 envNames（逗号分隔）",(v.envNames||[]).join(", "),{full:true,
+        ph:"比如 BACKUP_CLI_HOME, MY_PROXY",
+        hint:"只存变量名、不存值；值放系统环境变量，运行时按名解析。含 = 的 NAME=value 不接受"})}
+      ${fieldHtml("f-healthms","员工级健康超时 healthMs（毫秒）",(v.timeouts||{}).healthMs ?? "",
+        {number:true,min:1000,hint:`留空用全局 healthTimeoutMs（当前 ${st.healthTimeoutMs ?? 15000}）；与任务级超时分开`})}
+      ${fieldHtml("f-taskms","员工级任务超时 taskMs（毫秒）",(v.timeouts||{}).taskMs ?? "",
+        {number:true,min:1000,hint:`留空用全局 taskTimeoutMs（当前 ${st.taskTimeoutMs ?? 1800000}）；与健康超时分开`})}
+      ${fieldHtml("f-notes","备注",v.notes,{full:true,textarea:true,ph:"这个员工干什么、有什么坑"})}
+    </div>
+    <div class="warn-box"><label class="check-line">
+      <input type="checkbox" id="f-confirm">
+      <span>我确认：保存的命令将按当前 OS 账户权限执行，不是沙箱。只填自己信任的 CLI 命令。</span>
+    </label></div>
+    <div class="acts" style="flex-wrap:wrap">
+      <button class="chip" id="f-cancel">取消</button>
+      <button class="chip" id="f-validate">校验</button>
+      <button class="chip" id="f-test" ${mode==="edit" ? "" : "disabled"}>准入测试</button>
+      <button class="go" id="f-save">${mode==="edit" ? "保存修改" : "保存员工"}</button>
+    </div>
+    <div class="hint" style="font-size:12px;color:var(--muted);margin-top:8px">准入测试测的是已保存的配置，未保存的改动不参与。${mode==="edit" ? "" : "保存成功后即可在这里跑准入测试。"}</div>`;
+  const typeDd = $("f-type");
+  const toggleTypes = t=>{
+    box.querySelectorAll("[data-types]").forEach(el=>{
+      el.style.display = el.dataset.types.split(" ").includes(t) ? "" : "none";
+    });
+  };
+  initDropdown(typeDd, [{v:"cli",label:"CLI"},{v:"api",label:"API"},{v:"manual",label:"Manual"}],
+    v.type || "cli", toggleTypes);
+  toggleTypes(v.type || "cli");
+  $("f-cancel").onclick = dlgCancel;
+  $("f-validate").onclick = ()=>validateEmpForm(true);
+  $("f-save").onclick = saveEmpForm;
+  $("f-test").onclick = ()=>{ if(formCtx && formCtx.id) openAdmission(formCtx.id, 3); };
+  const nameInp = $("f-name");
+  if(nameInp) nameInp.focus();
+}
+function collectEmpForm(){
+  const val = id=>{ const el=$(id); return el ? el.value.trim() : ""; };
+  const timeouts = {};
+  const hms = val("f-healthms"), tms = val("f-taskms");
+  if(hms) timeouts.healthMs = Number(hms);
+  if(tms) timeouts.taskMs = Number(tms);
+  return {
+    id: formCtx.mode === "edit" ? formCtx.id : val("f-id"),
+    name: val("f-name") || val("f-id"),
+    type: $("f-type").dataset.value || "cli",
+    enabled: $("f-enabled").checked,
+    command: val("f-command"), stdinFile: val("f-stdin"),
+    model: val("f-model"), effort: val("f-effort"),
+    healthCheck: val("f-health"), expiryDate: val("f-expiry"),
+    baseUrl: val("f-baseurl"), apiKeyEnv: val("f-apikeyenv"),
+    account: val("f-account"), notes: val("f-notes"),
+    envNames: val("f-envnames").split(/[,，\s]+/).filter(Boolean),
+    timeouts,
+  };
+}
+function setFormMsg(html, kind){
+  const el = $("formMsg");
+  if(el) el.innerHTML = html ? `<div class="${kind}-box">${html}</div>` : "";
+}
+async function validateEmpForm(showOk){
+  const emp = collectEmpForm();
+  let problems = [];
+  if(formCtx.mode === "add" && empById(emp.id))
+    problems.push(`员工 id 已存在: ${emp.id}（id 必须唯一）`);
+  if(typeof api.validate_employee === "function"){
+    try{
+      const r = await api.validate_employee(emp);
+      problems = problems.concat((r && r.problems) || []);
+    }catch(e){ problems.push("校验调用失败：" + String(e)); }
+  }
+  if(problems.length){
+    setFormMsg("<b>校验没通过，先改这些：</b><ul>" +
+      problems.map(x=>`<li>${esc(x)}</li>`).join("") + "</ul>", "err");
+    return {emp, problems};
+  }
+  if(showOk) setFormMsg("校验通过，可以保存。", "ok");
+  return {emp, problems};
+}
+async function saveEmpForm(){
+  const btn = $("f-save");
+  const {emp, problems} = await validateEmpForm(false);
+  if(problems.length) return;
+  if(!$("f-confirm").checked){
+    setFormMsg("保存前请先勾选确认：命令将按当前 OS 账户权限执行，不是沙箱。", "warn");
+    $("f-confirm").focus();
+    return;
+  }
+  btn.disabled = true; btn.textContent = "保存中…";
+  let r;
+  try{
+    if(formCtx.mode === "add") r = await api.add_employee(emp);
+    else{
+      const patch = Object.assign({}, emp); delete patch.id;
+      r = await api.update_employee(formCtx.id, patch);
+    }
+  }catch(err){ r = {ok:false, error:String(err)}; }
+  btn.disabled = false;
+  btn.textContent = formCtx.mode === "add" ? "保存员工" : "保存修改";
+  if(!r || !r.ok){
+    setFormMsg("<b>保存失败，配置未改动：</b>" + esc((r && r.error) || "未知错误"), "err");
+    toast("保存失败，没假装成功", true);
+    return;
+  }
+  const wasAdd = formCtx.mode === "add";
+  formCtx = {mode:"edit", id:emp.id};
+  $("f-id").value = emp.id; $("f-id").disabled = true;
+  $("f-save").textContent = "保存修改";
+  $("f-test").disabled = false;
+  $("f-confirm").checked = false;
+  const warns = (r.info && r.info.warnings) || [];
+  setFormMsg((wasAdd ? "员工已保存。下一步跑准入测试，L3 以上通过才算就绪、才能上岗。"
+                      : "修改已保存，立即生效。") +
+    (warns.length ? "<br>" + warns.map(esc).join("<br>") : ""), "ok");
+  await reloadCfgAndRender();
+  toast(wasAdd ? "员工已添加" : "员工已更新");
+}
+/* ---------- 准入五层测试 ---------- */
+function admissionRows(result, running, level){
+  const byLevel = {};
+  ((result && result.levels) || []).forEach(x=>byLevel[x.level] = x);
+  return LEVEL_META.map(([lv,name,note])=>{
+    const r = byLevel["L"+lv];
+    let icon, cls;
+    if(r && r.ok === true){ icon="✓"; cls="ok"; }
+    else if(r && r.ok === false){ icon="✗"; cls="bad"; }
+    else if(r){ icon="—"; cls=""; }
+    else if(running && lv <= level){ icon="◐"; cls=""; }
+    else { icon="○"; cls=""; }
+    const detail = r ? r.detail : (lv > level ? "本次不测这一层" : note);
+    return `<div class="level-row"><span class="${cls}" style="font-weight:700;width:18px;text-align:center">${icon}</span>
+      <span class="grow"><b>L${lv} ${esc(name)}</b><br><span class="dim">${esc(detail)}</span>
+      ${r && r.durationMs ? `<span class="dim"> · ${esc(r.durationMs)}ms</span>` : ""}</span></div>`;
+  }).join("");
+}
+function openAdmission(id, level, confirmed){
+  const e = empById(id);
+  if(!e) return;
+  admissionCtx = {id, level: level || 3, running:false, confirmed:!!confirmed, error:""};
+  formCtx = null;
+  const box = $("dlgBox");
+  box.classList.add("wide-form");
+  $("dlg").classList.add("open");
+  const prev = lastAdmission[id];
+  box.innerHTML = `<h2>准入测试 · ${esc(e.name || id)}</h2>
+    <div class="sub2">${esc(id)} · ${esc(TYPE_NAMES[e.type] || e.type)} 型 · 五层逐层测，前置层不过后续跳过。L3/L4 会真实调用员工、耗少量额度；L5 完整任务需先确认额度。</div>
+    <div id="admMsg"></div>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
+      <span>测到</span><span class="dd" id="adm-level"></span>
+      <button class="go" id="adm-start">开始测试</button>
+      <button class="chip" id="adm-close">关闭</button>
+    </div>
+    <div id="admRows">${admissionRows(prev, false, admissionCtx.level)}</div>
+    <div class="hint" style="font-size:12px;color:var(--muted);margin-top:8px">结果后台推送更新；通过结论会落盘到员工 ready，未就绪员工不能上岗。</div>`;
+  initDropdown($("adm-level"),
+    LEVEL_META.map(([lv,name])=>({v:String(lv),
+      label:`L${lv} ${name}${lv===3||lv===4 ? "（耗少量额度）" : lv===5 ? "（需确认额度）" : ""}`})),
+    String(admissionCtx.level),
+    v=>{ admissionCtx.level = parseInt(v);
+         admissionCtx.confirmed = false;
+         $("admRows").innerHTML = admissionRows(lastAdmission[id], false, admissionCtx.level); });
+  $("adm-close").onclick = dlgCancel;
+  $("adm-start").onclick = ()=>startAdmission();
+}
+async function startAdmission(){
+  if(!admissionCtx || admissionCtx.running) return;
+  const {id, level} = admissionCtx;
+  if(level === 5 && !admissionCtx.confirmed){
+    const ok = await askDialog({title:"确认消耗额度跑 L5？",
+      body:"L5 完整任务会真实调用该员工跑一个小任务并校验产物，会消耗额度。确认后开始。",
+      okLabel:"确认消耗，开始"});
+    if(!ok){ openAdmission(id, 5, false); return; }
+    openAdmission(id, 5, true);
+  }
+  admissionCtx.running = true;
+  const btn = $("adm-start");
+  if(btn){ btn.disabled = true; btn.textContent = "测试中…"; }
+  $("admRows").innerHTML = admissionRows(null, true, admissionCtx.level);
+  let r;
+  try{ r = await api.test_employee(id, admissionCtx.level, !!admissionCtx.confirmed); }
+  catch(err){ r = {ok:false, error:String(err)}; }
+  if(!r || (!r.ok && !r.result)){
+    admissionCtx.running = false;
+    const msg = $("admMsg");
+    if(msg) msg.innerHTML = `<div class="err-box">测试没启动：${esc((r && r.error) || "未知错误")}</div>`;
+    if(btn){ btn.disabled = false; btn.textContent = "开始测试"; }
+    $("admRows").innerHTML = admissionRows(lastAdmission[id], false, admissionCtx.level);
+    return;
+  }
+  if(r.result) onAdmissionResult(r.result);
+  /* pending：等 admission 事件推送 onAdmissionResult */
+}
+function onAdmissionResult(result){
+  if(!result || !result.employeeId) return;
+  lastAdmission[result.employeeId] = result;
+  const local = empById(result.employeeId);
+  if(local && result.ready) local.ready = result.ready; /* config 事件到之前先本地回写 */
+  if(admissionCtx && admissionCtx.id === result.employeeId){
+    admissionCtx.running = false;
+    const rows = $("admRows"), btn = $("adm-start"), msg = $("admMsg");
+    if(rows) rows.innerHTML = admissionRows(result, false, admissionCtx.level);
+    if(btn){ btn.disabled = false; btn.textContent = "再测一次"; }
+    if(msg) msg.innerHTML = result.ok
+      ? `<div class="ok-box">准入通过（测到 L${esc(result.level)}），ready 已落盘。</div>`
+      : `<div class="err-box">${result.refused ? "L5 未确认额度，已拒绝执行。" : "准入未通过，看下面哪层挂了。"}${result.error ? " " + esc(result.error) : ""}</div>`;
+  }
+  renderEmpList();
+  toast(result.ok ? "准入测试通过" : "准入测试未通过", !result.ok);
+}
+async function renderSetEmployees(main, keepScroll){
+  if($("empList") && $("quotaList") && $("roleList")){
+    /* 原地刷新：结构已在，只更新各列表，不重建容器、不塌缩高度、保留滚动 */
+    renderEmpList(); renderRoleList(); renderBackupList();
+    if(lastQuotaHtml !== null) $("quotaList").innerHTML = lastQuotaHtml;
+    restoreSetScroll(main, keepScroll);
+    return;
+  }
+  main.innerHTML = `<h3>员工与额度</h3>
+    <div class="sub2">员工增删改、岗位更换、替补队列、登录状态与配置备份都在这里，保存后立即生效。健康与就绪检查后台刷新，结果推送更新。</div>
+    <div class="sec-head" style="margin-top:4px"><h4>员工</h4><span class="sp"></span>
+      <button class="mini" id="empRecheck">重新检测</button>
+      <button class="mini primary" id="empAdd">＋ 添加员工</button></div>
+    <div id="empList"><div class="sub2">读取中…</div></div>
+    <div class="sec-head"><h4>岗位与替补</h4></div>
+    <div class="sub2">换人/替补只影响之后新建的任务；运行中任务用建任务时的配置快照，不受影响。未就绪员工不能上岗，先跑准入测试。</div>
+    <div id="roleMsg"></div>
+    <div id="roleList"></div>
+    <div class="sec-head"><h4>额度</h4></div>
+    <div class="sub2">Antigravity 家庭组共享额度，后台异步刷新。WorkBuddy 无额度接口，状态栏显示 —。</div>
+    <div id="quotaList"><div class="sub2">读取中…</div></div>
+    <div class="sec-head"><h4>配置备份</h4><span class="sp"></span>
+      <button class="mini" id="backupRestorePrev">恢复上一版</button></div>
+    <div class="sub2">每次保存配置会自动备份上一版；恢复前会先备份当前版，恢复本身可再恢复回来。</div>
+    <div id="backupList"><div class="sub2">读取中…</div></div>`;
+  $("empAdd").onclick = ()=>openEmpForm("add");
+  $("empRecheck").onclick = async ev=>{
+    ev.currentTarget.disabled = true;
+    toast("重新检测中…");
+    await fetchEmpExtras();
+    ev.currentTarget.disabled = false;
+    toast("检测已刷新");
+  };
+  $("backupRestorePrev").onclick = ()=>backupRestore(null);
+  $("empList").onclick = ev=>{
+    const btn = ev.target.closest("[data-act]");
+    if(btn) empAction(btn.dataset.act, btn.dataset.id, btn);
+  };
+  $("roleList").onclick = ev=>{
+    const btn = ev.target.closest("[data-fb]");
+    if(!btn || btn.disabled) return;
+    const role = btn.dataset.role;
+    const queue = [...(((setCache.cfg.roles[role]||{}).fallback) || [])];
+    const idx = parseInt(btn.dataset.idx);
+    if(btn.dataset.fb === "add"){
+      const dd = $("roleList").querySelector(`[data-fb-dd="${role}"]`);
+      const v = dd && dd.dataset.value;
+      if(!v){ toast("没有可加的员工", true); return; }
+      queue.push(v);
+    } else if(btn.dataset.fb === "remove") queue.splice(idx, 1);
+    else if(btn.dataset.fb === "up") [queue[idx-1], queue[idx]] = [queue[idx], queue[idx-1]];
+    else if(btn.dataset.fb === "down") [queue[idx+1], queue[idx]] = [queue[idx], queue[idx+1]];
+    fallbackOp(role, queue);
+  };
+  $("backupList").onclick = ev=>{
+    const btn = ev.target.closest("[data-backup]");
+    if(btn) backupRestore(btn.dataset.backup);
+  };
+  renderEmpList(); renderRoleList(); renderBackupList();
+  restoreSetScroll(main, keepScroll);
+  await fetchEmpExtras();
+  if(setCat !== "employees" || !$("empList")) return;
   restoreSetScroll(main, keepScroll);
 }
 const MEM_STATUS = {active:["green","已确认"], confirmed:["green","已确认"],
@@ -1247,7 +2072,7 @@ function renderSetData(main){
     </div>`;
 }
 function renderSetAbout(main){
-  const ver = (setCache.state && setCache.state.version) || "v3.0.2";
+  const ver = (setCache.state && setCache.state.version) || "v3.1";
   main.innerHTML = `<h3>关于</h3><div class="sub2">AgentLoopPlatform ${esc(ver)}</div>
     <div class="row2"><span class="grow">以验收契约为核心、由真实 CLI 员工组成的自动化任务交付平台<br>
       <span class="dim">你当老板定目标，监工拆活派活，执行干活，审查按验收标准把关。</span></span></div>
@@ -1417,15 +2242,25 @@ window.__bridgeEvent = (ev) => {
   }
   if(ev.type === "memory_changed" && setCat === "memory")
     renderSetCat($("setMain") ? $("setMain").scrollTop : 0);
+  if(ev.type === "admission"){
+    onAdmissionResult(ev.result);
+    return; /* 准入结果只更新测试弹窗与员工卡；ready 落盘的 config 事件随后到 */
+  }
   if(ev.type === "health"){
     lastHealth = {ok:true, results:ev.results || []};
-    if(setCat === "employees") renderEmpList();
+    if(setCat === "employees"){
+      renderEmpList();
+      refreshEmployeeStates().then(()=>{ if(setCat === "employees") renderEmpList(); });
+    }
     return; /* 健康推送只更新员工列表，不整页重渲染 */
   }
   if(ev.type === "quota") return; /* 额度已由页面读取渲染，推送不重绘 */
   if(ev.type === "readiness"){
     lastReadiness = {ok:!ev.error, pending:false, results:ev.results || [], error:ev.error};
-    if(setCat === "employees") renderEmpList();
+    if(setCat === "employees"){
+      renderEmpList();
+      refreshEmployeeStates().then(()=>{ if(setCat === "employees") renderEmpList(); });
+    }
     return; /* 只更新员工列表，不触发整页刷新，避免重复探活 */
   }
   if(ev.type === "config") themeInit = false; /* 设置窗口改主题/左栏宽，主窗口跟随 */

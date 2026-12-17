@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
 import time
@@ -44,6 +45,29 @@ _RE_SLUG_BAD = re.compile(r"[^a-z0-9一-龥]+")
 _RE_VERDICT = re.compile(r"\b(PASS|FAIL)\b")
 VALID_REVIEW_VERDICTS = ("PASS", "NEEDS_REVISION", "FAIL")
 VALID_EMPLOYEE_TYPES = ("cli", "api", "manual")
+# v3.1 员工管理：可写字段白名单（id 只能在 add 时定，update 不可改；
+# env 是旧形式入口，写入时一律迁移为 envNames 变量名列表，见
+# add_employee/update_employee 的迁移说明）。apiKey/token 等密钥字段
+# 不在白名单内，配置里永远只存环境变量名。
+EMPLOYEE_WRITABLE_FIELDS = frozenset({
+    "name", "type", "enabled", "command", "stdinFile", "model", "effort",
+    "healthCheck", "expiryDate", "notes", "baseUrl", "apiKeyEnv",
+    "envNames", "env", "timeouts", "account",
+})
+EMPLOYEE_TIMEOUT_KEYS = frozenset({"healthMs", "taskMs"})
+ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+EMPLOYEE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+CONFIG_BACKUP_KEEP = 10
+_SECRET_VALUE_RES = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._-]{16,}", re.IGNORECASE),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\."),
+)
 ALLOWED_COMMAND_PLACEHOLDERS = frozenset({"model", "effort", "prompt", "cwd", "promptFile"})
 _RE_CMD_PLACEHOLDER = re.compile(r"\{([^{}]+)\}")
 
@@ -477,6 +501,13 @@ def merge_config_defaults(cfg):
             roles[role] = base
     cfg["roles"] = roles
     for _e in cfg.get("employees", []):
+        if isinstance(_e, dict):
+            # v3.1: 旧 config 补 ready/envNames 默认（不迁移旧 env 的值，
+            # 迁移只发生在 add/update 写入时，见员工管理段说明）
+            _e.setdefault("envNames", [])
+            if not isinstance(_e.get("ready"), dict):
+                _e["ready"] = {"status": "untested", "level": 0,
+                               "checkedAt": "", "detail": ""}
         if _e.get("id") == "agy" and "-p {prompt}" in (_e.get("command") or ""):
             _e["command"] = "agy --model {model} --effort {effort} --dangerously-skip-permissions --mode auto"
             _e["stdinFile"] = "supervisor-prompt.txt"
@@ -500,8 +531,12 @@ def validate_config_dict(data):
     for key in ("employees", "mcpServers", "connectors"):
         if key in data and not isinstance(data[key], list):
             raise ValueError(f"配置段 {key} 必须是列表")
+    seen_ids = set()
     for emp in data.get("employees") or []:
         validate_employee_config(emp)
+        if emp.get("id") in seen_ids:
+            raise ValueError(f"员工 id 重复: {emp.get('id')}")
+        seen_ids.add(emp.get("id"))
     merged = merge_config_defaults(data)
     for role_name in ("executor", "reviewer"):
         emp_id = (merged.get("roles", {}).get(role_name) or {}).get("employeeId")
@@ -725,10 +760,23 @@ def read_events(task_dir_path, limit=500):
     return events
 
 
-def save_config(cfg, config_path=None):
+def save_config(cfg, config_path=None, backup=True):
+    """原子保存配置；覆盖已有文件前先备份时间戳副本（v3.1，保留最近
+    CONFIG_BACKUP_KEEP 份，见 list_config_backups/restore_config_backup）。
+    内容与磁盘一致时不备份，避免无谓 churn。备份失败不挡保存本身？
+    不——备份是恢复保障，失败时抛错让调用方明确报错、旧配置原样保留。
+    """
     p = Path(config_path) if config_path else default_config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(p, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+    content = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+    if backup and p.is_file():
+        try:
+            current = p.read_text(encoding="utf-8")
+        except OSError:
+            current = None
+        if current is not None and current != content:
+            _backup_config_file(p)
+    atomic_write_text(p, content)
     return p
 
 
@@ -749,14 +797,26 @@ def tasks_root(cfg, config_path=None):
     return p if p.is_absolute() else base / p
 
 
-def swap_role(cfg, role, employee_id):
-    """一键换人：把 employee_id 设为某工位主员工，旧主员工自动进替补队列头部。"""
+def swap_role(cfg, role, employee_id, config_path=None):
+    """一键换人：把 employee_id 设为某工位主员工，旧主员工自动进替补队列头部。
+
+    v3.1: 停用员工不上岗（enabled=false 直接拒绝，先启用再换）；
+    reviewer/executor 只许具备本地文件能力的 CLI 型（经
+    validate_employee_config 的能力校验）；同人兼多岗不拒绝，
+    在返回的 warnings 里明示。config_path 给定时写 config 审计
+    （config-audit.jsonl）；桥接层走候选副本+事务提交，提交成功后
+    再用返回的 audit 载荷落审计，避免写盘失败却留假审计。
+    """
     r = cfg["roles"].get(role)
     if r is None:
         raise ValueError(f"未知工位: {role}（可选 planner/supervisor/executor/reviewer）")
     emp = get_employee(cfg, employee_id)
     if emp is None:
         raise ValueError(f"未知员工: {employee_id}")
+    if emp.get("enabled") is False:
+        raise ValueError(
+            f"员工 {employee_id} 已停用（enabled=false），停用员工不上岗；"
+            "请先启用再换人")
     if role in ("executor", "reviewer"):
         validate_employee_config(emp, role=role)
     old = r.get("employeeId")
@@ -778,7 +838,26 @@ def swap_role(cfg, role, employee_id):
             r["fallback"] = fb
     else:
         r["fallback"] = ([old] + fb) if old and old != employee_id else fb
-    return {"role": role, "from": old, "to": employee_id, "fallback": list(r["fallback"])}
+    warnings = []
+    other_roles = [name for name, rv in (cfg.get("roles") or {}).items()
+                   if name != role and isinstance(rv, dict)
+                   and rv.get("employeeId") == employee_id]
+    if other_roles:
+        warnings.append(
+            f"员工 {employee_id} 同时担任 {role} 与 "
+            f"{'、'.join(sorted(other_roles))}（兼岗）：额度/登录问题会"
+            "同时影响这些工位，且监工与审查同人时独立性打折")
+    info = {"role": role, "from": old, "to": employee_id,
+            "fallback": list(r["fallback"]), "warnings": warnings,
+            "audit": {"action": "swap_role",
+                      "detail": {"role": role, "from": old,
+                                 "to": employee_id,
+                                 "fallback": list(r["fallback"]),
+                                 "warnings": warnings}}}
+    if config_path:
+        info["auditEntry"] = append_config_audit(
+            config_path, "swap_role", info["audit"]["detail"])
+    return info
 
 
 def is_auth_quota_error(text):
@@ -1178,15 +1257,25 @@ def build_child_env(extra=None):
 
 
 def _employee_declared_env(employee):
-    """员工配置显式声明的 env（dict 或 "K=V" 行列表），无则 {}。"""
+    """员工子进程要注入的环境变量（名->值），无则 {}。
+
+    v3.1 两种来源合并：旧 env（dict 或 "K=V" 行，兼容读取）打底；
+    新 envNames 只存变量名，值在运行时从平台进程环境按名解析
+    （配置里不落值），同名时 envNames 解析值优先。envNames 里
+    平台环境不存在的名字不注入（准入测试/状态分类会报缺失）。
+    """
     raw = (employee or {}).get("env")
+    env = {}
     if isinstance(raw, dict):
-        return {str(k): str(v) for k, v in raw.items() if v is not None}
-    if isinstance(raw, (list, tuple)):
-        return parse_env_lines("\n".join(str(x) for x in raw))
-    if isinstance(raw, str) and raw.strip():
-        return parse_env_lines(raw)
-    return {}
+        env = {str(k): str(v) for k, v in raw.items() if v is not None}
+    elif isinstance(raw, (list, tuple)):
+        env = parse_env_lines("\n".join(str(x) for x in raw))
+    elif isinstance(raw, str) and raw.strip():
+        env = parse_env_lines(raw)
+    for name in (employee or {}).get("envNames") or []:
+        if isinstance(name, str) and name in os.environ:
+            env[name] = os.environ[name]
+    return env
 
 def spawn_with_timeout(command, cwd=None, timeout_ms=None, env=None, on_output=None):
     """带超时的 shell 子进程。永不因非零退出码抛异常。
@@ -1614,6 +1703,13 @@ def validate_employee_config(employee_config: dict[str, Any], role: str | None =
         if role == "reviewer" and not caps.get("can_review"):
             raise ValueError(f"{emp_type} 型员工 {emp_id} 无法读取本地文件，不能担任 reviewer")
 
+    # v3.1: env/envNames/apiKeyEnv 只许变量名，疑似密钥值一律拒绝
+    # 落盘（桥接层整表 save_config 也走这里，堵住绕过员工接口的路径）。
+    env_problems = _employee_env_problems(employee_config)
+    if env_problems:
+        raise ValueError(f"员工 {emp_id} 的环境变量配置不合法: "
+                         + "；".join(env_problems))
+
     return employee_config
 
 
@@ -1807,6 +1903,1005 @@ def employee_readiness(cfg, tasks_dir=None, run_health=True):
         })
     return out
 
+
+
+# ---------- v3.1: 员工管理原子接口 / 准入五层 / 配置备份审计 ----------
+#
+# 设计决定（切片1）：
+# - 原子接口只改传入的 cfg dict（与 swap_role 一致），不自己落盘；
+#   桥接层在候选副本上调用、事务提交成功后再落审计。直接调用方
+#   可传 config_path=... 让接口顺带写 config-audit.jsonl。
+# - env 迁移：旧 env（dict / "K=V" 行）兼容读取（_employee_declared_env
+#   仍解析其值）；任何经 add/update 的写入一律转成 envNames 变量名
+#   列表并删掉 env 字段——值从此只活在平台进程环境里，运行时按名
+#   解析。旧 dict 里的非密钥值会被丢弃并在 warnings 明示，疑似密钥
+#   值直接拒绝（不静默吞掉，避免用户以为密钥已保存）。
+# - ready 字段：{status, level, checkedAt, detail}，add 时为 untested，
+#   test_employee 后更新为最高通过层（installed/headless_ok/file_ok/
+#   full_task_ok 或 failed_l<N>）。employee_readiness 的实时分级不变，
+#   ready 是落盘的历史结论，两者互补。
+# - 审计：config 同目录 config-audit.jsonl（append-only，一行一条
+#   {ts, action, detail}）；detail 写入前脱敏（密钥类键丢弃、account
+#   打码）。任务级 audit.json/events.jsonl 不动。
+# - 备份：save_config 覆盖前自动备份到 config-backups/（保留最近
+#   CONFIG_BACKUP_KEEP 份）；restore 先备份当前版再恢复，恢复本身
+#   可再恢复回来（连按两次等于撤销恢复）。
+
+
+def _looks_like_secret(value):
+    """疑似密钥值判定：已知前缀/JWT/PEM/Bearer，或长高熵串。"""
+    text = str(value or "")
+    if any(rx.search(text) for rx in _SECRET_VALUE_RES):
+        return True
+    stripped = text.strip()
+    if (len(stripped) >= 40
+            and re.fullmatch(r"[A-Za-z0-9+/=_-]+", stripped)
+            and any(c.isdigit() for c in stripped)
+            and any(c.islower() for c in stripped)
+            and any(c.isupper() for c in stripped)):
+        return True
+    return False
+
+
+def _employee_env_problems(employee):
+    """env/envNames/apiKeyEnv 的问题列表（空=合法）。只查名与疑似密钥。"""
+    problems = []
+    emp = employee or {}
+    names = emp.get("envNames")
+    if names is not None:
+        if not isinstance(names, (list, tuple)):
+            problems.append("envNames 必须是变量名列表")
+        else:
+            seen = set()
+            for name in names:
+                if not isinstance(name, str) or not ENV_NAME_RE.match(name):
+                    problems.append(
+                        f"envNames 条目 {name!r} 不是合法变量名"
+                        "（只许大写字母/数字/下划线且不以数字开头，"
+                        "含 = 的 NAME=value 形式不接受，值请放系统环境变量）")
+                elif name in seen:
+                    problems.append(f"envNames 变量名重复: {name}")
+                seen.add(name)
+    raw = emp.get("env")
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if not ENV_NAME_RE.match(str(key)):
+                problems.append(f"env 键 {key!r} 不是合法变量名")
+            if value is not None and _looks_like_secret(value):
+                problems.append(
+                    f"env[{key}] 的值疑似密钥，拒绝写入配置；"
+                    "请把值放进系统环境变量，配置里只留变量名（envNames）")
+    elif isinstance(raw, (list, tuple)):
+        for entry in raw:
+            text = str(entry)
+            if "=" in text:
+                key, _, value = text.partition("=")
+                if _looks_like_secret(value):
+                    problems.append(
+                        f"env 条目 {key.strip()} 的值疑似密钥，拒绝写入配置")
+    elif isinstance(raw, str) and raw.strip():
+        for key, value in parse_env_lines(raw).items():
+            if _looks_like_secret(value):
+                problems.append(
+                    f"env 条目 {key} 的值疑似密钥，拒绝写入配置")
+    key_env = emp.get("apiKeyEnv")
+    if key_env:
+        if not isinstance(key_env, str) or not ENV_NAME_RE.match(key_env):
+            problems.append(
+                f"apiKeyEnv {key_env!r} 不是合法变量名"
+                "（这里只填变量名，Key 本身放系统环境变量）")
+    return problems
+
+
+def employee_env_names(employee):
+    """员工声明的全部环境变量名（envNames + 旧 env 的键），去重保序。"""
+    emp = employee or {}
+    names = []
+    for name in emp.get("envNames") or []:
+        if isinstance(name, str) and name not in names:
+            names.append(name)
+    raw = emp.get("env")
+    legacy_keys = []
+    if isinstance(raw, dict):
+        legacy_keys = [str(k) for k in raw]
+    elif isinstance(raw, (list, tuple)):
+        legacy_keys = list(parse_env_lines(
+            "\n".join(str(x) for x in raw)))
+    elif isinstance(raw, str):
+        legacy_keys = list(parse_env_lines(raw))
+    for name in legacy_keys:
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def _normalize_env_write(source, warnings):
+    """把 source 里的 env/envNames 规整成变量名列表（写入用）。
+
+    envNames 条目含 = 或格式非法直接抛 ValueError；旧 env dict 的
+    键转为变量名、值丢弃（warnings 明示），疑似密钥值抛错拒绝。
+    source 两者都没有时返回 None（调用方决定是否迁移既有旧 env）。
+    """
+    if "envNames" not in source and "env" not in source:
+        return None
+    names = []
+    for name in source.get("envNames") or []:
+        if not isinstance(name, str) or not ENV_NAME_RE.match(name):
+            raise ValueError(
+                f"envNames 条目 {name!r} 不是合法变量名"
+                "（只许 ^[A-Z_][A-Z0-9_]*$；含 = 的 NAME=value 不接受，"
+                "值请放系统环境变量）")
+        if name not in names:
+            names.append(name)
+    raw = source.get("env")
+    if raw is not None:
+        if isinstance(raw, dict):
+            dropped = []
+            for key, value in raw.items():
+                key = str(key)
+                if not ENV_NAME_RE.match(key):
+                    raise ValueError(f"env 键 {key!r} 不是合法变量名")
+                if value is not None and _looks_like_secret(value):
+                    raise ValueError(
+                        f"env[{key}] 的值疑似密钥，拒绝写入配置；"
+                        "请把值放进系统环境变量，配置里只留变量名")
+                if key not in names:
+                    names.append(key)
+                if value not in (None, ""):
+                    dropped.append(key)
+            if dropped:
+                warnings.append(
+                    "旧 env 的值已丢弃，只保留变量名（"
+                    + "、".join(dropped)
+                    + "）；运行时按名从系统环境变量解析，请确认这些"
+                    "变量已在系统环境里设置")
+        elif isinstance(raw, (list, tuple, str)):
+            entries = raw if isinstance(raw, (list, tuple)) else [
+                ln for ln in str(raw).splitlines() if ln.strip()]
+            for entry in entries:
+                text = str(entry).strip()
+                if not text or text.startswith("#"):
+                    continue
+                if "=" in text:
+                    raise ValueError(
+                        f"env 条目 {text.split('=', 1)[0].strip()!r} 含 =，"
+                        "新写入只存变量名；值请放系统环境变量")
+                if not ENV_NAME_RE.match(text):
+                    raise ValueError(f"env 条目 {text!r} 不是合法变量名")
+                if text not in names:
+                    names.append(text)
+        else:
+            raise ValueError("env 必须是对象或变量名列表")
+    return names
+
+
+def validate_employee(employee):
+    """结构合法性检查，返回问题列表（空列表=合法）。不抛异常。
+
+    在 validate_employee_config（必填/占位/能力）之上补 v3.1 字段
+    检查：id 格式、enabled/timeouts 类型、env 只存变量名、expiryDate
+    格式、stdinFile 不许路径穿越、command/healthCheck/baseUrl 里
+    不许嵌疑似密钥、密钥类字段名（apiKey/token 等）不许出现。
+    """
+    problems = []
+    if not isinstance(employee, dict):
+        return ["员工配置必须是对象"]
+    for key in employee:
+        if re.search(r"(api[_-]?key|secret|token|password|passwd|credential)",
+                     str(key), re.IGNORECASE) and key != "apiKeyEnv":
+            problems.append(
+                f"字段 {key!r} 疑似存放密钥，配置里不许存密钥；"
+                "请用 apiKeyEnv/envNames 只存环境变量名")
+    emp_id = employee.get("id")
+    if isinstance(emp_id, str) and emp_id.strip() \
+            and not EMPLOYEE_ID_RE.match(emp_id.strip()):
+        problems.append(
+            f"员工 id {emp_id!r} 格式非法（只许字母/数字/下划线/连字符，"
+            "且以字母或数字开头）")
+    try:
+        validate_employee_config(employee)
+    except ValueError as exc:
+        problems.append(str(exc))
+    if "name" in employee and not isinstance(employee.get("name"), str):
+        problems.append("name 必须是字符串")
+    if "enabled" in employee \
+            and not isinstance(employee.get("enabled"), bool):
+        problems.append("enabled 必须是布尔值")
+    timeouts = employee.get("timeouts")
+    if timeouts is not None:
+        if not isinstance(timeouts, dict):
+            problems.append("timeouts 必须是对象 {healthMs, taskMs}")
+        else:
+            for key, value in timeouts.items():
+                if key not in EMPLOYEE_TIMEOUT_KEYS:
+                    problems.append(
+                        f"timeouts 含未知键 {key!r}"
+                        f"（只许 {'/'.join(sorted(EMPLOYEE_TIMEOUT_KEYS))}）")
+                elif isinstance(value, bool) \
+                        or not isinstance(value, (int, float)) \
+                        or not (1000 <= value <= 86400000):
+                    problems.append(
+                        f"timeouts.{key} 必须是 1000..86400000 的毫秒数")
+    expiry = employee.get("expiryDate")
+    if expiry:
+        try:
+            datetime.strptime(str(expiry), "%Y-%m-%d")
+        except ValueError:
+            problems.append(f"expiryDate {expiry!r} 不是 YYYY-MM-DD 日期")
+    stdin_file = employee.get("stdinFile")
+    if stdin_file and ("/" in str(stdin_file) or "\\" in str(stdin_file)
+                       or ".." in str(stdin_file)):
+        problems.append("stdinFile 只许文件名，不许带路径")
+    for field in ("command", "healthCheck", "baseUrl"):
+        value = employee.get(field)
+        if isinstance(value, str) and _looks_like_secret(value):
+            problems.append(
+                f"{field} 里疑似嵌了密钥，拒绝；密钥请放系统环境变量，"
+                "配置里只留变量名")
+    base_url = employee.get("baseUrl")
+    if base_url and not re.match(r"^https?://", str(base_url)):
+        problems.append("baseUrl 必须以 http:// 或 https:// 开头")
+    ready = employee.get("ready")
+    if ready is not None and not isinstance(ready, dict):
+        problems.append("ready 必须是对象 {status, level, checkedAt, detail}")
+    return problems
+
+
+def _check_writable_fields(source, allow_id=False):
+    unknown = [k for k in source
+               if k not in EMPLOYEE_WRITABLE_FIELDS
+               and not (allow_id and k == "id")]
+    if unknown:
+        raise ValueError(
+            "含不允许写入的字段: " + "、".join(sorted(map(str, unknown)))
+            + "（可写字段: "
+            + "、".join(sorted(EMPLOYEE_WRITABLE_FIELDS)) + "）")
+
+
+def _employee_roles(cfg, employee_id):
+    """员工在各工位的引用：(主员工工位列表, 替补引用工位列表)。"""
+    primary, fallback = [], []
+    for role, rv in (cfg.get("roles") or {}).items():
+        if not isinstance(rv, dict):
+            continue
+        if rv.get("employeeId") == employee_id:
+            primary.append(role)
+        if employee_id in (rv.get("fallback") or []):
+            fallback.append(role)
+    return primary, fallback
+
+
+def _role_type_problem(role, employee):
+    """员工类型与工位是否适配，不适配返回原因字符串，适配返回 None。"""
+    emp_type = (employee or {}).get("type")
+    if role in ("executor", "reviewer"):
+        try:
+            caps = make_adapter(employee).capabilities()
+        except ValueError as exc:
+            return str(exc)
+        if role == "executor" and not caps.get("can_execute"):
+            return (f"{emp_type} 型员工不具备本地执行能力，不能担任 "
+                    "executor（只许 CLI 型）")
+        if role == "reviewer" and not caps.get("can_review"):
+            return (f"{emp_type} 型员工无法读取本地文件，不能担任 "
+                    "reviewer（只许 CLI 型）")
+    return None
+
+
+def _audit_payload(action, detail):
+    return {"action": action, "detail": detail}
+
+
+def _maybe_audit(info, config_path):
+    if config_path:
+        info["auditEntry"] = append_config_audit(
+            config_path, info["audit"]["action"], info["audit"]["detail"])
+    return info
+
+
+def add_employee(cfg, employee, config_path=None):
+    """新增员工：ID 唯一+结构校验，默认 enabled=True、ready=untested。
+
+    只接受白名单字段（+id）；env 写入即迁移为 envNames。成功返回
+    {employee, warnings, audit}，cfg 原地追加（落盘归调用方）。
+    """
+    if not isinstance(employee, dict):
+        raise ValueError("员工配置必须是对象")
+    _check_writable_fields(employee, allow_id=True)
+    emp_id = employee.get("id")
+    if not isinstance(emp_id, str) or not emp_id.strip():
+        raise ValueError("新增员工必须提供 id")
+    emp_id = emp_id.strip()
+    if get_employee(cfg, emp_id) is not None:
+        raise ValueError(f"员工 id 已存在: {emp_id}（id 必须唯一）")
+    warnings = []
+    emp = {"id": emp_id, "name": emp_id, "type": "cli", "enabled": True,
+           "command": "", "stdinFile": "", "model": "", "effort": "",
+           "healthCheck": "", "expiryDate": "", "notes": "",
+           "envNames": [], "timeouts": {}, "account": "",
+           "ready": {"status": "untested", "level": 0,
+                     "checkedAt": "", "detail": ""}}
+    for key, value in employee.items():
+        if key not in ("id", "env", "envNames"):
+            emp[key] = copy.deepcopy(value)
+    names = _normalize_env_write(employee, warnings)
+    if names is not None:
+        emp["envNames"] = names
+    problems = validate_employee(emp)
+    if problems:
+        raise ValueError("员工配置不合法: " + "；".join(problems))
+    cfg.setdefault("employees", []).append(emp)
+    info = {"employee": copy.deepcopy(emp), "warnings": warnings,
+            "audit": _audit_payload("add_employee", {
+                "employeeId": emp_id, "type": emp.get("type"),
+                "name": emp.get("name"), "envNames": emp["envNames"]})}
+    return _maybe_audit(info, config_path)
+
+
+def update_employee(cfg, employee_id, patch, config_path=None):
+    """更新员工：id 不可改，只许白名单字段，env 写入迁移为 envNames。
+
+    在岗员工改成停用/改成与工位不适配的类型会被拒绝（先换人）。
+    任一字段校验失败整单拒绝，cfg 不留半改状态。
+    """
+    emp = get_employee(cfg, employee_id)
+    if emp is None:
+        raise ValueError(f"未知员工: {employee_id}")
+    if not isinstance(patch, dict) or not patch:
+        raise ValueError("patch 必须是非空对象")
+    if "id" in patch and patch["id"] != employee_id:
+        raise ValueError(
+            f"员工 id 不可修改（{employee_id} -> {patch['id']!r}）；"
+            "要换 id 请新建员工再删旧的")
+    _check_writable_fields({k: v for k, v in patch.items() if k != "id"})
+    warnings = []
+    candidate = copy.deepcopy(emp)
+    for key, value in patch.items():
+        if key not in ("id", "env", "envNames"):
+            candidate[key] = copy.deepcopy(value)
+    names = _normalize_env_write(patch, warnings)
+    if names is not None:
+        candidate["envNames"] = names
+        candidate.pop("env", None)
+    elif "env" in candidate:
+        # 本次没碰 env 也顺带迁移旧形式：新写入只存变量名列表
+        migrated = _normalize_env_write(
+            {"env": candidate.get("env"),
+             "envNames": candidate.get("envNames") or []}, warnings)
+        candidate["envNames"] = migrated or []
+        candidate.pop("env", None)
+    problems = validate_employee(candidate)
+    if problems:
+        raise ValueError("员工配置不合法: " + "；".join(problems))
+    primary_roles, _ = _employee_roles(cfg, employee_id)
+    if primary_roles and candidate.get("enabled") is False:
+        raise ValueError(
+            f"员工 {employee_id} 正在 {'、'.join(primary_roles)} 工位"
+            "上岗，不能直接停用；请先换人再停用")
+    for role in primary_roles:
+        problem = _role_type_problem(role, candidate)
+        if problem:
+            raise ValueError(
+                f"员工 {employee_id} 正在 {role} 工位上岗，改后不适配: "
+                + problem)
+    changed = sorted(k for k in patch if k != "id")
+    emp.clear()
+    emp.update(candidate)
+    info = {"employee": copy.deepcopy(emp), "changed": changed,
+            "warnings": warnings,
+            "audit": _audit_payload("update_employee", {
+                "employeeId": employee_id, "changed": changed,
+                "envNames": emp.get("envNames") or []})}
+    return _maybe_audit(info, config_path)
+
+
+def enable_employee(cfg, employee_id, config_path=None):
+    emp = get_employee(cfg, employee_id)
+    if emp is None:
+        raise ValueError(f"未知员工: {employee_id}")
+    emp["enabled"] = True
+    info = {"employee": copy.deepcopy(emp), "warnings": [],
+            "audit": _audit_payload("enable_employee",
+                                    {"employeeId": employee_id})}
+    return _maybe_audit(info, config_path)
+
+
+def disable_employee(cfg, employee_id, config_path=None):
+    """停用员工：停用不上岗（swap_role 拒绝选停用员工）。
+
+    正在任一工位上岗的员工不能直接停用，先换人——避免工位指向
+    停用员工的悬空状态。
+    """
+    emp = get_employee(cfg, employee_id)
+    if emp is None:
+        raise ValueError(f"未知员工: {employee_id}")
+    primary_roles, _ = _employee_roles(cfg, employee_id)
+    if primary_roles:
+        raise ValueError(
+            f"员工 {employee_id} 正在 {'、'.join(primary_roles)} 工位"
+            "上岗，不能直接停用；请先换人再停用")
+    emp["enabled"] = False
+    info = {"employee": copy.deepcopy(emp), "warnings": [],
+            "audit": _audit_payload("disable_employee",
+                                    {"employeeId": employee_id})}
+    return _maybe_audit(info, config_path)
+
+
+def delete_employee(cfg, employee_id, config_path=None):
+    """删除员工配置：在岗/被替补队列引用一律拒绝并指出引用处。
+
+    只删 config 里的员工条目，历史任务/审计/记忆一概不动。
+    """
+    emp = get_employee(cfg, employee_id)
+    if emp is None:
+        raise ValueError(f"未知员工: {employee_id}")
+    primary_roles, fallback_roles = _employee_roles(cfg, employee_id)
+    if primary_roles:
+        raise ValueError(
+            f"员工 {employee_id} 正在 {'、'.join(primary_roles)} 工位"
+            "上岗，不能删除；请先换人")
+    if fallback_roles:
+        raise ValueError(
+            f"员工 {employee_id} 被 {'、'.join(fallback_roles)} 工位"
+            "的替补队列引用，不能删除；请先从替补队列移除")
+    cfg["employees"] = [e for e in cfg.get("employees") or []
+                        if e.get("id") != employee_id]
+    info = {"deleted": {"id": employee_id, "name": emp.get("name"),
+                        "type": emp.get("type")},
+            "warnings": ["只删除了配置条目，历史任务与审计记录保留"],
+            "audit": _audit_payload("delete_employee",
+                                    {"employeeId": employee_id})}
+    return _maybe_audit(info, config_path)
+
+
+def update_fallback_queue(cfg, role, queue, config_path=None):
+    """整体替换某工位替补队列：员工须存在、类型适配、不重复、
+    不含当前主员工。停用员工可进替补（启用后才能真正上岗），
+    以 warnings 明示。"""
+    roles = cfg.get("roles") or {}
+    if role not in roles:
+        raise ValueError(
+            f"未知工位: {role}（可选 planner/supervisor/executor/reviewer）")
+    if not isinstance(queue, (list, tuple)):
+        raise ValueError("替补队列必须是员工 id 列表")
+    queue = [str(x) for x in queue]
+    if len(set(queue)) != len(queue):
+        dup = sorted({x for x in queue if queue.count(x) > 1})
+        raise ValueError("替补队列有重复员工: " + "、".join(dup))
+    primary = (roles.get(role) or {}).get("employeeId")
+    warnings = []
+    for emp_id in queue:
+        emp = get_employee(cfg, emp_id)
+        if emp is None:
+            raise ValueError(f"替补队列含未知员工: {emp_id}")
+        if emp_id == primary:
+            raise ValueError(
+                f"替补队列不能包含当前主员工 {emp_id}（{role} 工位）")
+        problem = _role_type_problem(role, emp)
+        if problem:
+            raise ValueError(f"员工 {emp_id} 不适配 {role} 工位: {problem}")
+        if emp.get("enabled") is False:
+            warnings.append(
+                f"员工 {emp_id} 已停用，进替补队列后需先启用才能上岗")
+    roles[role]["fallback"] = list(queue)
+    info = {"role": role, "fallback": list(queue), "warnings": warnings,
+            "audit": _audit_payload("update_fallback_queue", {
+                "role": role, "fallback": list(queue)})}
+    return _maybe_audit(info, config_path)
+
+
+# ---------- 配置审计 / 备份 / 恢复 ----------
+
+def config_audit_path(config_path=None):
+    p = Path(config_path) if config_path else default_config_path()
+    return p.parent / "config-audit.jsonl"
+
+
+def _sanitize_audit_detail(value):
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if re.search(r"(secret|token|password|passwd|credential)",
+                         str(key), re.IGNORECASE):
+                continue
+            if key == "account":
+                out[key] = mask_account(item)
+            else:
+                out[key] = _sanitize_audit_detail(item)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_audit_detail(v) for v in value]
+    if isinstance(value, str) and _looks_like_secret(value):
+        return "***"
+    return value
+
+
+def append_config_audit(config_path, action, detail=None):
+    """往 config-audit.jsonl 追加一条审计（detail 先脱敏）。"""
+    path = config_audit_path(config_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entry = {"ts": _now_iso(), "action": str(action),
+             "detail": _sanitize_audit_detail(detail or {})}
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    return entry
+
+
+def read_config_audit(config_path=None, limit=100):
+    path = config_audit_path(config_path)
+    try:
+        lines = path.read_text(encoding="utf-8",
+                               errors="replace").splitlines()
+    except OSError:
+        return []
+    entries = []
+    for line in lines[-limit:] if limit else lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            entries.append(entry)
+    return entries
+
+
+def config_backup_dir(config_path=None):
+    p = Path(config_path) if config_path else default_config_path()
+    return p.parent / "config-backups"
+
+
+def _backup_config_file(config_path, keep=CONFIG_BACKUP_KEEP):
+    """把当前 config 文件备份成时间戳副本并修剪到最近 keep 份。
+
+    返回备份 Path；config 不存在返回 None。备份内容与最新一份
+    完全相同时复用它，不产生新文件。
+    """
+    p = Path(config_path)
+    if not p.is_file():
+        return None
+    content = p.read_text(encoding="utf-8")
+    backup_dir = config_backup_dir(p)
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    existing = sorted(backup_dir.glob("config-*.json"))
+    if existing:
+        try:
+            if existing[-1].read_text(encoding="utf-8") == content:
+                return existing[-1]
+        except OSError:
+            pass
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S%f")
+    dest = backup_dir / f"config-{stamp}-{uuid.uuid4().hex[:6]}.json"
+    atomic_write_text(dest, content)
+    existing = sorted(backup_dir.glob("config-*.json"))
+    for old in existing[:-keep] if keep and len(existing) > keep else []:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return dest
+
+
+def list_config_backups(config_path=None):
+    """备份列表（新到旧）：[{name, path, sizeBytes, modifiedAt}]。"""
+    backup_dir = config_backup_dir(config_path)
+    if not backup_dir.is_dir():
+        return []
+    out = []
+    for path in sorted(backup_dir.glob("config-*.json"), reverse=True):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        out.append({
+            "name": path.name, "path": str(path),
+            "sizeBytes": stat.st_size,
+            "modifiedAt": datetime.fromtimestamp(
+                stat.st_mtime, timezone.utc).isoformat().replace(
+                    "+00:00", "Z"),
+        })
+    return out
+
+
+def restore_config_backup(config_path=None, backup=None):
+    """一键恢复上一版（或指定备份）配置。
+
+    恢复本身事务化：先校验备份内容，再备份当前版（恢复可撤销），
+    原子写回，最后写审计。backup 只接受备份目录内的文件名或
+    list_config_backups 返回的路径，防路径穿越。返回
+    {ok, cfg, restoredFrom, previousBackup}。
+    """
+    p = Path(config_path) if config_path else default_config_path()
+    backup_dir = config_backup_dir(p)
+    if backup:
+        candidate = Path(str(backup))
+        if candidate.parent == Path("."):
+            candidate = backup_dir / candidate.name
+        try:
+            resolved = candidate.resolve()
+            resolved.relative_to(backup_dir.resolve())
+        except (OSError, ValueError):
+            raise ValueError("只能恢复 config-backups 目录内的备份")
+        if not resolved.is_file():
+            raise ValueError(f"备份不存在: {backup}")
+        source = resolved
+    else:
+        backups = list_config_backups(p)
+        if not backups:
+            raise ValueError("没有可恢复的配置备份")
+        source = Path(backups[0]["path"])
+    data = json.loads(source.read_text(encoding="utf-8"))
+    cfg = validate_config_dict(data)
+    previous_backup = _backup_config_file(p)
+    save_config(cfg, p, backup=False)
+    append_config_audit(p, "restore_config_backup", {
+        "restoredFrom": source.name,
+        "previousBackup": previous_backup.name if previous_backup else None})
+    return {"ok": True, "cfg": cfg, "restoredFrom": str(source),
+            "previousBackup": (str(previous_backup)
+                               if previous_backup else None)}
+
+
+# ---------- 登录/额度状态辅助 ----------
+
+def mask_account(account):
+    """账号脱敏：邮箱留首字母+域名，手机号留前3后4，其它留首尾。"""
+    text = str(account or "").strip()
+    if not text:
+        return ""
+    if "@" in text:
+        local, _, domain = text.partition("@")
+        head = local[:1] if local else ""
+        return f"{head}***@{domain}" if domain else f"{head}***"
+    digits = re.sub(r"\D", "", text)
+    if len(digits) >= 11 and re.fullmatch(r"[+\d][\d\s-]*", text):
+        return f"{digits[:3]}****{digits[-4:]}"
+    if len(text) <= 4:
+        return "***"
+    return f"{text[:2]}***{text[-2:]}"
+
+
+_QUOTA_TEXT_RE = re.compile(
+    r"(quota|rate[ -]?limit|\b429\b|too\s+many\s+requests|insufficient|"
+    r"额度|余额不足|用量上限|限流)", re.IGNORECASE)
+_LOGIN_TEXT_RE = re.compile(
+    r"(login|sign[ -]?in|unauthori[sz]ed|forbidden|\b401\b|\b403\b|"
+    r"auth|expired|登录|授权|未登录|会话过期)", re.IGNORECASE)
+
+
+def classify_employee_state(cfg, employee, health=None, readiness=None,
+                            quota=None):
+    """归类员工登录/额度状态并给替补建议。
+
+    employee 可传 dict 或 id。health/readiness/quota 为已有探活结果
+    （health_all / employee_readiness / 额度文本或 {remainingFraction}），
+    不传则只按配置静态判断（停用/到期/缺 Key），状态多为 unknown，
+    不主动探活、不耗额度。返回 {id, state, detail, accountMasked,
+    primaryRoles, suggestions, fallbackSuggestion}；state 取值：
+    disabled/expired/quota_exhausted/login_expired/missing_api_key/
+    not_installed/unhealthy/ready/unknown。
+    """
+    emp = get_employee(cfg, employee) if isinstance(employee, str) \
+        else employee
+    if not isinstance(emp, dict):
+        raise ValueError(f"未知员工: {employee!r}")
+    emp_id = emp.get("id")
+    emp_type = emp.get("type")
+    primary_roles, _ = _employee_roles(cfg, emp_id)
+    health = health or {}
+    readiness = readiness or {}
+    health_detail = str(health.get("detail") or "")
+    quota_text = ""
+    quota_fraction = None
+    if isinstance(quota, dict):
+        quota_fraction = quota.get("remainingFraction")
+        quota_text = str(quota.get("error") or quota.get("detail") or "")
+    elif quota is not None:
+        quota_text = str(quota)
+    combined = f"{health_detail} {quota_text}"
+
+    state, detail = "unknown", "未做健康检查，状态未知"
+    if emp.get("enabled") is False:
+        state, detail = "disabled", "已停用（enabled=false），不上岗"
+    elif emp.get("expiryDate") and str(emp["expiryDate"]) < \
+            datetime.now().strftime("%Y-%m-%d"):
+        state = "expired"
+        detail = f"会员/授权已于 {emp['expiryDate']} 到期"
+    elif (quota_fraction is not None and quota_fraction <= 0) \
+            or _QUOTA_TEXT_RE.search(combined):
+        state = "quota_exhausted"
+        detail = health_detail or quota_text or "额度已耗尽"
+    elif _LOGIN_TEXT_RE.search(combined) and health.get("ok") is False:
+        state = "login_expired"
+        detail = health_detail or "登录状态失效，请重新登录该 CLI"
+    elif emp_type == "api":
+        key_env = emp.get("apiKeyEnv") or "AGENT_LOOP_API_KEY"
+        if not os.environ.get(key_env):
+            state = "missing_api_key"
+            detail = f"环境变量 {key_env} 未设置（只报有无，不读值）"
+        elif health.get("ok"):
+            state, detail = "ready", health_detail or "API Key 已设置"
+    elif readiness.get("stage") == "not_installed" \
+            or readiness.get("installed") is False:
+        state = "not_installed"
+        detail = readiness.get("detail") or "命令未安装或不在 PATH 中"
+    elif health.get("ok") is False:
+        state = "unhealthy"
+        detail = health_detail or "健康检查未通过"
+    elif health.get("ok") or readiness.get("loggedIn"):
+        state = "ready"
+        detail = health_detail or readiness.get("detail") or "健康检查通过"
+    elif emp_type == "manual":
+        state, detail = "ready", "外部/人工员工，无需登录检查"
+
+    suggestions = []
+    if state not in ("ready", "unknown"):
+        for role in primary_roles:
+            pick = None
+            queue = (cfg.get("roles") or {}).get(role, {}).get(
+                "fallback") or []
+            # 队列外候选按类型适配度排：执行/审查/监工优先 CLI，
+            # 其次 API，Manual 最后（规划工位反之 Manual 优先）
+            type_rank = ({"manual": 0, "api": 1, "cli": 2}
+                         if role == "planner" else
+                         {"cli": 0, "api": 1, "manual": 2})
+            others = sorted(
+                (e for e in cfg.get("employees") or []
+                 if isinstance(e, dict)),
+                key=lambda e: type_rank.get(e.get("type"), 3))
+            for cand_id in list(queue) + [e.get("id") for e in others]:
+                if not cand_id or cand_id == emp_id:
+                    continue
+                cand = get_employee(cfg, cand_id)
+                if cand is None or cand.get("enabled") is False:
+                    continue
+                if _role_type_problem(role, cand):
+                    continue
+                pick = cand_id
+                break
+            suggestions.append({
+                "role": role, "employeeId": pick,
+                "detail": (f"建议把 {role} 工位换给 {pick}" if pick
+                           else f"{role} 工位没有可用的替补员工")})
+    return {
+        "id": emp_id, "name": emp.get("name") or emp_id, "type": emp_type,
+        "state": state, "detail": detail,
+        "accountMasked": mask_account(emp.get("account")),
+        "primaryRoles": primary_roles,
+        "suggestions": suggestions,
+        "fallbackSuggestion": suggestions[0] if suggestions else None,
+    }
+
+
+# ---------- 准入五层测试 ----------
+
+_TEST_LEVEL_NAMES = {
+    1: "结构校验", 2: "命令/凭证存在", 3: "headless 试跑",
+    4: "文件能力", 5: "完整任务",
+}
+_TEST_STAGE_BY_LEVEL = {
+    0: "untested", 1: "structure_ok", 2: "installed",
+    3: "headless_ok", 4: "file_ok", 5: "full_task_ok",
+}
+
+
+def _parse_test_level(level):
+    if isinstance(level, str):
+        text = level.strip().upper().lstrip("L")
+        if not text.isdigit():
+            raise ValueError(f"未知准入层级: {level!r}（可选 1-5 或 L1-L5）")
+        level = int(text)
+    if level not in (1, 2, 3, 4, 5):
+        raise ValueError(f"未知准入层级: {level!r}（可选 1-5 或 L1-L5）")
+    return int(level)
+
+
+def test_employee(employee, level=3, confirm_quota=False, timeout_ms=None):
+    """员工准入五层测试，跑到 level 层为止，逐层返回结果。
+
+    L1 结构校验（validate_employee）；L2 命令存在（CLI: shutil.which/
+    路径；API: apiKeyEnv 是否设置，只报有无不读值；Manual 恒过）；
+    L3 headless 试跑（隔离临时目录、短超时、经现有 spawn 方式，
+    超时杀进程树；API 型只做不联网的健康检查，Manual 跳过）；
+    L4 文件能力（CLI 在临时目录按指令写探针文件、平台读回校验；
+    API/Manual 无本地文件能力，跳过不判失败）；
+    L5 完整任务（多步指令+产物校验，会真实消耗额度，必须
+    confirm_quota=True，否则该层拒绝执行并提示额度）。
+    前置层失败则后续层标记跳过。停用员工可测（临时按启用跑，
+    不改配置）。结果写回 employee["ready"] 并随返回值给出。
+    注意 L3/L4 对真实 CLI 同样会消耗少量额度，UI 应明示。
+    """
+    if not isinstance(employee, dict):
+        raise ValueError("员工配置必须是对象")
+    level = _parse_test_level(level)
+    emp = copy.deepcopy(employee)
+    emp_type = emp.get("type")
+    warnings = []
+    if emp.get("enabled") is False:
+        warnings.append("员工当前已停用，本次测试临时按启用运行，不改配置")
+        emp["enabled"] = True
+    timeouts = emp.get("timeouts") or {}
+    default_timeouts = {3: 30000, 4: 60000, 5: 120000}
+    levels = []
+    refused = False
+    failed_level = None
+
+    def record(lv, ok, detail, duration_ms=0):
+        levels.append({"level": f"L{lv}", "name": _TEST_LEVEL_NAMES[lv],
+                       "ok": ok, "detail": detail,
+                       "durationMs": int(duration_ms)})
+
+    def run_timeout(lv):
+        if timeout_ms:
+            return int(timeout_ms)
+        if lv == 3 and timeouts.get("healthMs"):
+            return int(timeouts["healthMs"])
+        return default_timeouts[lv]
+
+    for lv in range(1, level + 1):
+        if failed_level is not None:
+            record(lv, None, f"前置层 L{failed_level} 未通过，本层跳过")
+            continue
+        started = time.time()
+        if lv == 1:
+            problems = validate_employee(emp)
+            if problems:
+                record(lv, False, "；".join(problems))
+                failed_level = lv
+            else:
+                record(lv, True, "结构合法（必填/占位/env 变量名均通过）")
+        elif lv == 2:
+            if emp_type == "manual":
+                record(lv, True, "人工/外部员工，无命令与凭证要求")
+            elif emp_type == "api":
+                key_env = emp.get("apiKeyEnv") or "AGENT_LOOP_API_KEY"
+                has = bool(os.environ.get(key_env))
+                record(lv, has,
+                       f"环境变量 {key_env} {'已设置' if has else '未设置'}"
+                       "（只报有无，未读取值）")
+                if not has:
+                    failed_level = lv
+            elif emp_type == "cli":
+                exe = _command_executable(emp.get("command"))
+                if not exe or "{" in exe:
+                    record(lv, False, "未配置可执行命令")
+                    failed_level = lv
+                else:
+                    if "/" in exe or "\\" in exe:
+                        expanded = os.path.expandvars(
+                            os.path.expanduser(exe))
+                        found = Path(expanded).exists() or bool(
+                            shutil.which(expanded))
+                    else:
+                        found = bool(shutil.which(exe))
+                    missing_env = [n for n in employee_env_names(emp)
+                                   if n not in os.environ]
+                    detail = (f"命令 {exe} "
+                              f"{'存在' if found else '不存在（不在 PATH 中）'}")
+                    if missing_env:
+                        detail += ("；声明的环境变量未设置: "
+                                   + "、".join(missing_env))
+                        warnings.append(detail.split("；", 1)[1])
+                    record(lv, found, detail)
+                    if not found:
+                        failed_level = lv
+            else:
+                record(lv, False, f"未知员工类型: {emp_type!r}")
+                failed_level = lv
+        elif lv == 5 and emp_type != "manual" and not confirm_quota:
+            refused = True
+            record(lv, False,
+                   "L5 完整任务会真实调用员工并消耗额度，未确认"
+                   "（confirm_quota=False），已拒绝执行；确认消耗额度后"
+                   "以 confirm_quota=True 重跑")
+            failed_level = lv
+        elif emp_type == "manual":
+            record(lv, None, "人工/外部员工无 headless/文件能力，本层跳过")
+        elif lv == 3 and emp_type == "api":
+            res = make_adapter(emp).health_check(
+                timeout_ms=run_timeout(lv))
+            record(lv, bool(res.get("ok")),
+                   f"{res.get('detail') or ''}（API 型 L3 不联网、"
+                   "不消耗额度）".strip())
+            if not res.get("ok"):
+                failed_level = lv
+        elif lv == 4 and emp_type == "api":
+            record(lv, None, "API 型员工是纯文本接口，无本地文件能力，"
+                             "本层跳过（不适合 executor/reviewer）")
+        else:
+            prompts = {
+                3: "Reply with exactly OK and nothing else.",
+                4: ("Create a file named agentloop-probe.txt in the "
+                    "current working directory containing exactly "
+                    "AGENTLOOP_OK, then reply DONE."),
+                5: ("Complete this small task in the current working "
+                    "directory: create a folder named output, write "
+                    "AGENTLOOP_FULL_OK into output/result.txt, then "
+                    "reply with exactly AGENTLOOP_FULL_OK."),
+            }
+            with tempfile.TemporaryDirectory(
+                    prefix="agentloop-admission-") as tmp:
+                result = run_employee(emp, prompts[lv], cwd=tmp,
+                                      timeout_ms=run_timeout(lv))
+                duration = result.get("durationMs") or int(
+                    (time.time() - started) * 1000)
+                if result.get("timedOut"):
+                    record(lv, False,
+                           f"试跑超时（>{run_timeout(lv)}ms），"
+                           "进程树已杀掉", duration)
+                    failed_level = lv
+                    continue
+                if result.get("code") != 0:
+                    tail = (result.get("stderr")
+                            or result.get("stdout") or "").strip()
+                    record(lv, False,
+                           f"试跑退出码 {result.get('code')}: "
+                           f"{tail.splitlines()[-1] if tail else '无输出'}",
+                           duration)
+                    failed_level = lv
+                    continue
+                if lv == 3:
+                    out = (result.get("stdout") or "").strip()
+                    record(lv, bool(out),
+                           "headless 试跑成功，员工有输出" if out
+                           else "headless 试跑退出码 0 但无输出",
+                           duration)
+                    if not out:
+                        failed_level = lv
+                elif lv == 4:
+                    probe = Path(tmp) / "agentloop-probe.txt"
+                    content = ""
+                    if probe.is_file():
+                        content = probe.read_text(
+                            encoding="utf-8", errors="replace")
+                    ok = "AGENTLOOP_OK" in content
+                    record(lv, ok,
+                           "员工在临时目录写出探针文件，平台读回校验通过"
+                           if ok else
+                           "员工未写出 agentloop-probe.txt 或内容不对",
+                           duration)
+                    if not ok:
+                        failed_level = lv
+                else:  # L5
+                    if emp_type == "api":
+                        ok = "AGENTLOOP_FULL_OK" in (
+                            result.get("stdout") or "")
+                        detail = ("完整任务试跑成功（API 回复含约定标记）"
+                                  if ok else "API 回复未含约定标记")
+                    else:
+                        artifact = Path(tmp) / "output" / "result.txt"
+                        content = ""
+                        if artifact.is_file():
+                            content = artifact.read_text(
+                                encoding="utf-8", errors="replace")
+                        ok = "AGENTLOOP_FULL_OK" in content
+                        detail = ("完整任务试跑成功，产物 "
+                                  "output/result.txt 校验通过" if ok
+                                  else "完整任务产物缺失或内容不对")
+                    record(lv, ok, detail, duration)
+                    if not ok:
+                        failed_level = lv
+
+    passed = [int(item["level"][1:]) for item in levels
+              if item["ok"] is True]
+    highest = max(passed) if passed else 0
+    # 跳过的层（ok=None，如 API 的 L4）不阻断更高层结论
+    if failed_level is not None:
+        status = f"failed_l{failed_level}"
+    else:
+        status = _TEST_STAGE_BY_LEVEL.get(highest, "untested")
+    ready = {"status": status, "level": highest,
+             "checkedAt": _now_iso(),
+             "detail": levels[-1]["detail"] if levels else ""}
+    employee["ready"] = copy.deepcopy(ready)
+    return {
+        "ok": failed_level is None and not refused,
+        "employeeId": emp.get("id"), "type": emp_type,
+        "level": level, "confirmQuota": bool(confirm_quota),
+        "refused": refused, "levels": levels, "ready": ready,
+        "warnings": warnings,
+    }
 
 
 # ---------- 员工额度监看 ----------
